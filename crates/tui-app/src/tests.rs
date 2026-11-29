@@ -5996,6 +5996,46 @@ fn a_new_session_clears_the_screen_because_that_log_is_no_longer_the_live_one() 
     assert!(!screen.contains("something long"), "{screen}");
 }
 
+/// Purpose: A new session goes back to asking, and says so, because its kernel was granted nothing (ADR-0022 §1).
+#[test]
+fn a_new_session_goes_back_to_asking_because_the_new_kernel_was_granted_nothing() {
+    // The mark without the behaviour is the worst state a screen can be in: the person
+    // reads `⚡ GOD`, stops watching the questions that are about to appear, and the
+    // question they dismissed was a real one. So the mark follows the kernel, and a
+    // kernel starts at ask — the new log has no `permissions.relaxed` in it.
+    let mut app = App::new("s-old", "v");
+    app.mode = PermissionMode::God;
+    let _ = draw(&mut app, 110, 24);
+
+    fed(&mut app, FromWorker::SessionStarted("s-new1".to_string()));
+
+    assert_eq!(
+        app.mode,
+        PermissionMode::Ask,
+        "a fresh kernel asks, so the screen must not claim otherwise"
+    );
+    let screen = draw(&mut app, 110, 24);
+    assert!(!shows(&screen, "⚡ GOD"), "the mark is gone: {screen}");
+    assert!(!shows(&screen, "免确认"), "and so is yolo's: {screen}");
+    assert!(
+        app.lines
+            .iter()
+            .any(|line| line.contains("/god") && shows(line, "确认提示")),
+        "it says the mode went back, and how to get it again: {:?}",
+        app.lines
+    );
+
+    // Ask was already ask: nothing to announce, because a line that says nothing changed
+    // teaches the person to stop reading the lines.
+    let mut quiet = App::new("s-old", "v");
+    fed(&mut quiet, FromWorker::SessionStarted("s-new2".to_string()));
+    assert!(
+        !quiet.lines.iter().any(|line| line.contains("/god")),
+        "no note when there was no mode to lose: {:?}",
+        quiet.lines
+    );
+}
+
 /// Purpose: Ctrl-N and Ctrl-P step through models and wrap in both directions.
 #[test]
 fn ctrl_n_and_ctrl_p_step_through_the_models_and_wrap() {

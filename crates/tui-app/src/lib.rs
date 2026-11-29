@@ -3103,6 +3103,18 @@ impl App {
                     self.push_lines(vec![format!(
                         "· 新会话 {id} —— 上一条已存盘，用 `loongagent --session <id>` 可以回去"
                     )]);
+                    // The mode goes with the old kernel too: the server builds the new one
+                    // at `ask` and its log carries no `permissions.relaxed` to say
+                    // otherwise, so a kept mark would be the one lie this screen cannot
+                    // afford — `⚡ GOD` over a real question nobody expected.
+                    if std::mem::replace(&mut self.mode, PermissionMode::Ask) != PermissionMode::Ask
+                    {
+                        self.push_lines(vec![
+                            "· 新会话从确认提示开始 —— 上一个会话放宽的确认没跟过来，\
+                             要就再 /yolo 或 /god"
+                                .to_string(),
+                        ]);
+                    }
                 }
                 Ok(FromWorker::Mode(mode)) => {
                     self.mode = mode;

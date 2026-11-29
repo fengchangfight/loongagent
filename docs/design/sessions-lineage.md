@@ -2,7 +2,7 @@
 
 - **Up:** [design/README.md](README.md) · [04 System overview](../04-system-overview.md)
 - **Authority:** [ADR-0003](../decisions/0003-jsonl-truth-sqlite-index.md) · [ADR-0014](../decisions/0014-session-export-import.md) · [ADR-0015](../decisions/0015-two-tree-levels.md)
-- **Code:** `crates/server/src/lib.rs`, `crates/kernel/src/turn/session.rs`, `crates/eventlog/src/lib.rs`, `crates/cli/src/tui.rs`, `crates/tui-app/src/surface.rs`
+- **Code:** `crates/server/src/lib.rs`, `crates/kernel/src/turn/session.rs`, `crates/eventlog/src/lib.rs`, `crates/cli/src/tui.rs`, `crates/tui-app/src/lib.rs`, `crates/tui-app/src/surface.rs`
 - **Verify:** `cargo test -p loong-server -p loong-kernel -p loong-eventlog` · `./scripts/check.sh`
 
 A **session** is one append-only JSONL file and one unit of work: attach, write token, cost,
@@ -114,7 +114,12 @@ that id is the log on screen at that moment. `/new` starts a second log, so the 
 opened with stops being the live one; the hint must name the session the run moved to, because
 resuming the first would reopen a conversation the person had already left. The screen reports it
 (`RunOutcome.session`, `crates/tui-app/src/surface.rs`) and `crates/cli/src/tui.rs` prints what it
-is told instead of keeping its own copy of the id.
+is told instead of keeping its own copy of the id. `/new` also leaves the permission mode behind:
+the next log carries no `permissions.relaxed` and its kernel starts at `ask`
+([ADR-0022](../decisions/0022-god-mode-refuses-two-shapes.md) §1), so the `⚡ GOD` or `⚠ 免确认`
+mark goes with the old kernel — a mark kept over a kernel that asks again is the one lie the
+screen cannot afford — and one note says the relaxation did not follow, leaving `/yolo` or
+`/god` one command away.
 
 **Resume** is a disk read, not a process resume. A parked approval lives only in
 `Kernel.pending` in memory, so a restarted process does not resume the question; the person

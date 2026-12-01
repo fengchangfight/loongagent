@@ -1,4 +1,4 @@
-//! Purpose: Smoke the web surface end to end: HTTP status, sessions, a chat turn over WS.
+//! Purpose: Smoke the web surface end to end: HTTP status, sessions, a chat turn over SSE.
 //!
 //! # Contract
 //! - **Serves:** the proof that the KB's web layer actually serves the spec §8 endpoints.
@@ -293,6 +293,84 @@ fn citing_models() -> loong_kb::models::ModelSet {
     )
 }
 
+/// Purpose: A minimal SSE client: connect, read events until the stream closes.
+///
+/// # Contract
+/// - **Serves:** the streaming tests, which must see events *as they arrive*.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `streams_chunks_while_the_model_is_still_running`.
+/// - **Down:** `std::net::TcpStream`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+struct SseClient {
+    /// The HTTP connection; reads time out so a silent server fails the test.
+    stream: TcpStream,
+    /// Buffered data for parsing SSE events.
+    buf: String,
+}
+
+impl SseClient {
+    /// Purpose: Connect to `/api/sessions/{id}/events` and start reading events.
+    /// # Contract
+    /// - **Serves:** the streaming tests' connection step
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `SseClient::connect`'s callers
+    /// - **Down:** `std::net::TcpStream`
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn connect(port: u16, session_id: &str) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .expect("timeout");
+        let req = format!(
+            "GET /api/sessions/{session_id}/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Accept: text/event-stream\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("request");
+        Self {
+            stream,
+            buf: String::new(),
+        }
+    }
+
+    /// Purpose: Read one SSE event, parsed as (event_type, data); panics on timeout or EOF.
+    /// # Contract
+    /// - **Serves:** the tests, to read one SSE event
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `SseClient`
+    /// - **Down:** the server's events
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn recv_event(&mut self) -> (String, String) {
+        loop {
+            // Try to parse a complete event from the buffer.
+            if let Some(pos) = self.buf.find("\n\n") {
+                let event_text = self.buf[..pos].to_string();
+                self.buf = self.buf[pos + 2..].to_string();
+                let mut event_type = String::new();
+                let mut data = String::new();
+                for line in event_text.lines() {
+                    if let Some(stripped) = line.strip_prefix("event: ") {
+                        event_type = stripped.to_string();
+                    } else if let Some(stripped) = line.strip_prefix("data: ") {
+                        data = stripped.to_string();
+                    }
+                }
+                if !event_type.is_empty() || !data.is_empty() {
+                    return (event_type, data);
+                }
+                continue;
+            }
+            // Need more data.
+            let mut chunk = [0u8; 4096];
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .unwrap_or_else(|e| panic!("read event: {e}"));
+            assert!(read > 0, "server closed the connection");
+            self.buf.push_str(&String::from_utf8_lossy(&chunk[..read]));
+        }
+    }
+}
+
 /// Purpose: A minimal RFC6455 client: handshake, send one text frame, read text frames.
 ///
 /// # Contract
@@ -436,42 +514,101 @@ impl WsClient {
     }
 }
 
-/// Purpose: The socket's scheme follows the page's, so an https site asks for wss.
+/// Purpose: The page no longer opens a WebSocket; SSE has replaced it.
 ///
-/// Reported as "page loads but cannot send" behind nginx: the page hardcoded
-/// `ws://`, and a browser refuses a plain socket from an https page ("Mixed
-/// Content"), so the connection died before a single message was sent. Checked
-/// on the served markup, because that is what the browser is given.
+/// The old WebSocket test checked the scheme derivation. With SSE, there is no
+/// socket to open, so this test is replaced by `the_page_uses_event_source_not_websocket`.
+/// Kept as a tombstone so the test history explains why the WebSocket check is gone.
 #[test]
-fn the_socket_scheme_follows_the_page_scheme() {
+fn the_page_no_longer_uses_websocket() {
     let root = seeded_root();
     let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
     let (_status, body) = http_get(port, "/");
 
-    // The defect lives in the constructor's argument, so check exactly that: the
-    // surrounding comments may legitimately mention ws:// when explaining why.
+    // The migration to SSE means no WebSocket constructor should appear.
+    assert!(
+        !body.contains("new WebSocket("),
+        "the page must not use WebSocket after the SSE migration"
+    );
+}
+
+/// Purpose: The SSE endpoint returns text/event-stream and sends events in SSE format.
+///
+/// SSE replaces WebSocket for server push: the browser opens an EventSource to
+/// this URL and receives stage/chunk/answer_done events as the turn runs.
+#[test]
+fn sse_endpoint_returns_event_stream() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, body) = http_post(port, "/api/sessions");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sid = v["id"].as_str().expect("id").to_string();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    let req = format!(
+        "GET /api/sessions/{sid}/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Accept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).expect("write");
+    let mut buf = Vec::new();
+    // Read until we have the headers.
+    let mut headers_end = 0;
+    while headers_end == 0 {
+        let mut chunk = [0u8; 1024];
+        let read = stream.read(&mut chunk).expect("read");
+        assert!(read > 0, "server closed the connection");
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            headers_end = pos + 4;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+    assert!(
+        headers.contains("content-type: text/event-stream"),
+        "must be event-stream: {headers}"
+    );
+    assert!(headers.contains("HTTP/1.1 200"), "must be 200: {headers}");
+}
+
+/// Purpose: The page uses EventSource, not WebSocket, for server push.
+///
+/// After the migration to SSE, the page must open an EventSource to receive
+/// stage/chunk/answer_done events. This checks the served markup.
+#[test]
+fn the_page_uses_event_source_not_websocket() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+
+    // Must use EventSource for server push.
+    assert!(
+        body.contains("new EventSource("),
+        "the page must use EventSource for server push"
+    );
+    // Must NOT use WebSocket.
+    assert!(
+        !body.contains("new WebSocket("),
+        "the page must not use WebSocket after the SSE migration"
+    );
+    // The EventSource URL must point to the session events endpoint.
     let call = body
-        .split("new WebSocket(")
+        .split("new EventSource(")
         .nth(1)
-        .expect("the page must open a socket")
+        .expect("the page must open an EventSource")
         .split(')')
         .next()
         .unwrap_or_default();
     assert!(
-        !call.contains("ws://"),
-        "the socket must not be opened with a hardcoded ws://: {call}"
+        call.contains("/api/sessions/"),
+        "the EventSource must address the session events endpoint: {call}"
     );
     assert!(
-        call.contains("proto"),
-        "the socket URL must be built from the derived scheme: {call}"
-    );
-    assert!(
-        body.contains(r#"location.protocol === "https:" ? "wss:" : "ws:""#),
-        "the socket scheme must be derived from location.protocol"
-    );
-    assert!(
-        call.contains("//${location.host}/ws/"),
-        "the socket must still address the same host the page came from: {call}"
+        call.contains("/events"),
+        "the EventSource must address the events endpoint: {call}"
     );
 }
 
@@ -942,7 +1079,33 @@ fn page_shows_thinking_before_the_first_token() {
         "a reloaded page labels chips from history, not from a bare citation number"
     );
     assert!(
-        body.contains("onclose"),
-        "a dropped socket must not leave the bubble spinning"
+        body.contains("onerror"),
+        "a dropped connection must not leave the bubble spinning"
+    );
+    // The server tags SSE frames with an `event:` name, so the browser fires a
+    // named event, not the default "message". The page must register a listener
+    // for those named events on the EventSource, not rely on `onmessage` alone —
+    // otherwise the turn finishes server-side but the bubble spins until an F5
+    // (the "stuck thinking" bug). Pin both the registration and the event list
+    // so it cannot regress.
+    assert!(
+        body.contains("evtSource.addEventListener("),
+        "the page must addEventListener on the EventSource for named events"
+    );
+    assert!(
+        body.contains("[\"stage\", \"chunk\", \"answer_done\", \"error\"]"),
+        "the named event list must cover stage/chunk/answer_done/error"
+    );
+    // A pause between chunks (or the gap before the first token) must not read
+    // as "finished": the bubble carries a spinner for the whole turn, and only
+    // answer_done / error / a dropped connection removes it. Pin the CSS hook,
+    // the toggle, and the removal paths so it cannot regress.
+    assert!(
+        body.contains(".msg.assistant.live") && body.contains("@keyframes spin"),
+        "the bubble carries a spinner while the turn is live"
+    );
+    assert!(
+        body.contains("setLive(current, false)"),
+        "the spinner comes off when the turn ends, not when the text pauses"
     );
 }

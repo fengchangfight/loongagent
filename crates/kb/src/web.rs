@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
-use axum::response::Html;
+use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde::Deserialize;
+use tokio::sync::broadcast;
 
 use crate::auth::{Auth, Credentials, COOKIE_NAME};
 use crate::chat;
@@ -51,6 +52,8 @@ pub struct AppState {
     pub models: Arc<Mutex<ModelSet>>,
     /// The login guard; `None` = the open local case (spec §8.1).
     pub auth: Option<Arc<Auth>>,
+    /// Broadcast channel for SSE events; each session's events are tagged with the session id.
+    pub sse_tx: Arc<broadcast::Sender<(String, SseEvent)>>,
 }
 
 /// Purpose: The axum router for the KB surface.
@@ -86,6 +89,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/models/select", axum::routing::post(select_model))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", delete(delete_session))
+        .route("/api/sessions/:id/events", get(sse_events))
+        .route(
+            "/api/sessions/:id/messages",
+            axum::routing::post(post_message),
+        )
         .route("/api/session/:id/history", get(session_history))
         .route("/api/chunk/:id", get(chunk_preview))
         .route("/ws/:id", get(ws_chat))
@@ -417,6 +425,7 @@ pub fn spawn_guarded(
         sessions: Arc::new(sessions),
         models: Arc::new(Mutex::new(models)),
         auth: credentials.map(|c| Arc::new(Auth::new(c))),
+        sse_tx: Arc::new(broadcast::channel(100).0),
     };
     let host = host.to_string();
     // A background multi-thread runtime owns the server for the process's life.
@@ -728,6 +737,49 @@ fn fs_read_lines(root: &Path, rel: &str, start: u32, end: u32) -> Option<String>
     Some(lines[s..e].join("\n"))
 }
 
+/// Purpose: One event sent over SSE to the browser.
+///
+/// # Contract
+/// - **Serves:** the SSE endpoint; the browser's `EventSource` receives these.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `sse_events`, `post_message`.
+/// - **Down:** `serde_json`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SseEvent {
+    /// A stage update: which part of the turn is running.
+    Stage {
+        /// The stage name.
+        stage: String,
+    },
+    /// A chunk of answer text.
+    Chunk {
+        /// The text delta.
+        delta: String,
+    },
+    /// The turn completed successfully.
+    AnswerDone {
+        /// The validated answer.
+        answer: String,
+        /// Citation numbers used in the answer.
+        citations: Vec<usize>,
+        /// What each citation points at.
+        sources: Vec<serde_json::Value>,
+        /// The rewritten query (if any).
+        rewritten: Option<String>,
+        /// Whether the turn had search hits.
+        had_hits: bool,
+        /// The hits used.
+        hits: Vec<serde_json::Value>,
+    },
+    /// An error occurred.
+    Error {
+        /// The error message.
+        message: String,
+    },
+}
+
 /// Purpose: The chat WebSocket: one turn per client message.
 /// Contract: `WS /ws/{id}`; upgrades then runs `chat_loop`.
 async fn ws_chat(
@@ -736,6 +788,173 @@ async fn ws_chat(
     AxumPath(id): AxumPath<String>,
 ) -> axum::response::Response {
     ws.on_upgrade(move |socket| chat_loop(socket, state, id))
+}
+
+/// Purpose: The SSE endpoint: stream events for one session.
+///
+/// # Contract
+/// - **Serves:** the browser's `EventSource`; receives stage/chunk/answer_done events.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `app`.
+/// - **Down:** `AppState::sse_tx`, `SseEvent`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn sse_events(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> axum::response::Response {
+    let mut rx = state.sse_tx.subscribe();
+    let session_id = id.clone();
+
+    // Create a stream from the broadcast receiver, filtering for this session.
+    let stream = futures::stream::unfold(rx, move |mut rx| {
+        let session_id = session_id.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok((sid, event)) if sid == session_id => {
+                        let data =
+                            serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                        let event_type = match &event {
+                            SseEvent::Stage { .. } => "stage",
+                            SseEvent::Chunk { .. } => "chunk",
+                            SseEvent::AnswerDone { .. } => "answer_done",
+                            SseEvent::Error { .. } => "error",
+                        };
+                        let evt: Result<_, std::convert::Infallible> =
+                            Ok(axum::response::sse::Event::default()
+                                .event(event_type)
+                                .data(data));
+                        return Some((evt, rx));
+                    }
+                    Ok(_) => continue, // different session, skip
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+/// Purpose: The body of `POST /api/sessions/:id/messages`.
+///
+/// # Contract
+/// - **Serves:** `post_message`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `post_message`.
+/// - **Down:** serde.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct MessageBody {
+    /// The user's question.
+    content: String,
+}
+
+/// Purpose: Start a turn: run the question and stream events via SSE.
+///
+/// # Contract
+/// - **Serves:** the page's send action; the turn runs here, events go out via SSE.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `app`.
+/// - **Down:** `chat::run_turn`, `AppState::sse_tx`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn post_message(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MessageBody>,
+) -> Json<serde_json::Value> {
+    let state = state.clone();
+    let sid = id.clone();
+    let question = body.content.clone();
+    let sse_tx = state.sse_tx.clone();
+
+    // Run the turn in a blocking task; events are broadcast via SSE.
+    tokio::task::spawn_blocking(move || {
+        let index = state.index.lock().expect("index").clone_for_turn();
+        let model_arc = state.models.lock().expect("models").selected_model();
+        let mut guard = model_arc.as_ref().map(|m| m.lock().expect("model"));
+        let model_ref: Option<&mut dyn Model> = match guard.as_mut() {
+            Some(g) => {
+                let boxed: &mut Box<dyn Model> = &mut **g;
+                Some(boxed.as_mut())
+            }
+            None => None,
+        };
+
+        let emit = |evt: SseEvent| {
+            let _ = sse_tx.send((sid.clone(), evt));
+        };
+
+        let result = chat::run_turn(
+            &index,
+            &state.sessions,
+            &sid,
+            model_ref,
+            &question,
+            &mut |stage| {
+                emit(SseEvent::Stage {
+                    stage: stage.as_str().to_string(),
+                })
+            },
+            &mut |delta| {
+                emit(SseEvent::Chunk {
+                    delta: delta.to_string(),
+                })
+            },
+        );
+
+        match result {
+            Ok(turn) => {
+                // Extract data before moving `turn.citations`.
+                let citations = turn.citations.clone();
+                let sources: Vec<serde_json::Value> = turn
+                    .citations
+                    .iter()
+                    .filter_map(|n| {
+                        turn.hits.get(n - 1).map(|h| {
+                            serde_json::json!({
+                                "n": n,
+                                "chunk_id": h.chunk_id,
+                                "path": h.path,
+                                "heading_path": h.heading_path,
+                            })
+                        })
+                    })
+                    .collect();
+                let hits: Vec<serde_json::Value> = turn
+                    .hits
+                    .iter()
+                    .map(|h| {
+                        serde_json::json!({
+                            "chunk_id": h.chunk_id,
+                            "path": h.path,
+                            "heading_path": h.heading_path,
+                            "start_line": h.start_line,
+                            "end_line": h.end_line,
+                        })
+                    })
+                    .collect();
+                emit(SseEvent::AnswerDone {
+                    answer: turn.answer,
+                    citations,
+                    sources,
+                    rewritten: turn.rewritten,
+                    had_hits: turn.had_hits,
+                    hits,
+                });
+            }
+            Err(e) => {
+                emit(SseEvent::Error {
+                    message: e.to_string(),
+                });
+            }
+        }
+    });
+
+    Json(serde_json::json!({ "ok": true }))
 }
 
 /// Purpose: The per-connection loop: read a question, stream the answer, repeat.

@@ -54,6 +54,14 @@
   .think .dots i:nth-child(2) { animation-delay:.2s; }
   .think .dots i:nth-child(3) { animation-delay:.4s; }
   @keyframes blink { 0%,80%,100% { opacity:.25 } 40% { opacity:1 } }
+  /* The turn is not done until answer_done: spin at the end of the bubble for
+     the whole turn, so a pause between chunks can never read as "finished". */
+  .msg.assistant.live .txt::after {
+    content:""; display:inline-block; width:11px; height:11px; margin-left:7px;
+    border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%;
+    vertical-align:-1px; animation:spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform:rotate(360deg) } }
   .msg .cites { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; }
   .chip { background:var(--bg); border:1px solid var(--line); color:var(--dim); border-radius:12px; padding:2px 10px; font-size:12px; cursor:pointer; }
   .chip:hover { color:var(--text); border-color:var(--accent); }
@@ -89,7 +97,7 @@
   </div>
 <script>
 const $ = (s) => document.querySelector(s);
-let sessionId = null, ws = null, current = null;
+let sessionId = null, evtSource = null, current = null;
 let models = [], selectedModel = null;
 
 async function api(method, path, body) {
@@ -263,7 +271,7 @@ async function loadSessions() {
 
 async function delSession(id) {
   await api("DELETE", "/api/sessions/" + id);
-  if (id === sessionId) { sessionId = null; $("#msgs").innerHTML = ""; if (ws) ws.close(); }
+  if (id === sessionId) { sessionId = null; $("#msgs").innerHTML = ""; if (evtSource) evtSource.close(); }
   loadSessions();
 }
 
@@ -285,18 +293,22 @@ async function openSession(id) {
       addMsg("assistant", rec.content, rec.sources || []);
     }
   }
-  connectWs();
+  connectSse();
   loadSessions();
 }
 
-function connectWs() {
-  if (ws) ws.close();
-  // The scheme must follow the page's: an https page is forbidden from opening a
-  // plain ws:// socket (Mixed Content), which is what "cannot send" looks like
-  // behind a TLS-terminating proxy. Same expression as `loongagent web`.
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}`);
-  ws.onmessage = (ev) => {
+function connectSse() {
+  if (evtSource) evtSource.close();
+  // SSE is plain HTTP: no Upgrade header, no Mixed Content problem, nginx just
+  // proxies it. The browser reconnects automatically on network hiccups.
+  evtSource = new EventSource("/api/sessions/" + sessionId + "/events");
+  // The server tags every frame with an explicit `event:` name (stage, chunk,
+  // answer_done, error), so the browser fires a *named* event, not the default
+  // "message" event. A bare `onmessage` never sees those frames — that was the
+  // "stuck thinking" bug: the turn finished server-side, but the page never got
+  // answer_done until an F5 reloaded the history. Register the same handler for
+  // every named event, and keep `onmessage` as a fallback for any untagged frame.
+  const onEvent = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === "stage") {
       // Progress before any text: the bubble is never silent (spec §8).
@@ -308,6 +320,9 @@ function connectWs() {
       const t = current.querySelector(".txt");
       if (current._thinking) { t.textContent = ""; current._thinking = false; }
       t.textContent += m.delta;
+      // The gap before the first token and any pause between chunks must not
+      // read as "finished": the bubble keeps its spinner until answer_done.
+      setLive(current, true);
       scroll();
     } else if (m.type === "answer_done") {
       if (current) {
@@ -318,11 +333,13 @@ function connectWs() {
           current._thinking = false;
         }
         if (m.sources && m.sources.length) addChips(current, m.sources);
+        setLive(current, false);
       }
       current = null;
       scroll();
     } else if (m.type === "error") {
       // Never leave the bubble spinning: it is the one the user is watching.
+      if (current) setLive(current, false);
       if (current && current._thinking) {
         current.querySelector(".txt").textContent = "⚠ " + m.message;
         current._thinking = false;
@@ -332,11 +349,18 @@ function connectWs() {
       current = null;
     }
   };
-  ws.onclose = () => {
-    // A dropped socket must not look like a model still thinking.
-    if (current && current._thinking) {
-      current.querySelector(".txt").textContent = "⚠ connection closed";
-      current._thinking = false;
+  evtSource.onmessage = onEvent;
+  for (const name of ["stage", "chunk", "answer_done", "error"]) {
+    evtSource.addEventListener(name, onEvent);
+  }
+  evtSource.onerror = () => {
+    // EventSource reconnects automatically; only a fatal error reaches here.
+    if (current) {
+      setLive(current, false);
+      if (current._thinking) {
+        current.querySelector(".txt").textContent = "⚠ connection error";
+        current._thinking = false;
+      }
       current = null;
     }
   };
@@ -348,6 +372,7 @@ const STAGE_LABEL = { retrieving: "searching", answering: "writing" };
 function startThinking() {
   const d = addMsg("assistant", "");
   d._thinking = true;
+  setLive(d, true);
   const t = d.querySelector(".txt");
   const s = document.createElement("span");
   s.className = "think";
@@ -362,6 +387,14 @@ function startThinking() {
   t.appendChild(s);
   scroll();
   return d;
+}
+
+// The turn-level "still working" signal: while `live` is set the bubble carries
+// a spinner at its end (CSS, `.msg.assistant.live .txt::after`). It goes on the
+// moment the turn starts and comes off only on answer_done, error, or a dropped
+// connection — a pause between chunks can never read as a finished answer.
+function setLive(msgEl, live) {
+  msgEl.classList.toggle("live", !!live);
 }
 
 function setStage(msgEl, stage) {
@@ -406,13 +439,14 @@ async function showPreview(chunkId) {
 
 function scroll() { const m = $("#msgs"); m.scrollTop = m.scrollHeight; }
 
-function send() {
+async function send() {
   const text = $("#in").value.trim();
-  if (!text || !sessionId || !ws || ws.readyState !== 1) return;
+  if (!text || !sessionId) return;
   addMsg("user", text);
-  // Show the wait immediately; the server's first frame only confirms it.
+  // Show the wait immediately; the server's first event only confirms it.
   current = startThinking();
-  ws.send(JSON.stringify({ type: "user_message", content: text }));
+  // The question goes by POST; the answer comes back on the SSE stream.
+  await api("POST", "/api/sessions/" + sessionId + "/messages", { content: text });
   $("#in").value = "";
 }
 
@@ -440,7 +474,19 @@ document.addEventListener("keydown", (e) => {
 
 loadStatus();
 loadModels();
-loadSessions().then(() => { if (!sessionId) newSession(); });
+loadSessions().then(() => {
+  if (!sessionId) {
+    // F5 should not mean "new session": stay on the most recent one when there
+    // is one, and only create when the store is empty.
+    api("GET", "/api/sessions").then((sessions) => {
+      if (sessions && sessions.length > 0) {
+        openSession(sessions[0].id);
+      } else {
+        newSession();
+      }
+    });
+  }
+});
 </script>
 </body>
 </html>

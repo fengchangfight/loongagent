@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod chunk;
+
 /// Purpose: The settings one `kb` server run was started with.
 ///
 /// # Contract

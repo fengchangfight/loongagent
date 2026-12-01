@@ -426,6 +426,53 @@ impl Index {
         Ok(hits)
     }
 
+    /// Purpose: One chunk by id, with its source location, for the preview endpoint.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::web`'s `/api/chunk/{id}`.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web::chunk_preview`.
+    /// - **Down:** rusqlite query.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    pub fn chunk_by_id(&self, id: i64) -> Option<RawHit> {
+        self.conn
+            .query_row(
+                "SELECT id, doc, heading_path, text, start_line, end_line FROM chunks WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(RawHit {
+                        chunk_id: row.get(0)?,
+                        path: row.get(1)?,
+                        heading_path: row.get(2)?,
+                        text: row.get(3)?,
+                        start_line: row.get(4)?,
+                        end_line: row.get(5)?,
+                        rank: 0.0,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Purpose: A second handle on the same database file, for a blocking turn.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::web`'s `spawn_blocking` turn, which cannot hold the
+    ///   async thread's mutex across a blocking model call.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web::chat_loop`.
+    /// - **Down:** `rusqlite::Connection::open` on the same file.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    pub fn clone_for_turn(&self) -> Index {
+        let path: Option<PathBuf> = self.conn.path().map(PathBuf::from);
+        match path.and_then(|p| Connection::open(p).ok()) {
+            Some(conn) => Index { conn },
+            None => Index {
+                conn: Connection::open_in_memory().expect("memory fallback"),
+            },
+        }
+    }
+
     /// Purpose: Count indexed documents and chunks.
     ///
     /// # Contract

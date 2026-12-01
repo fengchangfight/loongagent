@@ -19,6 +19,7 @@ pub mod index;
 pub mod retrieve;
 pub mod session;
 pub mod watch;
+pub mod web;
 
 /// Purpose: The settings one `kb` server run was started with.
 ///

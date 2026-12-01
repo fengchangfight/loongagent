@@ -1,11 +1,11 @@
-//! Purpose: The KB's HTTP + WebSocket surface: sessions, status, chunk preview, cited chat.
+//! Purpose: The KB's HTTP + WebSocket surface: sessions, status, model selection, chunk preview, cited chat.
 //!
 //! # Contract
 //! - **Serves:** the browser page — the whole interactive KB experience.
 //! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
 //! - **Upstream:** `crate::serve` (and tests) start it.
 //! - **Downstream:** `crate::index::Index`, `crate::session::SessionStore`,
-//!   `crate::chat::run_turn`, axum.
+//!   `crate::models::ModelSet`, `crate::chat::run_turn`, axum.
 //! - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 //!
 //! One axum app, bound to 127.0.0.1 only. The page is a single self-contained
@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::chat;
 use crate::index::{Index, KbError};
+use crate::models::ModelSet;
 use crate::session::SessionStore;
 use loong_providers::Model;
 
@@ -35,20 +36,18 @@ use loong_providers::Model;
 /// - **Serves:** axum handlers.
 /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
 /// - **Up:** `app`.
-/// - **Down:** `Index`, `SessionStore`.
+/// - **Down:** `Index`, `SessionStore`, `ModelSet`.
 /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 #[derive(Clone)]
 pub struct AppState {
-    /// The KB root the server was started on.
+    /// The KB root the server was started on; the page shows it and the status reports it.
     pub root: Arc<PathBuf>,
     /// The index; handlers take the mutex per request.
     pub index: Arc<Mutex<Index>>,
     /// The session store.
     pub sessions: Arc<SessionStore>,
-    /// The answering model when one is configured; `None` = search-only mode.
-    pub model: Option<Arc<Mutex<Box<dyn Model>>>>,
-    /// The model name shown in the status bar, when one is configured.
-    pub model_name: Option<String>,
+    /// The profile's models and the server-wide selection (spec §8); empty = search-only.
+    pub models: Arc<Mutex<ModelSet>>,
 }
 
 /// Purpose: The axum router for the KB surface.
@@ -63,6 +62,8 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_page))
         .route("/api/status", get(status))
+        .route("/api/models", get(list_models))
+        .route("/api/models/select", axum::routing::post(select_model))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/session/:id/history", get(session_history))
@@ -74,23 +75,21 @@ pub fn app(state: AppState) -> Router {
 /// Purpose: Start the server on 127.0.0.1 in the background; return the port bound.
 ///
 /// # Contract
-/// - **Serves:** tests and `serve_with_model`.
+/// - **Serves:** tests and `crate::serve`.
 /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8
 ///   (loopback only). Port 0 asks the OS for a free port.
-/// - **Up:** `crate::serve` (via `serve_with_model`), `web_smoke` tests.
+/// - **Up:** `crate::serve`, `web_smoke` tests.
 /// - **Down:** `app`, tokio.
 /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
-pub fn spawn_on(root: &Path, port: u16, model: Option<Box<dyn Model>>) -> Result<u16, KbError> {
+pub fn spawn_on(root: &Path, port: u16, models: ModelSet) -> Result<u16, KbError> {
     let mut index = Index::open(root)?;
     index.sync_scan(root)?;
     let sessions = SessionStore::new(root)?;
-    let model_name = None; // the serve path fills the real name in
     let state = AppState {
         root: Arc::new(root.to_path_buf()),
         index: Arc::new(Mutex::new(index)),
         sessions: Arc::new(sessions),
-        model: model.map(|m| Arc::new(Mutex::new(m))),
-        model_name,
+        models: Arc::new(Mutex::new(models)),
     };
     // A background multi-thread runtime owns the server for the process's life.
     let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
@@ -136,18 +135,68 @@ async fn index_page() -> Html<&'static str> {
     Html(include_str!("../assets/kb.html"))
 }
 
-/// Purpose: `{root, files, chunks, model_configured}` for the status bar.
-/// Contract: `GET /api/status`.
+/// Purpose: `{root, files, chunks, model_configured, model}` for the header and status bar.
+/// Contract: `GET /api/status`; `root` is the absolute KB path the page displays (spec §8).
 async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let stats = state.index.lock().expect("index").stats();
+    let models = state.models.lock().expect("models");
     Json(serde_json::json!({
         "root": state.root.display().to_string(),
         "files": stats.files,
         "chunks": stats.chunks,
         "indexing": false,
-        "model_configured": state.model.is_some(),
-        "model": state.model_name,
+        "model_configured": !models.is_empty(),
+        "model": models.selected_name(),
     }))
+}
+
+/// Purpose: The model bar's data: every profile model and the one selected.
+///
+/// # Contract
+/// - **Serves:** the page's model bar (`GET /api/models`).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8
+///   (`{models:[{name}], selected}`).
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** `ModelSet::names`, `selected_name`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let models = state.models.lock().expect("models");
+    let names: Vec<serde_json::Value> = models
+        .names()
+        .into_iter()
+        .map(|name| serde_json::json!({ "name": name }))
+        .collect();
+    Json(serde_json::json!({
+        "models": names,
+        "selected": models.selected_name(),
+        "configured": !models.is_empty(),
+    }))
+}
+
+/// Purpose: The body of `POST /api/models/select`.
+///
+/// # Contract
+/// - **Serves:** `select_model`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `select_model`.
+/// - **Down:** serde.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct SelectBody {
+    name: String,
+}
+
+/// Purpose: Switch the server-wide selected model; an unknown name changes nothing.
+/// Contract: `POST /api/models/select {name}`; the choice is shared by every tab (spec §8).
+async fn select_model(
+    State(state): State<AppState>,
+    Json(body): Json<SelectBody>,
+) -> Json<serde_json::Value> {
+    let mut models = state.models.lock().expect("models");
+    match models.select(&body.name) {
+        Ok(()) => Json(serde_json::json!({ "selected": models.selected_name() })),
+        Err(e) => Json(serde_json::json!({ "error": e })),
+    }
 }
 
 /// Purpose: The session list for the sidebar.
@@ -286,12 +335,15 @@ async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
         // run_turn is blocking (sync model calls): run it off the async threads.
         let outcome = tokio::task::spawn_blocking(move || {
             let index = state.index.lock().expect("index").clone_for_turn();
-            let model_arc = state.model.clone();
             let mut deltas: Vec<String> = Vec::new();
             let result = {
-                let mut model_guard = model_arc.as_ref().map(|m| m.lock().expect("model"));
-                // Box<dyn Model> derefs to dyn Model for the &mut trait call.
-                let model_ref: Option<&mut dyn Model> = match model_guard.as_mut() {
+                // The selection is server-wide (spec §8): read it per turn, so a
+                // switch made in another tab applies to the next question here.
+                // Only this model is locked for the turn, never the set.
+                let model_arc = state.models.lock().expect("models").selected_model();
+                let mut guard = model_arc.as_ref().map(|m| m.lock().expect("model"));
+                // One reborrow: MutexGuard → Box<dyn Model> → dyn Model.
+                let model_ref: Option<&mut dyn Model> = match guard.as_mut() {
                     Some(g) => {
                         let boxed: &mut Box<dyn Model> = &mut **g;
                         Some(boxed.as_mut())

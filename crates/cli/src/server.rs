@@ -471,42 +471,58 @@ fn build_models(
     }
     let mut built = Vec::new();
     for spec in &settings.models {
-        let model = match spec.kind.as_str() {
-            "openai-compat" => {
-                let base_url = resolve_reference(Some(&spec.base_url), &base)
-                    .or_else(|| std::env::var("LOONGAGENT_BASE_URL").ok())
-                    .ok_or_else(|| {
-                        format!("model {:?}: base_url could not be resolved", spec.name)
-                    })?;
-                let key = resolve_reference(spec.api_key.as_deref(), &base)
-                    .or_else(|| std::env::var("LOONGAGENT_API_KEY").ok());
-                // Only warn when a key is actually needed. A loopback endpoint does
-                // not authenticate — an Ollama or llama.cpp server on this machine
-                // answers a keyless request with 200, measured — so the old
-                // unconditional warning cried wolf on every local setup and sent
-                // people looking for a key that does not exist.
-                if key.is_none() && endpoint_authenticates(&base_url) {
-                    eprintln!(
-                        "[config] model {:?} has no usable api_key — the provider will answer 401",
-                        spec.name
-                    );
-                }
-                let mut adapter = OpenAiCompat::new(base_url, spec.model.clone(), key);
-                if let Some(tokens) = spec.max_context_size {
-                    adapter = adapter.with_context_window(tokens);
-                }
-                Box::new(adapter) as Box<dyn Model>
-            }
-            other => {
-                return Err(format!(
-                    "model {:?} asks for adapter {other:?}, which this build does not have",
-                    spec.name
-                ))
-            }
-        };
-        built.push((spec.name.clone(), model));
+        built.push((spec.name.clone(), build_model_from_spec(spec, &base)?));
     }
     Ok(built)
+}
+
+/// Purpose: Build one adapter from a profile `[[models]]` entry.
+///
+/// # Contract
+/// - **Serves:** `build_models` here and `crate::kb` — `loongagent kb` reads the
+///   same `[[models]]` list as `loongagent web`, so both must build identically
+///   (spec §10: one place to configure a model, not two).
+/// - **Design:** `docs/design/config-routing.md` §8;
+///   `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `build_models`, `crate::kb::run`.
+/// - **Down:** `resolve_reference`, `OpenAiCompat::new`.
+/// - **Verify:** `cargo test -p loongagent`.
+pub(crate) fn build_model_from_spec(
+    spec: &loong_config::ModelSpec,
+    base: &Path,
+) -> Result<Box<dyn Model>, String> {
+    let model = match spec.kind.as_str() {
+        "openai-compat" => {
+            let base_url = resolve_reference(Some(&spec.base_url), base)
+                .or_else(|| std::env::var("LOONGAGENT_BASE_URL").ok())
+                .ok_or_else(|| format!("model {:?}: base_url could not be resolved", spec.name))?;
+            let key = resolve_reference(spec.api_key.as_deref(), base)
+                .or_else(|| std::env::var("LOONGAGENT_API_KEY").ok());
+            // Only warn when a key is actually needed. A loopback endpoint does
+            // not authenticate — an Ollama or llama.cpp server on this machine
+            // answers a keyless request with 200, measured — so the old
+            // unconditional warning cried wolf on every local setup and sent
+            // people looking for a key that does not exist.
+            if key.is_none() && endpoint_authenticates(&base_url) {
+                eprintln!(
+                    "[config] model {:?} has no usable api_key — the provider will answer 401",
+                    spec.name
+                );
+            }
+            let mut adapter = OpenAiCompat::new(base_url, spec.model.clone(), key);
+            if let Some(tokens) = spec.max_context_size {
+                adapter = adapter.with_context_window(tokens);
+            }
+            Box::new(adapter) as Box<dyn Model>
+        }
+        other => {
+            return Err(format!(
+                "model {:?} asks for adapter {other:?}, which this build does not have",
+                spec.name
+            ))
+        }
+    };
+    Ok(model)
 }
 
 /// Purpose: Build one named adapter: a provider double, the real OpenAI-compatible client, or the unconfigured stand-in.

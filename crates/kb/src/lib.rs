@@ -4,7 +4,7 @@
 //! - **Serves:** `loongagent kb` — a standalone web surface over a directory of markdown notes.
 //! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md`.
 //! - **Upstream:** `loong_cli::kb` (the `kb` subcommand); nothing else imports this crate.
-//! - **Downstream:** `loong-config`, `loong-providers`, rusqlite; later tasks add the index, watcher, retriever, sessions, chat and web modules.
+//! - **Downstream:** `crate::index`, `crate::models`, `loong-providers`, rusqlite; axum for the web surface.
 //! - **Verify:** `cargo test -p loong-kb` plus `cargo test -p loongagent --test kb_cmd`.
 //!
 //! The markdown files are the only source of truth; everything under
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub mod chat;
 pub mod chunk;
 pub mod index;
+pub mod models;
 pub mod retrieve;
 pub mod session;
 pub mod watch;
@@ -24,7 +25,7 @@ pub mod web;
 /// Purpose: The settings one `kb` server run was started with.
 ///
 /// # Contract
-/// - **Serves:** `serve`; the CLI builds one from its flags.
+/// - **Serves:** `serve`; the CLI builds one from its flags and the profile.
 /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 and §10.
 /// - **Up:** `crates/cli/src/kb.rs`.
 /// - **Down:** `serve`.
@@ -34,20 +35,23 @@ pub struct ServeOptions {
     pub port: u16,
     /// Drop and rebuild the index before serving (`--reindex`).
     pub reindex: bool,
-    /// Answering model override (`--model`); `None` uses the configured provider model.
-    pub model: Option<String>,
-    /// Query-expansion model override (`--expand-model`); `None` follows `model`.
+    /// The profile's `[[models]]`, built by the CLI; empty = search-only mode (spec §10).
+    pub models: Vec<models::ModelSlot>,
+    /// Which model starts selected (`--model`, else the profile's `[router] default`).
+    pub selected: Option<String>,
+    /// Query-expansion model override (`--expand-model`); parsed but not wired yet (spec §10).
     pub expand_model: Option<String>,
 }
 
 impl Default for ServeOptions {
-    /// Purpose: The defaults the spec fixes: port 3310, no rebuild, no overrides.
+    /// Purpose: The defaults the spec fixes: port 3310, no rebuild, no models.
     /// Contract: `crates/cli/src/kb.rs` fills unset flags from here.
     fn default() -> Self {
         Self {
             port: 3310,
             reindex: false,
-            model: None,
+            models: Vec::new(),
+            selected: None,
             expand_model: None,
         }
     }
@@ -83,12 +87,22 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
     };
 
     // No model configured is fine: the KB still serves search without synthesis.
-    let model = build_model(opts.model.as_deref());
-    if model.is_none() {
+    let model_set = models::ModelSet::new(opts.models, opts.selected.as_deref());
+    if model_set.is_empty() {
         eprintln!("loongagent kb: no provider model configured; serving search only");
+    } else {
+        eprintln!(
+            "loongagent kb: models {} (selected {})",
+            model_set.names().join(", "),
+            model_set.selected_name().unwrap_or("-")
+        );
+    }
+    if opts.expand_model.is_some() {
+        // Honest about a flag that is parsed but has no effect yet (spec §10).
+        eprintln!("loongagent kb: note: --expand-model is not wired yet; it has no effect");
     }
 
-    let port = web::spawn_on(&root, opts.port, model).map_err(|e| e.to_string())?;
+    let port = web::spawn_on(&root, opts.port, model_set).map_err(|e| e.to_string())?;
     eprintln!(
         "loongagent kb: serving {} at http://127.0.0.1:{port}",
         root.display()
@@ -100,24 +114,4 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-}
-
-/// Purpose: Build the answering model from config and the `--model` override.
-///
-/// # Contract
-/// - **Serves:** `serve`. `None` means search-only mode (spec §10).
-/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
-/// - **Up:** `serve`.
-/// - **Down:** `loong_config`, `loong_providers::OpenAiCompat`.
-/// - **Verify:** `cargo test -p loong-kb`.
-fn build_model(model: Option<&str>) -> Option<Box<dyn loong_providers::Model>> {
-    let base = std::env::var("LOONGAGENT_BASE_URL").ok()?;
-    let name = model
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("LOONGAGENT_MODEL").ok())
-        .unwrap_or_else(|| "local".to_string());
-    let key = std::env::var("LOONGAGENT_API_KEY").ok();
-    Some(Box::new(loong_providers::OpenAiCompat::new(
-        base, name, key,
-    )))
 }

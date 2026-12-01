@@ -227,11 +227,41 @@ pattern as `crates/web`, served by an independent axum server. Two views:
   a status line showing KB root, file count, and index state
   (`indexing 42/…` / `ready`).
 
+### Header: where the knowledge base is
+
+A knowledge base is a directory, so the page always says which one. The
+header shows the absolute KB root with the middle elided when the line is
+narrow (the first and last segments always stay readable), the full path in a
+tooltip, and a click that copies it. The path comes from `root` in
+`GET /api/status`; nothing new is stored.
+
+### Header: model selection
+
+Chat needs a model, so the page offers every model the profile defines —
+the same `[[models]]` list `loongagent web` shows, not a separate KB list.
+The bar renders one slot per model, all on screen, the current one lit; a
+click switches, and `alt+n` / `alt+p` cycle. It deliberately omits
+`loongagent web`'s "add a model" panel: that edits the profile and is not a
+knowledge-base concern (spec §13).
+
+Selection is **server-wide**, not per session or per tab: there is one KB
+process, one selected model, and every tab shows the same one (a reload
+re-reads it). Two flags shape it: `--model NAME` picks the model selected at
+startup, and without it the profile's `[router] default` wins, falling back to
+the first `[[models]]` entry.
+
+`GET /api/models` returns `{models:[{name}], selected}`, and
+`POST /api/models/select` `{name}` switches and echoes `{selected}`; an
+unknown name is a 400-style `{error}` and changes nothing. When the profile
+defines no model the page shows the §10 search-only banner and the bar is
+hidden.
+
 Transport: one WebSocket per chat for the turn stream, mirroring the web
 crate's bridge pattern but with a far smaller message vocabulary
 (`user_message`, `chunk`, `answer_done{citations}`, `error`). HTTP endpoints:
 `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}`,
-`GET /api/session/{id}/history`, `GET /api/chunk/{id}`, `GET /api/status`.
+`GET /api/session/{id}/history`, `GET /api/chunk/{id}`, `GET /api/status`,
+`GET /api/models`, `POST /api/models/select`.
 The server binds `127.0.0.1` only; `--port` selects the port; the CLI prints
 the URL and tries to open the browser, like `loongagent web`.
 
@@ -251,17 +281,28 @@ session is deleting the file.
 
 ## 10. Provider configuration
 
-The KB reads the same remote provider config as the main agent
-(`providers.remote` in the config tree via `loong_config`): base URL, api_key
-(env-first resolution), model. A KB needs a chat-completions-compatible
-endpoint for expansion and answering. When no provider is configured, the
-server still starts: retrieval works with raw keyword queries and the UI
-shows retrieved chunks with a clear "no model configured — showing search
-results only" banner instead of synthesized answers. This keeps the KB useful
-as a pure search interface.
+A KB needs a chat-completions-compatible endpoint for expansion and answering.
+It reads **the same model list as `loongagent web`**: the `[[models]]` entries
+in the config tree (`~/.loongagent/local.toml` locally, or a `--profile` file),
+each with its name, provider kind, endpoint and api_key reference. The key
+reference is resolved by the same code path and with the same env-first rules
+as the main agent, so there is one place to configure a model, not two. The
+`LOONGAGENT_BASE_URL` / `LOONGAGENT_MODEL` / `LOONGAGENT_API_KEY` environment
+pair is read only as a fallback when the profile defines no model at all, so a
+script that never wrote a profile still answers.
 
-Expansion and answering use the same provider but separate model overrides
-are allowed via flags (`--expand-model`, `--model`).
+The KB picks one model per turn from that list (spec §8: the choice is
+server-wide). `--model NAME` selects the startup model; otherwise `[router]
+default` wins, then the first entry.
+
+When no provider is configured, the server still starts: retrieval works with
+raw keyword queries and the UI shows retrieved chunks with a clear "no model
+configured — showing search results only" banner instead of synthesized
+answers. This keeps the KB useful as a pure search interface.
+
+Expansion and answering use the selected model. `--expand-model` is parsed but
+not wired yet: it has no effect, and the CLI says so at startup rather than
+silently ignoring it.
 
 ## 11. Failure modes
 

@@ -8,10 +8,19 @@
   :root { --bg:#0f1115; --panel:#161a22; --line:#262c38; --text:#e6e9ef; --dim:#8a93a6; --accent:#4f8cff; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.5 -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
-  #top { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
-  #top h1 { font-size:15px; margin:0; font-weight:600; }
-  #status { color:var(--dim); font-size:12px; margin-left:auto; }
-  #new { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; }
+  #top { display:flex; flex-direction:column; gap:8px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  #toptop { display:flex; align-items:center; gap:12px; min-width:0; }
+  #top h1 { font-size:15px; margin:0; font-weight:600; white-space:nowrap; }
+  #root { color:var(--dim); font-size:12px; font-family:ui-monospace,"SF Mono",Menlo,monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; min-width:0; }
+  #root:hover { color:var(--text); }
+  #root.copied { color:var(--accent); }
+  #status { color:var(--dim); font-size:12px; margin-left:auto; white-space:nowrap; }
+  #new { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; white-space:nowrap; }
+  #models { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  #models .label { color:var(--dim); font-size:12px; margin-right:2px; }
+  .model { background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:12px; padding:3px 11px; font-size:12px; cursor:pointer; font-family:inherit; }
+  .model:hover { color:var(--text); border-color:var(--accent); }
+  .model.on { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   #main { flex:1; display:flex; min-height:0; }
   #sidebar { width:230px; border-right:1px solid var(--line); overflow-y:auto; padding:8px; }
   .sess { padding:8px 10px; border-radius:6px; cursor:pointer; margin-bottom:4px; }
@@ -38,9 +47,13 @@
 </head>
 <body>
   <div id="top">
-    <h1>loongagent kb</h1>
-    <button id="new">+ New session</button>
-    <span id="status">…</span>
+    <div id="toptop">
+      <h1>loongagent kb</h1>
+      <span id="root" title=""></span>
+      <span id="status">…</span>
+      <button id="new">+ New session</button>
+    </div>
+    <div id="models"></div>
   </div>
   <div id="main">
     <div id="sidebar"></div>
@@ -56,15 +69,79 @@
 <script>
 const $ = (s) => document.querySelector(s);
 let sessionId = null, ws = null, current = null, hitsByNum = {};
+let models = [], selectedModel = null;
 
 async function api(method, path, body) {
   const r = await fetch(path, { method, headers: {"Content-Type":"application/json"}, body: body ? JSON.stringify(body) : undefined });
   return r.json();
 }
 
+// A knowledge base is a directory, so the header always says which one.
+// Long paths keep their head and their meaningful tail; the tooltip and a
+// click (copy) always carry the full path.
+function elidePath(p) {
+  const parts = p.split("/").filter(Boolean);
+  if (parts.length <= 4) return p;
+  return "/" + [parts[0], "…", ...parts.slice(-2)].join("/");
+}
+
+function showRoot(p) {
+  const el = $("#root");
+  el.textContent = elidePath(p);
+  el.title = p + "\n(click to copy)";
+  el.onclick = async () => {
+    try { await navigator.clipboard.writeText(p); } catch (_) {}
+    el.classList.add("copied");
+    setTimeout(() => el.classList.remove("copied"), 600);
+  };
+}
+
 async function loadStatus() {
   const s = await api("GET", "/api/status");
-  $("#status").textContent = `${s.files} files · ${s.chunks} chunks` + (s.model ? ` · ${s.model}` : s.model_configured ? "" : " · no model (search only)");
+  showRoot(s.root);
+  $("#status").textContent = `${s.files} files · ${s.chunks} chunks` + (s.model_configured ? "" : " · no model (search only)");
+}
+
+// The model bar mirrors `loongagent web`: every configured model on screen, the
+// current one lit, click to switch. The choice is server-wide (spec §8).
+async function loadModels() {
+  const d = await api("GET", "/api/models");
+  models = d.models || [];
+  selectedModel = d.selected;
+  renderModels();
+}
+
+function renderModels() {
+  const el = $("#models");
+  el.innerHTML = "";
+  if (!models.length) { el.style.display = "none"; return; }
+  el.style.display = "flex";
+  const label = document.createElement("span");
+  label.className = "label";
+  label.textContent = "model";
+  el.appendChild(label);
+  models.forEach((m, i) => {
+    const b = document.createElement("button");
+    b.className = "model" + (m.name === selectedModel ? " on" : "");
+    b.textContent = m.name;
+    b.title = i < 9 ? `alt+${i + 1}` : "";
+    b.onclick = () => selectModel(m.name);
+    el.appendChild(b);
+  });
+}
+
+async function selectModel(name) {
+  const r = await api("POST", "/api/models/select", { name });
+  if (r.error) return;
+  selectedModel = r.selected;
+  renderModels();
+}
+
+function cycleModel(step) {
+  if (models.length < 2) return;
+  const i = models.findIndex((m) => m.name === selectedModel);
+  const next = models[(i + step + models.length) % models.length];
+  selectModel(next.name);
 }
 
 async function loadSessions() {
@@ -173,7 +250,19 @@ $("#send").onclick = send;
 $("#in").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
 $("#new").onclick = newSession;
 
+// alt+n / alt+p cycle the model, alt+1..9 pick one directly (as in loongagent web).
+document.addEventListener("keydown", (e) => {
+  if (!e.altKey) return;
+  if (e.key === "n" || e.key === "ArrowDown") { e.preventDefault(); cycleModel(1); return; }
+  if (e.key === "p" || e.key === "ArrowUp") { e.preventDefault(); cycleModel(-1); return; }
+  if (/^[1-9]$/.test(e.key)) {
+    const m = models[Number(e.key) - 1];
+    if (m) { e.preventDefault(); selectModel(m.name); }
+  }
+});
+
 loadStatus();
+loadModels();
 loadSessions().then(() => { if (!sessionId) newSession(); });
 </script>
 </body>

@@ -126,7 +126,10 @@ Markdown is split on ATX headings (`#`…`######`). A chunk is the text under a
 heading until the next heading of same-or-higher level. Chunks longer than
 ~1200 characters are split at paragraph boundaries with one paragraph of
 overlap; chunks under ~200 characters are merged with the previous chunk in
-the same section. Each chunk records: document path, heading path, start and
+the same section. Paragraph boundaries win over the cap: when a window holds a
+single paragraph the next chunk starts at the following paragraph (there is
+nothing to overlap), and one paragraph longer than the cap is kept whole rather
+than cut mid-paragraph. Each chunk records: document path, heading path, start and
 end line numbers (1-based), and its ordinal position. Frontmatter (YAML
 `---` block) is parsed only for `title` and `tags`; the frontmatter body is
 not indexed as content.
@@ -137,9 +140,16 @@ not indexed as content.
   non-content dirs like `.git`, `node_modules`), compare mtime+size against
   `documents`, and re-index new/changed/deleted files. At ≤10k files this is
   a few seconds of stat calls plus parsing only what changed.
-- **Watcher**: `notify` watches the root recursively; create/modify events
-  debounce 500 ms per path and re-index that file; delete events remove its
-  chunks. Debounced batches cap at one re-index transaction per second.
+- **Watcher**: `notify` watches the root shallowly and every content directory
+  below it recursively, using the same exclusions as the scan (`.git`,
+  `.loongagent-kb`, `node_modules`, `target`). Watching `target/` recursively is
+  what makes the OS refuse the watches when the KB is started at a repository
+  root, so it is never watched; a directory created at the root while the
+  server runs is watched from then on. Create/modify events debounce 500 ms per
+  path and re-index that file; delete events remove its chunks. Debounced
+  batches cap at one re-index transaction per second. If the OS still refuses a
+  watch, the server warns and keeps serving: the startup scan is correct, and
+  edits are picked up on restart.
 - **Full rebuild**: `loongagent kb --reindex` drops and rebuilds the index.
   Since the index is derived, corruption is recoverable by deleting
   `.loongagent-kb/index.db`.

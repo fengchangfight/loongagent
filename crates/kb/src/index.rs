@@ -278,6 +278,28 @@ impl Index {
         Ok(report)
     }
 
+    /// Purpose: Index every markdown file under one directory, relative to the KB root.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::watch` — a directory created while serving is watched
+    ///   from then on, but files written into it before the watch attaches would be
+    ///   missed, so the watcher indexes the subtree once.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `crate::watch::spawn_with_debounce`.
+    /// - **Down:** `walk_markdown`, `index_file`.
+    /// - **Verify:** `cargo test -p loong-kb watch`.
+    pub fn sync_dir(&mut self, root: &Path, rel_dir: &str) -> Result<(), KbError> {
+        let sub = root.join(rel_dir);
+        for rel_path in walk_markdown(&sub)? {
+            let rel = format!(
+                "{rel_dir}/{}",
+                rel_path.to_string_lossy().replace('\\', "/")
+            );
+            self.index_file(root, &rel)?;
+        }
+        Ok(())
+    }
+
     /// Purpose: Parse, chunk, and replace one file's rows in a single transaction.
     ///
     /// # Contract
@@ -541,6 +563,16 @@ impl Index {
     }
 }
 
+/// Purpose: Directories that never hold content, skipped by the scan and the watcher alike.
+///
+/// # Contract
+/// - **Serves:** `walk_markdown` (scan) and `crate::watch` (live re-index).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+/// - **Up:** no caller passes it in; both readers take it as a constant.
+/// - **Down:** `std::path` comparisons only.
+/// - **Verify:** `cargo test -p loong-kb index`.
+pub(crate) const SKIP_DIRS: [&str; 4] = [".git", ".loongagent-kb", "node_modules", "target"];
+
 /// Purpose: List every indexable markdown path under root, relative, skipping
 /// excluded directories (`.git`, `.loongagent-kb`, `node_modules`, `target`).
 ///
@@ -551,7 +583,6 @@ impl Index {
 /// - **Down:** `std::fs::read_dir`.
 /// - **Verify:** `cargo test -p loong-kb index`.
 fn walk_markdown(root: &Path) -> Result<Vec<PathBuf>, KbError> {
-    const SKIP: [&str; 4] = [".git", ".loongagent-kb", "node_modules", "target"];
     let mut out = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -561,7 +592,7 @@ fn walk_markdown(root: &Path) -> Result<Vec<PathBuf>, KbError> {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                if !SKIP.contains(&name.as_str()) {
+                if !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push(path);
                 }
             } else if name.ends_with(".md") {

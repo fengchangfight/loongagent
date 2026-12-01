@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::index::{Index, KbError};
+use crate::index::{Index, KbError, SKIP_DIRS};
 
 /// Purpose: The running watcher; dropping it stops the thread.
 ///
@@ -72,16 +72,50 @@ pub fn spawn_with_debounce(
     use notify::{RecursiveMode, Watcher};
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx).map_err(|e| KbError(e.to_string()))?;
+    // Spec §5: the root is watched shallowly and each content directory below it
+    // recursively. A recursive watch on the root would descend into `target/`
+    // (18k directories in this repository) and the OS refuses the watches.
     watcher
-        .watch(&root, RecursiveMode::Recursive)
+        .watch(&root, RecursiveMode::NonRecursive)
         .map_err(|e| KbError(e.to_string()))?;
+    let mut watched: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let dirs = std::fs::read_dir(&root)
+        .map(|rd| {
+            let mut v: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    !p.file_name()
+                        .map(|n| SKIP_DIRS.contains(&n.to_string_lossy().as_ref()))
+                        .unwrap_or(true)
+                })
+                .collect();
+            v.sort();
+            v
+        })
+        .unwrap_or_default();
+    for dir in dirs {
+        if let Some(name) = dir.file_name() {
+            watched.insert(name.to_string_lossy().into_owned());
+        }
+        if let Err(e) = watcher.watch(&dir, RecursiveMode::Recursive) {
+            eprintln!(
+                "loongagent kb: not watching {} ({e}); its notes are indexed on restart",
+                dir.display()
+            );
+        }
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let thread = std::thread::spawn(move || {
         // Keep the watcher alive on this thread; dropping it ends events.
-        let _watcher = watcher;
+        let mut watcher = watcher;
         let mut pending: std::collections::HashMap<PathBuf, std::time::Instant> =
             std::collections::HashMap::new();
+        // Directories that appeared at the root while serving; each is indexed once
+        // because a file written there before the watch attached sends no event.
+        let mut fresh_dirs: Vec<String> = Vec::new();
         loop {
             if stop_thread.load(Ordering::SeqCst) {
                 return;
@@ -89,6 +123,23 @@ pub fn spawn_with_debounce(
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok(event)) => {
                     for path in event.paths {
+                        // A directory created at the root is content from now on:
+                        // start watching it so its notes are not missed.
+                        if path.parent() == Some(root.as_path()) && path.is_dir() {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if !SKIP_DIRS.contains(&name.as_str()) && watched.insert(name.clone()) {
+                                match watcher.watch(&path, RecursiveMode::Recursive) {
+                                    Ok(()) => fresh_dirs.push(name),
+                                    Err(e) => eprintln!(
+                                        "loongagent kb: not watching {} ({e}); restart to pick up its notes",
+                                        path.display()
+                                    ),
+                                }
+                            }
+                        }
                         pending.insert(path, std::time::Instant::now());
                     }
                 }
@@ -101,7 +152,7 @@ pub fn spawn_with_debounce(
                 .filter(|(_, t)| now.duration_since(**t) >= debounce)
                 .map(|(p, _)| p.clone())
                 .collect();
-            if ready.is_empty() {
+            if ready.is_empty() && fresh_dirs.is_empty() {
                 continue;
             }
             for p in &ready {
@@ -111,16 +162,16 @@ pub fn spawn_with_debounce(
                 Ok(i) => i,
                 Err(_) => continue,
             };
+            for name in fresh_dirs.drain(..) {
+                let _ = idx.sync_dir(&root, &name);
+            }
             for abs in ready {
                 let Ok(rel) = abs.strip_prefix(&root) else {
                     continue;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.starts_with(".loongagent-kb/")
-                    || rel.starts_with(".git/")
-                    || rel.contains("/node_modules/")
-                    || !rel.ends_with(".md")
-                {
+                // Same exclusions as the scan: a skipped directory never enters the index.
+                if !rel.ends_with(".md") || rel.split('/').any(|s| SKIP_DIRS.contains(&s)) {
                     continue;
                 }
                 if abs.exists() {
@@ -202,6 +253,65 @@ mod tests {
             "orphan chunk references old lines: {lines:?}"
         );
         drop(idx);
+        drop(handle);
+    }
+
+    /// Purpose: A skipped directory is never watched nor indexed (spec §5: `target` stays out).
+    #[test]
+    fn skipped_directory_stays_out() {
+        let root = root();
+        fs::write(root.join("a.md"), "# A\n\nalpha body text here\n").expect("write a");
+        fs::create_dir_all(root.join("target").join("debug")).expect("mkdir target");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        let index = Arc::new(Mutex::new(index));
+        let handle = spawn_with_debounce(root.clone(), index.clone(), Duration::from_millis(100))
+            .expect("spawn");
+
+        // A note inside target/ must not enter the index, even when written live.
+        fs::write(
+            root.join("target").join("debug").join("build.md"),
+            "# Build\n\nnoise from the build dir\n",
+        )
+        .expect("write target note");
+        fs::write(
+            root.join("a.md"),
+            "# A\n\nalpha body text here, now longer\n",
+        )
+        .expect("rewrite a");
+        wait_for("the live rewrite to apply", || {
+            let idx = index.lock().expect("lock");
+            idx.stats().files == 1
+                && idx
+                    .fts_query("longer", 5)
+                    .map(|hits| hits.iter().any(|h| h.path == "a.md"))
+                    .unwrap_or(false)
+        });
+        let idx = index.lock().expect("lock");
+        assert_eq!(idx.stats().files, 1, "target/note must not be indexed");
+        drop(idx);
+        drop(handle);
+    }
+
+    /// Purpose: A directory created at the root while serving is watched (spec §5).
+    #[test]
+    fn new_root_directory_is_watched() {
+        let root = root();
+        fs::write(root.join("a.md"), "# A\n\nalpha body text here\n").expect("write a");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        let index = Arc::new(Mutex::new(index));
+        let handle = spawn_with_debounce(root.clone(), index.clone(), Duration::from_millis(100))
+            .expect("spawn");
+
+        let sub = root.join("later");
+        fs::create_dir(&sub).expect("mkdir later");
+        // Written immediately: the watch may attach after this write, and the
+        // subtree scan is what must still pick it up.
+        fs::write(sub.join("n.md"), "# N\n\nnotes written later on\n").expect("write n.md");
+        wait_for("the new directory to be indexed", || {
+            index.lock().expect("lock").stats().files == 2
+        });
         drop(handle);
     }
 }

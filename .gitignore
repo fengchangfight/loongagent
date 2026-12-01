@@ -77,6 +77,11 @@ logs/
 # Personal instruction files, wherever a workspace keeps one.
 AGENTS.local.md
 
+# The knowledge base's derived index, created at the root `loongagent kb` is started in.
+# The markdown beside it is the source of truth and is never written; the index can be
+# dropped and rebuilt at any time (`loongagent kb --reindex`).
+.loongagent-kb/
+
 # Harness session-memory scratch: a timestamp and a uuid, never a project file.
 *.ses
 

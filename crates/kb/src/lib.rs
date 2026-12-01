@@ -71,8 +71,16 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
     index.sync_scan(&root).map_err(|e| e.to_string())?;
     let index = std::sync::Arc::new(std::sync::Mutex::new(index));
 
-    // The watcher keeps the index in step while the server runs.
-    let _watcher = watch::spawn(root.clone(), index.clone()).map_err(|e| e.to_string())?;
+    // The watcher keeps the index in step while the server runs. If the OS
+    // refuses the watches, keep serving: the scan above is already correct and
+    // spec §5 says the warning is enough (edits apply on restart).
+    let _watcher = match watch::spawn(root.clone(), index.clone()) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("loongagent kb: file watching unavailable ({e}); edits apply on restart");
+            None
+        }
+    };
 
     // No model configured is fine: the KB still serves search without synthesis.
     let model = build_model(opts.model.as_deref());

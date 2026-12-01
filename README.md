@@ -10,16 +10,15 @@
 - **本地版（默认）**：`loongagent`（或显式 `loongagent tui`），模型可以是本机 ollama，也可以是你自己的 API key；
   配置、密钥、会话都在 `~/.loongagent/` 下，别人碰不到。
 - **控制面**：显式 `--centered` 才走企业侧；用**签名 pack** 下发 profile：包由 Ed25519 签发、本地按固定公钥验签，
-  验不过就用不了，模型/端点/密钥不进用户配置。**但本机的 org 层文件
-  `/etc/loongagent/profile.toml` 不签名**，它只是管理员拥有的文件，不能叫防篡改。
+  验不过就用不了，模型/端点/密钥不进用户配置。**但本机的 org 层文件 `/etc/loongagent/profile.toml` 不签名**，
+  它只是管理员拥有的文件，不能叫防篡改。
   两条路共用同一个内核，本地版不需要它。
 
 ![loongagent TUI](screenshottui.png)
 
-*状态栏 `[1] deepseek-flash [2] qwen3.7-flash [3] k3 [4] qwen2.5:7b-instruct`：
-云端模型和本机 ollama 模型并排，`alt+1..4` 或 `/1../4` 一键切。下面每一行工具调用都带着
-`policy: allow by builtin:write_workspace`，顶部的 `[sandbox] filesystem boundary enforced by landlock`
-说明进程边界是真在生效，不是声明。*
+*状态栏 `[1] deepseek-flash [2] qwen3.7-flash [3] k3 [4] qwen2.5:7b-instruct`：云端模型和本机 ollama
+模型并排，`alt+1..4` 或 `/1../4` 一键切。每行工具调用都带着 `policy: allow by builtin:write_workspace`，
+顶部 `[sandbox] filesystem boundary enforced by landlock` 说明进程边界是真在生效，不是声明。*
 
 ---
 
@@ -31,8 +30,7 @@
   细节见 [docs/context/README.md](docs/context/README.md) 与
   [docs/runbooks/control-plane.md](docs/runbooks/control-plane.md)。
 
-三层是同一套存储、同一套引用语义、同一个 API，只改变**谁生成理解层**；模型不可达时按段
-降级回 digest，不是整段失效。
+三层是同一套存储、同一套引用语义、同一个 API，只改变**谁生成理解层**；模型不可达时按段降级回 digest。
 
 ---
 
@@ -70,10 +68,9 @@ profile/control pack，显式加 `--centered`。`local.toml` 里的 `mode = "loc
 `loongagent sessions` / `resume [ID]` / `fork [ID]` / `delete ID`，以及 VS Code 面板
 （`clients/vscode`，编辑器 tab，自带 Webview，不依赖 Copilot）。
 
-独立的轻量知识库：`loongagent kb`（把当前目录的 Markdown 索引进本地 SQLite FTS5，
-在它自己的端口（默认 3310，区别于 `web` 的 3000）开一个最小聊天界面，回答带来源引用）。
-`--reindex` 重建索引，`--model` / `--expand-model` 覆盖回答与查询扩展用的模型。
-索引与会话存在 `<root>/.loongagent-kb/`，笔记本身从不被修改。
+独立的轻量知识库：`loongagent kb` 把当前目录的 Markdown 索引进本地 SQLite FTS5，在自己的端口
+（默认 3310，区别于 `web` 的 3000）开一个最小聊天界面，回答带来源引用；`--reindex` 重建，`--model`
+/ `--expand-model` 覆盖回答与查询扩展。索引与会话在 `<root>/.loongagent-kb/`，笔记从不被修改。
 
 ---
 
@@ -219,15 +216,15 @@ loongagent use default       # 选一个
 ```
 
 **还没做完**：本机 org 层文件 `/etc/loongagent/profile.toml` 没有签名（防篡改的是控制面下发、
-验签通过后才生效的签名 pack）；policy / context 载荷还没套同一套签名信封；Windows 上的控制面
-布局。落地步骤见 [docs/runbooks/control-plane.md](docs/runbooks/control-plane.md)。
+验签后才生效的签名 pack）；policy / context 载荷还没套同一套签名信封；Windows 上的控制面布局。
+落地步骤见 [docs/runbooks/control-plane.md](docs/runbooks/control-plane.md)。
 
 ---
 
 ## 文档
 
-全部设计文档都在 **[docs/README.md](docs/README.md)** 按主题列好了。工具链、crate 地图和
-日常命令见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+全部设计文档都在 **[docs/README.md](docs/README.md)** 按主题列好了；工具链、crate 地图和日常命令见
+[DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ---
 
@@ -240,16 +237,14 @@ skills/commands、**插件**、七个内置工具（`read_file` / `write_file` /
 可选的**分层记忆**（R 模式 + S 模式、后台增量、`recall`/`expand`、F2 可见性）和**控制面**
 （签名 pack 由固定公钥验签后才进 control 层（高于 org），`loongagent-control` 二进制与 runbook 都在；身份/SSO、
 审计、密钥轮换还没做完）。Linux 与 **Windows** 都能构建运行，命令面一致。
-测试 2326 个通过、21 个忽略。
-<!-- test-counts: 2326 passed, 21 ignored -->
+测试 2366 个通过、21 个忽略。
+<!-- test-counts: 2366 passed, 21 ignored -->
 
 **没做完，也不假装**：subagents、插件的索引/搜索与逐插件开关（现在用 `disable_skills`）、
 第三方内容的签名与信任分级（[ADR-0018](docs/decisions/0018-plugin-install-and-bootstrap.md)
 留给 WASM 那一层）、LSP 代码工具、`grep`/`glob` 的 `.gitignore` 感知、MCP 的 HTTP 传输、
-多用户会话、`memory.*` 事件回写日志、`recall` 在真实长会话上的验证，以及**Windows 上的 OS
-强制边界**——Landlock 是 Linux 的，那里 `sandbox self-test` 会如实报告自己不可用，边界退回
-策略而非内核。
+多用户会话、`memory.*` 事件回写日志、`recall` 在真实长会话上的验证，以及**Windows 上的 OS 强制
+边界**——Landlock 是 Linux 的，那里 `sandbox self-test` 会如实报告不可用，边界退回策略而非内核。
 
-- **成本还没有计价**：`usd_micros` 目前恒为 0，也还没有 tokenizer（账本按约 4 字符估算 token）。
-- **`cargo clippy` 还不是 gate**：代码没有做过 lint sweep；加一个首次运行就会失败的 gate
-  比没有更糟，它是格式化之后的下一步。
+- **成本还没有计价**（`usd_micros` 恒为 0，账本按约 4 字符估算 token）；**`cargo clippy` 还不是 gate**：
+  代码没做过 lint sweep，加一个首次运行就失败的 gate 比没有更糟，它是格式化之后的下一步。

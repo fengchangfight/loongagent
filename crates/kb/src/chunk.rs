@@ -424,11 +424,12 @@ fn split_section(text: &str, start_line: u32, heading_path: &str, ordinal_base: 
             end_line: start_line + last as u32 - 1,
             ordinal: ordinal_base + chunks.len() as u32,
         });
-        // One paragraph of overlap: the next chunk re-opens on the last paragraph.
+        // One paragraph of overlap: the next chunk re-opens on the last paragraph —
+        // but only when the window held more than one, or `i` would not advance.
         if j >= paras.len() {
             break;
         }
-        i = j - 1;
+        i = if j - i > 1 { j - 1 } else { j };
     }
     chunks
 }
@@ -487,6 +488,38 @@ mod tests {
         let mut sorted = ordinals.clone();
         sorted.sort();
         assert_eq!(ordinals, sorted, "ordinals must be contiguous ascending");
+    }
+
+    /// Purpose: A window holding a single paragraph advances instead of looping forever.
+    ///
+    /// Two 700-char paragraphs exceed the cap together, so the first window holds
+    /// only paragraph one. The old `i = j - 1` overlap left `i` unchanged and hung
+    /// (and OOM'd) on 288 of this repository's own markdown files.
+    #[test]
+    fn one_paragraph_window_advances() {
+        let para = "word ".repeat(140); // 700 chars each; two exceed SPLIT_OVER
+        let body = format!("# Big\n\n{para}\n\n{para}\n");
+        let (_meta, chunks) = split("big.md", &body);
+        assert_eq!(
+            chunks.len(),
+            3,
+            "heading+para, overlap, then para: {chunks:?}"
+        );
+        let ordinals: Vec<u32> = chunks.iter().map(|c| c.ordinal).collect();
+        assert_eq!(ordinals, vec![0, 1, 2], "ordinals stay contiguous");
+    }
+
+    /// Purpose: One paragraph over the cap is kept whole (spec §5: boundaries win).
+    #[test]
+    fn overlong_single_paragraph_is_kept_whole() {
+        let huge = "z".repeat(3000); // one line, no paragraph boundary inside
+        let doc = format!("# T\n\n{huge}\n\ntail paragraph\n");
+        let (_meta, chunks) = split("huge.md", &doc);
+        assert!(
+            chunks.iter().any(|c| c.text.len() >= 3000),
+            "the long paragraph survives as one chunk: {chunks:?}"
+        );
+        assert!(chunks.len() <= 4, "no runaway splitting: {}", chunks.len());
     }
 
     /// Purpose: Two tiny sections in sequence merge into one chunk.

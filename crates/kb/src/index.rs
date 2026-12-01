@@ -1,0 +1,608 @@
+//! Purpose: The derived SQLite index over the knowledge base's markdown files.
+//!
+//! # Contract
+//! - **Serves:** retrieval (`crate::retrieve`) and the web layer's status/preview.
+//! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+//! - **Upstream:** `crate::web` (serve), `crate::watch`, `crate::retrieve`.
+//! - **Downstream:** `crate::chunk::split`, rusqlite with bundled SQLite (FTS5).
+//! - **Verify:** `cargo test -p loong-kb index`.
+//!
+//! The index lives at `<root>/.loongagent-kb/index.db`, is fully rebuildable
+//! from the markdown, and never outranks the files: a corrupt database is
+//! renamed aside and rebuilt (spec §11).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection};
+
+use crate::chunk::{self, Chunk};
+
+/// Purpose: The error type every fallible index operation returns.
+///
+/// # Contract
+/// - **Serves:** the crate's callers, which turn it into a `String` at the CLI edge.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §11.
+/// - **Up:** every method on `Index`.
+/// - **Down:** `std::io::Error`, `rusqlite::Error`.
+/// - **Verify:** `cargo test -p loong-kb`.
+#[derive(Debug)]
+pub struct KbError(pub String);
+
+impl std::fmt::Display for KbError {
+    /// Purpose: Render the message.
+    /// Contract: `Display` is how the CLI prints it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KbError {}
+
+impl From<std::io::Error> for KbError {
+    /// Purpose: io failures become KbError with context.
+    /// Contract: `?` in index methods.
+    fn from(e: std::io::Error) -> Self {
+        KbError(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for KbError {
+    /// Purpose: sqlite failures become KbError with context.
+    /// Contract: `?` in index methods.
+    fn from(e: rusqlite::Error) -> Self {
+        KbError(e.to_string())
+    }
+}
+
+/// Purpose: What one `sync_scan` did.
+///
+/// # Contract
+/// - **Serves:** the serve path's progress line and tests.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 (Consistency).
+/// - **Up:** `Index::sync_scan`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb index`.
+#[derive(Debug, Default, PartialEq)]
+pub struct ScanReport {
+    /// Files seen for the first time.
+    pub added: usize,
+    /// Files whose mtime+size changed since indexing.
+    pub updated: usize,
+    /// Indexed files that no longer exist.
+    pub removed: usize,
+    /// Files skipped: non-UTF8, excluded directories, oversized.
+    pub skipped: usize,
+}
+
+/// Purpose: Index size, for the status endpoint.
+///
+/// # Contract
+/// - **Serves:** `GET /api/status` and the CLI progress line.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `Index::stats`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb index`.
+#[derive(Debug, Default, PartialEq)]
+pub struct IndexStats {
+    /// Indexed documents.
+    pub files: usize,
+    /// Indexed chunks.
+    pub chunks: usize,
+}
+
+/// Purpose: One row back from an FTS query, before fusion.
+///
+/// # Contract
+/// - **Serves:** `crate::retrieve`, which fuses these across query variants.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6.
+/// - **Up:** `Index::fts_query`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb retrieve`.
+#[derive(Debug, Clone)]
+pub struct RawHit {
+    /// `chunks.id`, also the FTS rowid.
+    pub chunk_id: i64,
+    /// Document path relative to the KB root.
+    pub path: String,
+    /// `Guide > Install`-style path.
+    pub heading_path: String,
+    /// The chunk body.
+    pub text: String,
+    /// 1-based source lines.
+    pub start_line: u32,
+    /// Inclusive.
+    pub end_line: u32,
+    /// BM25 score (lower is better in FTS5; retrieve negates).
+    pub rank: f64,
+}
+
+/// Purpose: One open index database.
+///
+/// # Contract
+/// - **Serves:** every index reader/writer in the crate.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 (Storage).
+/// - **Up:** `crate::web::serve` opens one and shares it.
+/// - **Down:** `rusqlite::Connection`.
+/// - **Verify:** `cargo test -p loong-kb index`.
+pub struct Index {
+    conn: Connection,
+}
+
+impl Index {
+    /// Purpose: Open (creating if needed) the index under `<root>/.loongagent-kb/`.
+    ///
+    /// # Contract
+    /// - **Serves:** the serve path and tests.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 and §11
+    ///   (a corrupt database is renamed aside and rebuilt).
+    /// - **Up:** `crate::web::serve`.
+    /// - **Down:** `rusqlite::Connection::open`, `migrate`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn open(root: &Path) -> Result<Self, KbError> {
+        let dir = root.join(".loongagent-kb");
+        fs::create_dir_all(&dir)?;
+        let db = dir.join("index.db");
+        let conn = match Connection::open(&db) {
+            Ok(conn) => conn,
+            Err(_) => {
+                fs::rename(&db, dir.join("index.db.corrupt"))?;
+                Connection::open(&db)?
+            }
+        };
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let index = Index { conn };
+        if let Err(e) = index.migrate() {
+            // Corrupt content: move the database aside and start empty (spec §11).
+            drop(index);
+            fs::rename(&db, dir.join("index.db.corrupt"))?;
+            let conn = Connection::open(&db)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            let index = Index { conn };
+            index.migrate().map_err(|e2| KbError(format!("{e}; then {e2}")))?;
+            return Ok(index);
+        }
+        Ok(index)
+    }
+
+    /// Purpose: Create the schema when absent.
+    /// Contract: `open`; idempotent.
+    fn migrate(&self) -> Result<(), KbError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS documents(
+                path TEXT PRIMARY KEY,
+                mtime INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '',
+                indexed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chunks(
+                id INTEGER PRIMARY KEY,
+                doc TEXT NOT NULL REFERENCES documents(path) ON DELETE CASCADE,
+                heading_path TEXT NOT NULL,
+                text TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                ordinal INTEGER NOT NULL
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                text_trigram, text_stem, title, tags,
+                content='',
+                tokenize='trigram'
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Purpose: Drop all indexed content (the schema stays).
+    ///
+    /// # Contract
+    /// - **Serves:** `kb --reindex`.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `crate::web::serve` when `ServeOptions::reindex`.
+    /// - **Down:** `rusqlite` deletes.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn rebuild(&mut self) -> Result<(), KbError> {
+        self.conn.execute_batch(
+            "INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all');
+             DELETE FROM chunks; DELETE FROM documents;",
+        )?;
+        Ok(())
+    }
+
+
+    /// Purpose: Bring the index in line with the files on disk.
+    ///
+    /// # Contract
+    /// - **Serves:** server startup (spec §5: mtime+size consistency check).
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `crate::web::serve`.
+    /// - **Down:** `walk_markdown`, `index_file`, `remove_file`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn sync_scan(&mut self, root: &Path) -> Result<ScanReport, KbError> {
+        let mut report = ScanReport::default();
+        let on_disk = walk_markdown(root)?;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rel_path in &on_disk {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            seen.insert(rel.clone());
+            let abs = root.join(rel_path);
+            let meta = fs::metadata(&abs)?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let size = meta.len() as i64;
+            let known: Option<(i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT mtime, size FROM documents WHERE path = ?1",
+                    params![rel],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            match known {
+                Some((m, s)) if m == mtime && s == size => {}
+                Some(_) => {
+                    match self.index_file(root, &rel) {
+                        Ok(()) => report.updated += 1,
+                        Err(_) => report.skipped += 1,
+                    }
+                }
+                None => match self.index_file(root, &rel) {
+                    Ok(()) => report.added += 1,
+                    Err(_) => report.skipped += 1,
+                },
+            }
+        }
+        // Anything indexed but no longer on disk leaves the index.
+        let mut stmt = self.conn.prepare("SELECT path FROM documents")?;
+        let indexed: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for path in indexed {
+            if !seen.contains(&path) {
+                self.remove_file(&path)?;
+                report.removed += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Purpose: Parse, chunk, and replace one file's rows in a single transaction.
+    ///
+    /// # Contract
+    /// - **Serves:** `sync_scan` and the watcher.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5
+    ///   (atomic per file; files over 1 MiB cap at 200 chunks).
+    /// - **Up:** `sync_scan`, `crate::watch`.
+    /// - **Down:** `crate::chunk::split`, rusqlite transaction.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn index_file(&mut self, root: &Path, rel: &str) -> Result<(), KbError> {
+        let abs = root.join(rel);
+        let meta = fs::metadata(&abs)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let size = meta.len() as i64;
+        // Non-UTF8 markdown is skipped, never fatal (spec §11).
+        let content =
+            fs::read_to_string(&abs).map_err(|e| KbError(format!("{rel}: {e}")))?;
+        let (doc_meta, chunks) = chunk::split(rel, &content);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tx = self.conn.transaction()?;
+        // Old rows leave both tables before the new ones arrive.
+        let old_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM chunks WHERE doc = ?1")?;
+            let ids = stmt
+                .query_map(params![rel], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids
+        };
+        tx.execute("DELETE FROM chunks WHERE doc = ?1", params![rel])?;
+        for id in &old_ids {
+            // Contentless tables delete through the 'delete' command only.
+            tx.execute(
+                "INSERT INTO chunks_fts(chunks_fts, rowid) VALUES('delete', ?1)",
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO documents(path, mtime, size, title, tags, indexed_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET
+               mtime=excluded.mtime, size=excluded.size, title=excluded.title,
+               tags=excluded.tags, indexed_at=excluded.indexed_at",
+            params![rel, mtime, size, doc_meta.title, doc_meta.tags.join(" "), now],
+        )?;
+        let capped: &[Chunk] = if chunks.len() > 200 { &chunks[..200] } else { &chunks };
+        for c in capped {
+            tx.execute(
+                "INSERT INTO chunks(doc, heading_path, text, start_line, end_line, ordinal)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![rel, c.heading_path, c.text, c.start_line, c.end_line, c.ordinal],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chunks_fts(rowid, text_trigram, text_stem, title, tags)
+                 VALUES(?1, ?2, ?2, ?3, ?4)",
+                params![id, c.text, doc_meta.title, doc_meta.tags.join(" ")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Purpose: Drop one file's document row, chunks, and FTS entries.
+    ///
+    /// # Contract
+    /// - **Serves:** `sync_scan` and the watcher, for deleted files.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `sync_scan`, `crate::watch`.
+    /// - **Down:** rusqlite deletes.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn remove_file(&mut self, rel: &str) -> Result<(), KbError> {
+        let tx = self.conn.transaction()?;
+        let old_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM chunks WHERE doc = ?1")?;
+            let ids = stmt
+                .query_map(params![rel], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            ids
+        };
+        tx.execute("DELETE FROM chunks WHERE doc = ?1", params![rel])?;
+        for id in &old_ids {
+            // Contentless tables delete through the 'delete' command only.
+            tx.execute(
+                "INSERT INTO chunks_fts(chunks_fts, rowid) VALUES('delete', ?1)",
+                params![id],
+            )?;
+        }
+        tx.execute("DELETE FROM documents WHERE path = ?1", params![rel])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+        /// Purpose: The title column of the document row, for fusion weighting.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::retrieve`'s title/tag/recency boosts.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6.
+    /// - **Up:** `crate::retrieve`.
+    /// - **Down:** rusqlite query.
+    /// - **Verify:** `cargo test -p loong-kb retrieve`.
+    pub fn document(&self, rel: &str) -> Option<(String, String, i64)> {
+        self.conn
+            .query_row(
+                "SELECT title, tags, mtime FROM documents WHERE path = ?1",
+                params![rel],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok()
+    }
+
+    /// Purpose: Run one FTS5 MATCH and return matching chunk rows with BM25 rank.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::retrieve`'s multi-query fan-out.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6
+    ///   (the caller builds the query string; CJK vs ASCII column choice is there).
+    /// - **Up:** `crate::retrieve`.
+    /// - **Down:** rusqlite FTS5 query.
+    /// - **Verify:** `cargo test -p loong-kb retrieve`.
+    pub fn fts_query(&self, query: &str, limit: usize) -> Result<Vec<RawHit>, KbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.doc, c.heading_path, c.text, c.start_line, c.end_line,
+                    bm25(chunks_fts, 1.0, 1.0, 1.5, 1.3) AS rank
+             FROM chunks_fts f JOIN chunks c ON c.id = f.rowid
+             WHERE chunks_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2",
+        )?;
+        let hits = stmt
+            .query_map(params![query, limit as i64], |row| {
+                Ok(RawHit {
+                    chunk_id: row.get(0)?,
+                    path: row.get(1)?,
+                    heading_path: row.get(2)?,
+                    text: row.get(3)?,
+                    start_line: row.get(4)?,
+                    end_line: row.get(5)?,
+                    rank: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(hits)
+    }
+
+    /// Purpose: Count indexed documents and chunks.
+    ///
+    /// # Contract
+    /// - **Serves:** the status endpoint and tests.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web`.
+    /// - **Down:** rusqlite queries.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn stats(&self) -> IndexStats {
+        let files = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let chunks = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        IndexStats { files, chunks }
+    }
+}
+
+/// Purpose: List every indexable markdown path under root, relative, skipping
+/// excluded directories (`.git`, `.loongagent-kb`, `node_modules`, `target`).
+/// Contract: `sync_scan`; paths use `/` separators on every platform.
+fn walk_markdown(root: &Path) -> Result<Vec<PathBuf>, KbError> {
+    const SKIP: [&str; 4] = [".git", ".loongagent-kb", "node_modules", "target"];
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !SKIP.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".md") {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    /// Purpose: A fresh tempdir root per test.
+    /// Contract: every test in this module; cleaned by the OS, unique per call.
+    fn root() -> PathBuf {
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("loong-kb-index-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("tempdir");
+        dir
+    }
+
+    /// Purpose: Write one markdown file under the root.
+    /// Contract: this module's fixtures.
+    fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("dirs");
+        }
+        fs::write(path, content).expect("write");
+    }
+
+    /// Purpose: A fresh index on an empty root opens with zero files.
+    #[test]
+    fn open_on_empty_root_is_empty() {
+        let root = root();
+        let index = Index::open(&root).expect("open");
+        assert_eq!(index.stats(), IndexStats { files: 0, chunks: 0 });
+        assert!(root.join(".loongagent-kb/index.db").exists());
+    }
+
+    /// Purpose: A scan indexes every markdown file it finds.
+    #[test]
+    fn scan_indexes_new_files() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        write(&root, "sub/b.md", "# B\n\nbeta body text here\n");
+        write(&root, "c.md", "# C\n\ngamma body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        let report = index.sync_scan(&root).expect("scan");
+        assert_eq!(report.added, 3, "{report:?}");
+        assert_eq!(index.stats().files, 3);
+        assert!(index.stats().chunks >= 3);
+    }
+
+    /// Purpose: A changed file re-indexes; an untouched one does not.
+    #[test]
+    fn scan_detects_changes_by_mtime_and_size() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        let report = index.sync_scan(&root).expect("scan");
+        assert_eq!(report.added, 1);
+        // Unchanged: nothing to do.
+        let report = index.sync_scan(&root).expect("rescan");
+        assert_eq!(report, ScanReport::default(), "{report:?}");
+        // Changed content (different size): re-indexed.
+        write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
+        let report = index.sync_scan(&root).expect("third scan");
+        assert_eq!(report.updated, 1, "{report:?}");
+        assert_eq!(index.stats().files, 1);
+    }
+
+    /// Purpose: A deleted file leaves the index.
+    #[test]
+    fn scan_removes_deleted_files() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        write(&root, "b.md", "# B\n\nbeta body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        fs::remove_file(root.join("b.md")).expect("remove");
+        let report = index.sync_scan(&root).expect("rescan");
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert_eq!(index.stats().files, 1);
+    }
+
+    /// Purpose: The KB's own state directory is never indexed (review focus #5).
+    #[test]
+    fn scan_skips_the_state_directory() {
+        let root = root();
+        write(&root, "real.md", "# Real\n\nreal body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        write(&root, ".loongagent-kb/note.md", "# Fake\n\nmust not be indexed\n");
+        let report = index.sync_scan(&root).expect("scan");
+        assert_eq!(report.added, 1, "{report:?}");
+        assert_eq!(index.stats().files, 1);
+    }
+
+    /// Purpose: Non-UTF8 markdown is skipped, not an error (spec §11).
+    #[test]
+    fn non_utf8_files_are_skipped() {
+        let root = root();
+        write(&root, "ok.md", "# Ok\n\nfine body text here\n");
+        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
+        let mut index = Index::open(&root).expect("open");
+        let report = index.sync_scan(&root).expect("scan");
+        assert_eq!(report.added, 1, "{report:?}");
+        assert_eq!(report.skipped, 1, "{report:?}");
+    }
+
+    /// Purpose: `--reindex` empties the index for a full rebuild.
+    #[test]
+    fn rebuild_empties_the_index() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        assert_eq!(index.stats().files, 1);
+        index.rebuild().expect("rebuild");
+        assert_eq!(index.stats(), IndexStats::default());
+    }
+
+    /// Purpose: Hidden and build directories are never walked.
+    #[test]
+    fn excluded_directories_are_not_walked() {
+        let root = root();
+        write(&root, "real.md", "# Real\n\nreal body text here\n");
+        write(&root, ".git/notes.md", "# Git\n\nno\n");
+        write(&root, "node_modules/x.md", "# Nm\n\nno\n");
+        write(&root, "target/y.md", "# T\n\nno\n");
+        let mut index = Index::open(&root).expect("open");
+        let report = index.sync_scan(&root).expect("scan");
+        assert_eq!(report.added, 1, "{report:?}");
+    }
+}

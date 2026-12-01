@@ -1421,48 +1421,238 @@ function node(tag, className, text) {
   return n;
 }
 
-/* The assistant's words, rendered: fenced blocks become code, `inline` becomes <code>,
- * **this** becomes bold, and blank lines separate paragraphs. Small on purpose — a full
- * markdown engine is not what makes a transcript readable, and every node here is built,
- * never parsed from the model's output into markup. */
+/* The assistant's words, rendered as markdown: headings, lists, tables, quotes and rules
+ * become elements, fenced blocks become code, `inline` becomes <code>, **this** bold,
+ * *this* italic and [links](url) links. Small on purpose — a full markdown engine is not
+ * what makes a transcript readable — and every node here is built, never parsed from the
+ * model's output into markup, so a reply cannot inject HTML. */
 function renderWords(container, text) {
   container.innerHTML = "";
-  // Rendered words are paragraphs, so the element stops honouring the raw newlines the
+  // Rendered words are blocks, so the element stops honouring the raw newlines the
   // streaming draft relies on.
   container.classList.add("rendered");
   const chunks = String(text === undefined || text === null ? "" : text).split("```");
   chunks.forEach((chunk, index) => {
     if (index % 2 === 1) {
-      // A fenced block: an optional language on the first line, then its body verbatim.
-      const lines = chunk.split("\n");
-      const language = (lines[0] || "").trim();
-      const fenced = language && !/\s/.test(language);
-      const body = (fenced ? lines.slice(1).join("\n") : chunk).replace(/\n$/, "");
-      const pre = node("pre", "code-block");
-      if (fenced) pre.dataset.lang = language;
-      pre.appendChild(node("code", null, body));
-      container.appendChild(pre);
+      container.appendChild(wordsFence(chunk));
       return;
     }
-    for (const para of chunk.split(/\n{2,}/)) {
-      if (!para.trim()) continue;
-      const p = node("p");
-      for (const part of para.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
-        if (!part) continue;
-        if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) {
-          p.appendChild(node("code", null, part.slice(1, -1)));
-        } else if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) {
-          p.appendChild(node("strong", null, part.slice(2, -2)));
-        } else {
-          part.split("\n").forEach((line, at) => {
-            if (at > 0) p.appendChild(document.createElement("br"));
-            p.appendChild(document.createTextNode(line));
-          });
-        }
-      }
-      container.appendChild(p);
-    }
+    wordsProse(container, chunk);
   });
+}
+
+/* One fenced block: an optional language on the first line, then its body verbatim. */
+function wordsFence(chunk) {
+  const lines = chunk.split("\n");
+  const language = (lines[0] || "").trim();
+  const fenced = language && !/\s/.test(language);
+  const body = (fenced || !language ? lines.slice(1).join("\n") : chunk).replace(/\n$/, "");
+  const pre = node("pre", "code-block");
+  if (fenced) pre.dataset.lang = language;
+  pre.appendChild(node("code", null, body));
+  return pre;
+}
+
+const WORDS_HEADING = /^(#{1,6})\s+(.*\S)\s*$/;
+const WORDS_RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const WORDS_BULLET = /^(\s*)[-*+]\s+(.*\S)\s*$/;
+const WORDS_NUMBER = /^(\s*)\d+[.)]\s+(.*\S)\s*$/;
+const WORDS_QUOTE = /^\s{0,3}>\s?(.*)$/;
+const WORDS_PIPE = /\|/;
+const WORDS_PIPE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+/* The words between fences, one block at a time: a heading, a table, a rule, a quote, a
+ * list, or the plain lines of a paragraph. */
+function wordsProse(container, chunk) {
+  const lines = chunk.split("\n");
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
+    if (!line.trim()) continue;
+    const heading = WORDS_HEADING.exec(line);
+    if (heading) {
+      const h = document.createElement("h" + heading[1].length);
+      wordsInline(h, heading[2].replace(/\s+#+\s*$/, ""));
+      container.appendChild(h);
+      continue;
+    }
+    if (wordsIsTable(lines, at)) {
+      const table = wordsTable(lines, at);
+      container.appendChild(table.wrap);
+      at = table.next - 1;
+      continue;
+    }
+    if (WORDS_RULE.test(line)) {
+      container.appendChild(document.createElement("hr"));
+      continue;
+    }
+    if (WORDS_QUOTE.test(line)) {
+      const quoted = [];
+      while (at < lines.length && WORDS_QUOTE.test(lines[at])) {
+        quoted.push(WORDS_QUOTE.exec(lines[at])[1]);
+        at++;
+      }
+      at--;
+      const quote = document.createElement("blockquote");
+      quote.appendChild(wordsParagraph(quoted));
+      container.appendChild(quote);
+      continue;
+    }
+    if (WORDS_BULLET.test(line) || WORDS_NUMBER.test(line)) {
+      const items = wordsItems(lines, at);
+      container.appendChild(wordsList(items));
+      at += items.length - 1;
+      continue;
+    }
+    const plain = [];
+    while (at < lines.length && lines[at].trim() && !wordsStartsBlock(lines, at)) {
+      plain.push(lines[at].trim());
+      at++;
+    }
+    at--;
+    container.appendChild(wordsParagraph(plain));
+  }
+}
+
+/* Whether a line opens a block of its own, which is what ends the paragraph before it. */
+function wordsStartsBlock(lines, at) {
+  const line = lines[at];
+  return (
+    WORDS_HEADING.test(line) ||
+    WORDS_RULE.test(line) ||
+    WORDS_QUOTE.test(line) ||
+    WORDS_BULLET.test(line) ||
+    WORDS_NUMBER.test(line) ||
+    wordsIsTable(lines, at)
+  );
+}
+
+/* Consecutive plain lines as one paragraph, their line breaks kept. */
+function wordsParagraph(lines) {
+  const p = document.createElement("p");
+  wordsInline(p, lines.join("\n"));
+  return p;
+}
+
+/* The items of one list, each with the indent it was written at. */
+function wordsItems(lines, from) {
+  const items = [];
+  for (let at = from; at < lines.length; at++) {
+    const bullet = WORDS_BULLET.exec(lines[at]);
+    const numbered = bullet ? null : WORDS_NUMBER.exec(lines[at]);
+    const found = bullet || numbered;
+    if (!found) break;
+    items.push({ indent: found[1].replace(/\t/g, "  ").length, ordered: !bullet, text: found[2] });
+  }
+  return items;
+}
+
+/* A bulleted or numbered list; items indented under an item nest inside it. */
+function wordsList(items) {
+  const list = document.createElement(items[0].ordered ? "ol" : "ul");
+  let at = 0;
+  while (at < items.length) {
+    const item = items[at];
+    const li = document.createElement("li");
+    wordsInline(li, item.text);
+    list.appendChild(li);
+    at++;
+    const nested = [];
+    while (at < items.length && items[at].indent > item.indent) {
+      nested.push(items[at]);
+      at++;
+    }
+    if (nested.length) li.appendChild(wordsList(nested));
+  }
+  return list;
+}
+
+/* A table's shape: a row of cells, then the dashes that rule the header off. */
+function wordsIsTable(lines, at) {
+  return (
+    WORDS_PIPE.test(lines[at]) &&
+    at + 1 < lines.length &&
+    WORDS_PIPE_RULE.test(lines[at + 1])
+  );
+}
+
+/* The cells of one table row, the outer pipes dropped. */
+function wordsCells(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+/* A table: the header row, the dashes under it, then the body rows, scrollable when wide. */
+function wordsTable(lines, at) {
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const cell of wordsCells(lines[at])) {
+    const th = document.createElement("th");
+    wordsInline(th, cell);
+    headRow.appendChild(th);
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  let row = at + 2;
+  while (row < lines.length && lines[row].trim() && WORDS_PIPE.test(lines[row])) {
+    const tr = document.createElement("tr");
+    for (const cell of wordsCells(lines[row])) {
+      const td = document.createElement("td");
+      wordsInline(td, cell);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+    row++;
+  }
+  table.appendChild(body);
+  const wrap = node("div", "table-wrap");
+  wrap.appendChild(table);
+  return { wrap: wrap, next: row };
+}
+
+/* One line's inline markdown: `code`, **bold**, *italic*, [text](url). Emphasis may wrap a
+ * line break, and underscore emphasis is left alone on purpose: half the words in a
+ * transcript are identifiers such as AWS_SECRET_KEY, and italics there would be a lie. */
+const WORDS_INLINE = /(`[^`\n]+`|\*\*(?![\s*])[\s\S]*?[^\s*]\*\*|\*(?![\s*])[\s\S]*?[^\s*]\*(?![\w*])|\[[^\]\n]+\]\([^)\s]+\))/;
+
+/* A stretch of inline markdown, rendered into `parent` node by node; a line break stays a
+ * line break. */
+function wordsInline(parent, text) {
+  const parts = String(text === undefined || text === null ? "" : text).split(WORDS_INLINE);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part[0] === "`" && part.length > 2 && part.endsWith("`")) {
+      parent.appendChild(node("code", null, part.slice(1, -1)));
+    } else if (part.startsWith("**") && part.length > 4 && part.endsWith("**")) {
+      const strong = document.createElement("strong");
+      wordsInline(strong, part.slice(2, -2));
+      parent.appendChild(strong);
+    } else if (part[0] === "*" && part.length > 2 && part.endsWith("*")) {
+      const em = document.createElement("em");
+      wordsInline(em, part.slice(1, -1));
+      parent.appendChild(em);
+    } else if (part[0] === "[") {
+      parent.appendChild(wordsLink(part));
+    } else {
+      part.split("\n").forEach((line, at) => {
+        if (at > 0) parent.appendChild(document.createElement("br"));
+        if (line) parent.appendChild(document.createTextNode(line));
+      });
+    }
+  }
+}
+
+/* A link to somewhere a browser may safely follow; anything else stays text. */
+function wordsLink(part) {
+  const at = part.indexOf("](");
+  const label = part.slice(1, at);
+  const href = part.slice(at + 2, -1);
+  if (!/^(https?:\/\/|mailto:)/i.test(href)) return document.createTextNode(part);
+  const link = node("a", null, label);
+  link.href = href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
 }
 
 function clearChat() {

@@ -181,9 +181,11 @@ Three regions, all fed by the event stream:
   Inside a turn:
   - `model.delta` appends to the streaming draft: every delta lands in the *same*
     bubble, so a long reply grows in place. The finished `message.appended` renders
-    once, properly — fenced blocks become code with their language tagged, `inline`
-    becomes `<code>`, `**this**` bold, blank lines paragraphs. Every node is built,
-    never parsed from output into markup, so a reply cannot inject HTML.
+    once, properly: headings, lists, tables, quotes and rules are elements, fenced blocks
+    code with their language tagged, `inline` `<code>`, `**this**` bold, `*this*` italic,
+    `[text](url)` a link when it points at http(s) or mailto, and blank lines paragraphs.
+    Underscore emphasis stays literal — `AWS_SECRET_KEY` is an identifier, not italics.
+    Every node is built, never parsed into markup, so a reply cannot inject HTML.
   - `tool.call` is a card: name, arguments inline on the summary line and in full
     underneath. `tool.result` attaches to the card whose `call_id` it carries —
     arguments and answer stay one card — showing `ok` or `failed`, the first lines,

@@ -987,11 +987,61 @@ details.step.tool.failed > summary { background: rgba(248, 81, 73, 0.06); }
 }
 .step .toggle:hover { text-decoration: underline; }
 
-/* ── Rendered words: paragraphs, code, emphasis ─────────────────────── */
+/* ── Rendered words: paragraphs, headings, lists, tables, code ───────── */
 
 .text.rendered { white-space: normal; }
 .text.rendered p { margin: 0 0 10px; }
 .text.rendered p:last-child { margin-bottom: 0; }
+/* Headings sit a step down from the message itself: the transcript is the page, a
+   reply's heading is a label inside it. */
+.text.rendered h1,
+.text.rendered h2,
+.text.rendered h3,
+.text.rendered h4,
+.text.rendered h5,
+.text.rendered h6 {
+  margin: 16px 0 8px;
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.text.rendered h1 { font-size: 18px; }
+.text.rendered h2 { font-size: 16.5px; }
+.text.rendered h5,
+.text.rendered h6 { font-size: 14.5px; color: var(--text-dim); }
+.text.rendered h1:first-child,
+.text.rendered h2:first-child,
+.text.rendered h3:first-child { margin-top: 0; }
+.text.rendered ul,
+.text.rendered ol { margin: 0 0 10px; padding-left: 22px; }
+.text.rendered li { margin: 3px 0; }
+.text.rendered li > ul,
+.text.rendered li > ol { margin: 3px 0; }
+.text.rendered blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--border);
+  color: var(--text-dim);
+}
+.text.rendered blockquote p:last-child { margin-bottom: 0; }
+.text.rendered hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--border-soft);
+}
+/* A wide table scrolls on its own instead of widening the transcript. */
+.text.rendered .table-wrap { margin: 10px 0; overflow-x: auto; }
+.text.rendered table { border-collapse: collapse; font-size: 13.5px; }
+.text.rendered th,
+.text.rendered td {
+  padding: 5px 10px;
+  border: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+}
+.text.rendered th { background: var(--bg-overlay); font-weight: 600; white-space: nowrap; }
+.text.rendered a { color: var(--accent); text-decoration: none; }
+.text.rendered a:hover { text-decoration: underline; }
 .text.rendered code {
   font-family: var(--mono);
   font-size: 12.5px;

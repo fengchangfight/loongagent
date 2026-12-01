@@ -1103,6 +1103,100 @@ mod tests {
         );
     }
 
+    /// Purpose: Pin that markdown source becomes rendered words — headings, lists,
+    /// tables, quotes and rules are elements, not the source a person had to read. The
+    /// transcript showed `## 一、…` and `|---|---|` because the renderer only knew fences,
+    /// `code` and **bold**; the caller saw markdown, not the reply.
+    #[test]
+    fn the_words_render_markdown_blocks() {
+        // The body of one renderer helper: every top-level function here ends on a line
+        // that is exactly `}`.
+        let words = |name: &str| {
+            APP_JS
+                .split(&format!("function {name}("))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .map(|body| body.to_owned())
+                .unwrap_or_else(|| panic!("{name} is part of the words renderer"))
+        };
+        let render = words("renderWords");
+        assert!(
+            render.contains("wordsFence(") && render.contains("wordsProse("),
+            "renderWords hands fences and prose to their renderers: {render}"
+        );
+        let prose = words("wordsProse");
+        for (fragment, why) in [
+            (
+                "\"h\" + heading[1].length",
+                "a heading is a heading element",
+            ),
+            (
+                "wordsIsTable(",
+                "a table is recognised before its rows are read",
+            ),
+            ("wordsTable(", "a table becomes a table"),
+            ("\"hr\"", "a rule becomes a rule"),
+            ("\"blockquote\"", "a quote becomes a quote"),
+            ("wordsList(", "a list becomes a list"),
+            ("wordsParagraph(", "plain lines are a paragraph"),
+        ] {
+            assert!(prose.contains(fragment), "{why}: {prose}");
+        }
+        let table = words("wordsTable");
+        assert!(
+            table.contains("\"th\"") && table.contains("\"td\""),
+            "a table has its header and body cells: {table}"
+        );
+        let list = words("wordsList");
+        assert!(
+            list.contains("\"ol\"") && list.contains("\"ul\""),
+            "a list is numbered or bulleted: {list}"
+        );
+        let inline = words("wordsInline");
+        for fragment in ["\"strong\"", "\"em\"", "node(\"code\"", "wordsLink("] {
+            assert!(
+                inline.contains(fragment),
+                "inline markdown is rendered: {inline}"
+            );
+        }
+        // A fence keeps its language, whether or not one was written.
+        assert!(
+            words("wordsFence").contains("dataset.lang"),
+            "a fence keeps its language tag"
+        );
+    }
+
+    /// Purpose: Pin that the words are built as nodes and never become markup: every
+    /// `innerHTML` in the client is an emptied box or a literal the client itself wrote,
+    /// and there is no other sink, so a reply carrying `<img onerror=…>` stays text.
+    #[test]
+    fn the_words_never_become_markup() {
+        for (number, line) in APP_JS.lines().enumerate() {
+            let Some(at) = line.find("innerHTML") else {
+                continue;
+            };
+            // Prose about innerHTML is not an assignment.
+            let Some(value) = line[at + "innerHTML".len()..]
+                .trim_start()
+                .strip_prefix('=')
+            else {
+                continue;
+            };
+            let value = value.trim_start();
+            assert!(
+                value.starts_with("\"\"") || value.starts_with('\''),
+                "line {}: innerHTML only clears a box or takes a literal the client wrote: {line}",
+                number + 1
+            );
+        }
+        for sink in ["outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert!(
+                !APP_JS.contains(sink),
+                "the client has no other markup sink: {sink}"
+            );
+        }
+    }
+
     /// Purpose: Pin that a turn ends when the connection does — the socket's close and
     /// error handlers must fail every request in flight and stop the spinner, because a
     /// request that can never be answered leaves its promise open forever: the page then

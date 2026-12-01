@@ -72,6 +72,7 @@
       <span id="root" title=""></span>
       <span id="status">…</span>
       <button id="new">+ New session</button>
+      <button id="logout" style="display:none" title="forget this browser's login">Log out</button>
     </div>
     <div id="models"></div>
   </div>
@@ -145,6 +146,10 @@ function renderStatus(s) {
   if (!s.model_configured) {
     el.appendChild(document.createTextNode(" · no model (search only)"));
   }
+  // The logout button exists only when the server is guarded: offering "log out"
+  // on an open local KB would be a button that does nothing.
+  const out = $("#logout");
+  if (out) out.style.display = s.guarded ? "" : "none";
 }
 
 // The list behind the warning. Each row says why the file is not in, so a
@@ -410,6 +415,13 @@ function send() {
 $("#send").onclick = send;
 $("#in").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
 $("#new").onclick = newSession;
+// Logging out is a full navigation back to the form, because the cookie is what
+// the server checks: leaving the page loaded would keep showing a KB that every
+// request now refuses.
+$("#logout").onclick = async () => {
+  try { await fetch("/api/logout", { method: "POST" }); } catch (e) {}
+  location.replace("/login");
+};
 
 // alt+n / alt+p cycle the model, alt+1..9 pick one directly (as in loongagent web).
 document.addEventListener("keydown", (e) => {

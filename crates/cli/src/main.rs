@@ -104,7 +104,8 @@ USAGE:
   loongagent repair [ID|PATH ...] [--all] [--check] [--cwd DIR]   renumber a log two writers broke
   loongagent repl           [--session PATH] [--cwd DIR] [--model NAME]   line mode (any pipe)
   loongagent web            [--session PATH] [--cwd DIR] [--model NAME] [--port N] [--bind IP]
-  loongagent kb             [--port N] [--reindex] [--model NAME] [--expand-model NAME]
+  loongagent kb             [--host ADDR] [--port N] [--user NAME --password PASS]
+                            [--reindex] [--model NAME] [--expand-model NAME]
                             serve this directory's markdown as a knowledge base: index it,
                             chat with it on its own port (default 3310), answers cite the notes
   loongagent reverse        [--cwd DIR] [--port N] [--bind IP]         a reverse-engineering study session:

@@ -8,13 +8,22 @@
 //! - **Verify:** `cargo test -p loongagent --test kb_cmd`.
 
 const KB_USAGE: &str = "\
-  loongagent kb  [--port N] [--reindex] [--model NAME] [--expand-model NAME]
+  loongagent kb  [--port N] [--host ADDR] [--user NAME --password PASS]
+                 [--reindex] [--model NAME] [--expand-model NAME]
 
   Serve the current directory as a markdown knowledge base: index it, then
   open a minimal chat surface on its own port where answers cite the notes.
   The index lives in .loongagent-kb/; the markdown is never modified.
 
-  --port N            port to bind on 127.0.0.1 (default 3310; web uses 3000)
+  --port N            port to bind (default 3310; web uses 3000)
+  --host ADDR         address to bind (default 127.0.0.1). Keep the default and
+                      put nginx in front to reach it from another machine: nginx
+                      terminates TLS and proxies to this port. 0.0.0.0 is for a
+                      containerised proxy, and requires a password.
+  --user NAME         login name; requires --password
+  --password PASS     login password; alternatively set LOONG_KB_PASSWORD, which
+                      keeps it out of `ps`. Without both, the KB is open — fine
+                      on 127.0.0.1, refused on a reachable address.
   --reindex           drop and rebuild the index before serving
   --model NAME        which configured model starts selected; any model can be
                       switched in the page and the choice applies to the whole
@@ -30,8 +39,14 @@ const KB_USAGE: &str = "\
 /// Down: `run`.
 /// Verify: `cargo test -p loongagent --test kb_cmd`.
 pub(crate) struct KbArgs {
+    /// `--host ADDR`; default comes from `loong_kb::ServeOptions` (127.0.0.1).
+    pub(crate) host: Option<String>,
     /// `--port N`; default comes from `loong_kb::ServeOptions` (3310).
     pub(crate) port: Option<u16>,
+    /// `--user NAME`; only meaningful with a password (spec §8.1).
+    pub(crate) user: Option<String>,
+    /// `--password PASS`; `LOONG_KB_PASSWORD` may stand in for it.
+    pub(crate) password: Option<String>,
     /// `--reindex`: drop and rebuild the index before serving.
     pub(crate) reindex: bool,
     /// `--model NAME`: which `[[models]]` entry starts selected (spec §10).
@@ -48,7 +63,10 @@ pub(crate) struct KbArgs {
 /// Verify: `cargo test -p loongagent --test kb_cmd`.
 pub(crate) fn kb_parse(rest: &[String]) -> Result<Option<KbArgs>, String> {
     let mut args = KbArgs {
+        host: None,
         port: None,
+        user: None,
+        password: None,
         reindex: false,
         model: None,
         expand_model: None,
@@ -60,6 +78,10 @@ pub(crate) fn kb_parse(rest: &[String]) -> Result<Option<KbArgs>, String> {
                 println!("{KB_USAGE}");
                 return Ok(None);
             }
+            "--host" => {
+                i += 1;
+                args.host = Some(rest.get(i).ok_or("--host needs an address")?.clone());
+            }
             "--port" => {
                 i += 1;
                 args.port = Some(
@@ -68,6 +90,14 @@ pub(crate) fn kb_parse(rest: &[String]) -> Result<Option<KbArgs>, String> {
                         .parse()
                         .map_err(|_| "--port needs a number")?,
                 );
+            }
+            "--user" => {
+                i += 1;
+                args.user = Some(rest.get(i).ok_or("--user needs a name")?.clone());
+            }
+            "--password" => {
+                i += 1;
+                args.password = Some(rest.get(i).ok_or("--password needs a value")?.clone());
             }
             "--reindex" => args.reindex = true,
             "--model" => {
@@ -97,9 +127,26 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     };
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut opts = loong_kb::ServeOptions::default();
+    if let Some(host) = args.host {
+        opts.host = host;
+    }
     if let Some(port) = args.port {
         opts.port = port;
     }
+    // `LOONG_KB_PASSWORD` may stand in for `--password`: an argument is readable
+    // by every user on the machine through `ps`, the environment is not
+    // (spec §8.1). The flag wins when both are given, so an explicit run is not
+    // silently overridden by a stale shell variable.
+    let password = args
+        .password
+        .or_else(|| std::env::var("LOONG_KB_PASSWORD").ok());
+    opts.auth = match (args.user.as_deref(), password.as_deref()) {
+        (None, None) => None,
+        (user, password) => Some(
+            loong_kb::auth::Credentials::try_new(user.unwrap_or_default(), password)
+                .map_err(|e| format!("kb: {e}"))?,
+        ),
+    };
     opts.reindex = args.reindex;
     opts.expand_model = args.expand_model;
     // Before anything resolves a reference: the profile's `provider = "deepseek/…"`

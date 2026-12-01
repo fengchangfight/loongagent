@@ -1042,7 +1042,7 @@ mod tests {
                 let message = e.0;
                 let network = message.contains("resolving") || message.contains("connecting");
                 assert!(
-                    !network || message.contains("TLS"),
+                    network || message.contains("TLS"),
                     "either a TLS refusal or no network, got: {message}"
                 );
             }

@@ -293,8 +293,85 @@ crate's bridge pattern but with a far smaller message vocabulary
 `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}`,
 `GET /api/session/{id}/history`, `GET /api/chunk/{id}`, `GET /api/status`,
 `POST /api/sync`, `GET /api/models`, `POST /api/models/select`.
-The server binds `127.0.0.1` only; `--port` selects the port; the CLI prints
-the URL and tries to open the browser, like `loongagent web`.
+`--port` selects the port; the CLI prints the URL and tries to open the browser,
+like `loongagent web`. Where it binds, and who may in, is §8.1.
+
+### 8.1 Reaching the KB from another machine: login behind a reverse proxy
+
+The knowledge base is meant to end up on a cloud server and be reached from a
+phone or a laptop, through nginx on the same host. That shapes the design far
+more than the flags do:
+
+- **The app keeps binding loopback.** nginx runs beside it, so
+  `proxy_pass http://127.0.0.1:3310;` is enough. Nothing has to be exposed by
+  the app itself; the only public door is nginx, which is where TLS lives. TLS
+  is *not* in this program: a hand-rolled TLS or a bundled certificate store is
+  a far larger thing than the whole KB, and nginx already does it better.
+- **`--host` exists but defaults to `127.0.0.1`.** It is for the case where
+  nginx lives in a container and cannot reach the host's loopback
+  (`--host 0.0.0.0`). It is not the normal path.
+- **A reachable port with no password is refused, not warned about.** Starting
+  with a non-loopback `--host` and no credentials exits with an error. A
+  warning scrolls away; a person who meant to add a password later would end up
+  serving their notes to the network.
+
+Access control is one username and one password, given at startup:
+
+```
+loongagent kb --user feng --password "$KB_PASS"
+```
+
+- Both flags are required together: one without the other is an error, because
+  a half-configured lock reads as a lock and is not one.
+- `LOONG_KB_PASSWORD` is accepted instead of `--password`. Command-line
+  arguments are world-readable through `ps` on the same machine, so the
+  environment variable is the better habit; the flag stays for a one-off run.
+- With no credentials the KB behaves exactly as before: everything open,
+  loopback only. Personal use on one's own machine does not have to log in.
+
+**What "logged in" means.** The password is not what subsequent requests carry.
+`POST /api/login` checks it and, on success, answers with a random 256-bit token
+in a `kb_session` cookie — `HttpOnly` (script cannot read it), `SameSite=Lax`
+(another site's form cannot ride on it), `Path=/`, and `Secure` when the request
+arrived over TLS, which behind nginx means `X-Forwarded-Proto: https`. The token
+is held in memory with an expiry; the process ends, the sessions are gone. The
+password itself is never written to disk, and no session survives a restart.
+
+Every route except the login page, the login POST, and the icon requires that
+cookie. `GET /` without one answers `302` to `/login` rather than the page, so a
+bookmark to a private KB shows a login form, not an empty shell.
+
+**The hole a password alone leaves, and the fix.** Cookies are attached to
+WebSocket handshakes by the browser and the socket keeps running afterwards; a
+page on any other site can therefore open `ws://your-host/ws/<id>` and read the
+stream. The server checks the handshake's `Origin` against the request's
+`Host` (or `X-Forwarded-Host` when nginx sets it) and refuses a mismatch, with
+or without credentials. The check also covers the mutating `POST`/`DELETE`
+routes. Requests with no `Origin` at all — `curl`, tests — are allowed: the
+header is the browser's statement about where the code came from, and its
+absence is not a claim that it came from somewhere hostile.
+
+**nginx, minimally.** The two things that break a copy-pasted proxy config for
+this app are the WebSocket upgrade and the idle timeout during a long answer:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3310;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;   # map "" close / default upgrade
+    proxy_read_timeout 3600s;                          # answers can be slow
+}
+```
+
+`X-Forwarded-Proto` decides the cookie's `Secure` flag; `X-Forwarded-Host` is
+what the origin check compares against. Without the former the cookie travels
+over plain HTTP; without the latter every origin check fails behind the proxy.
+
+### Header: where the knowledge base is
 
 ### Status: how complete the index is
 
@@ -430,8 +507,15 @@ one place, not architecture.
 - `cargo test -p loong-kb` — chunking (heading splits, long-chunk split,
   merge), tokenizer behaviour on Chinese and English strings, fusion math,
   citation validation, session JSONL roundtrip, watcher debounce logic, FTS5
-  schema migration on open.
-- `cargo test -p loong-cli` — `kb` subcommand arg parsing.
+  schema migration on open, and the login guard (§8.1): a stranger gets 401,
+  a wrong password buys no cookie, the right one opens the KB, a forged token
+  does not, logout spends only its own token, the proxy's TLS header marks the
+  cookie Secure, a cross-site `Origin` is refused, and a reachable host without
+  a password never starts.
+- `cargo test -p loong-cli` — `kb` subcommand arg parsing, including the refusal
+  of a half-configured lock and of a public bind with no password.
 - `scripts/check.sh` — full gate including module contracts and docs checks.
 - Manual smoke: point at a directory of mixed-language notes, run
   `loongagent kb`, ask a question in Chinese and in English, click a citation.
+  Then with `--user`/`--password`: a bookmark shows the login form, the wrong
+  password is refused, and logging out makes the next request a 401 again.

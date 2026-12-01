@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod auth;
 pub mod chat;
 pub mod chunk;
 pub mod index;
@@ -31,7 +32,9 @@ pub mod web;
 /// - **Down:** `serve`.
 /// - **Verify:** `cargo test -p loongagent --test kb_cmd`.
 pub struct ServeOptions {
-    /// Port to bind on 127.0.0.1; default 3310, distinct from `loongagent web`'s 3000.
+    /// Address to bind; default `127.0.0.1` (nginx is expected on the same host).
+    pub host: String,
+    /// Port to bind; default 3310, distinct from `loongagent web`'s 3000.
     pub port: u16,
     /// Drop and rebuild the index before serving (`--reindex`).
     pub reindex: bool,
@@ -41,18 +44,22 @@ pub struct ServeOptions {
     pub selected: Option<String>,
     /// Query-expansion model override (`--expand-model`); parsed but not wired yet (spec §10).
     pub expand_model: Option<String>,
+    /// The login account; `None` = open, loopback-only local use (spec §8.1).
+    pub auth: Option<auth::Credentials>,
 }
 
 impl Default for ServeOptions {
-    /// Purpose: The defaults the spec fixes: port 3310, no rebuild, no models.
+    /// Purpose: The defaults the spec fixes: loopback, port 3310, no rebuild, no models, no lock.
     /// Contract: `crates/cli/src/kb.rs` fills unset flags from here.
     fn default() -> Self {
         Self {
+            host: "127.0.0.1".to_string(),
             port: 3310,
             reindex: false,
             models: Vec::new(),
             selected: None,
             expand_model: None,
+            auth: None,
         }
     }
 }
@@ -102,11 +109,35 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
         eprintln!("loongagent kb: note: --expand-model is not wired yet; it has no effect");
     }
 
-    let port = web::spawn_on(&root, opts.port, model_set).map_err(|e| e.to_string())?;
+    let port = web::spawn_guarded(&root, &opts.host, opts.port, model_set, opts.auth.clone())
+        .map_err(|e| e.to_string())?;
+    // Say which door is open: a guarded KB that printed a bare URL would leave
+    // the operator guessing whether the password took effect. `0.0.0.0` is not
+    // something a browser can open, so the printed link stays usable.
+    let lock = if opts.auth.is_some() {
+        " (login required)"
+    } else {
+        ""
+    };
+    let shown = if opts.host == "0.0.0.0" || opts.host == "::" {
+        "127.0.0.1".to_string()
+    } else {
+        opts.host.clone()
+    };
     eprintln!(
-        "loongagent kb: serving {} at http://127.0.0.1:{port}",
+        "loongagent kb: serving {} at http://{shown}:{port}{lock}",
         root.display()
     );
+    if opts.host != "127.0.0.1" && opts.host != "::1" && opts.host != "localhost" {
+        eprintln!(
+            "loongagent kb: bound to {}; the login guard is on, but TLS is not — put nginx in front (spec §8.1)",
+            opts.host
+        );
+    } else if opts.auth.is_some() {
+        eprintln!(
+            "loongagent kb: bound to loopback; put nginx in front to reach it from elsewhere (spec §8.1)"
+        );
+    }
 
     // Block until Ctrl-C: the web server runs on its own runtime threads. A
     // signal-handler-free wait is fine for a local dev server — Ctrl-C's default

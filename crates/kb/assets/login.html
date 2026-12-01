@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · loongagent kb</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1b1e24;
+    --line: #2b3038;
+    --text: #e6e8ec;
+    --muted: #9aa3b0;
+    --accent: #6ea8fe;
+    --danger: #ff8080;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --line: #dde1e7;
+      --text: #1c2129;
+      --muted: #5c6675;
+      --accent: #2b6ed9;
+      --danger: #c0392b;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  form {
+    width: 100%;
+    max-width: 340px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 24px;
+  }
+  h1 {
+    font-size: 16px;
+    font-weight: 600;
+    margin: 0 0 4px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  h1 img { width: 20px; height: 20px; border-radius: 5px; display: block; }
+  p.hint { margin: 0 0 18px; color: var(--muted); font-size: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+  input {
+    width: 100%;
+    padding: 9px 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: inherit;
+  }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button {
+    width: 100%;
+    margin-top: 20px;
+    padding: 10px;
+    background: var(--accent);
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .6; cursor: default; }
+  #err { color: var(--danger); font-size: 12px; margin: 12px 0 0; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<form id="login" autocomplete="on">
+  <h1><img src="/favicon.png" alt="">loongagent kb</h1>
+  <p class="hint">这个知识库需要登录才能访问。</p>
+  <label for="user">用户名</label>
+  <input id="user" name="user" autocomplete="username" autocapitalize="off" autocorrect="off" required>
+  <label for="password">密码</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button id="submit" type="submit">登录</button>
+  <p id="err" role="alert"></p>
+</form>
+<script>
+  const form = document.getElementById('login');
+  const err = document.getElementById('err');
+  const submit = document.getElementById('submit');
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    submit.disabled = true;
+    submit.textContent = '登录中…';
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user: document.getElementById('user').value,
+          password: document.getElementById('password').value,
+        }),
+      });
+      if (res.ok) {
+        // Full navigation, not a fetch-then-render: the page we want is the
+        // server's, and the cookie is already set by the time we ask for it.
+        location.replace('/');
+        return;
+      }
+      err.textContent = res.status === 401 ? '用户名或密码不对。' : '登录失败（' + res.status + '）。';
+    } catch (e) {
+      err.textContent = '连不上服务器。';
+    }
+    submit.disabled = false;
+    submit.textContent = '登录';
+  });
+</script>
+</body>
+</html>

@@ -24,6 +24,7 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde::Deserialize;
 
+use crate::auth::{Auth, Credentials, COOKIE_NAME};
 use crate::chat;
 use crate::index::{Index, KbError};
 use crate::models::ModelSet;
@@ -48,6 +49,8 @@ pub struct AppState {
     pub sessions: Arc<SessionStore>,
     /// The profile's models and the server-wide selection (spec §8); empty = search-only.
     pub models: Arc<Mutex<ModelSet>>,
+    /// The login guard; `None` = the open local case (spec §8.1).
+    pub auth: Option<Arc<Auth>>,
 }
 
 /// Purpose: The axum router for the KB surface.
@@ -59,12 +62,24 @@ pub struct AppState {
 /// - **Down:** the handlers below.
 /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 pub fn app(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(index_page))
-        // The icon: both paths, because the browser asks for /favicon.ico by
-        // itself and the page should not be the only thing that knows the name.
-        .route(FAVICON_PATH, get(icon))
+    // Public: the login page and the two things needed to render it. Everything
+    // else waits behind the guard (spec §8.1) — the split is by route, so a new
+    // endpoint is private unless someone deliberately puts it here.
+    let public = Router::new()
+        .route("/login", get(login_page))
         .route("/favicon.ico", get(icon))
+        .route(FAVICON_PATH, get(icon));
+
+    // Logging in and out are reachable while logged out by definition. They are
+    // separate from `public` because they need the state.
+    let entry = Router::new()
+        .route("/api/login", axum::routing::post(login))
+        .route("/api/logout", axum::routing::post(logout))
+        .layer(axum::middleware::from_fn(origin_guard))
+        .with_state(state.clone());
+
+    let guarded = Router::new()
+        .route("/", get(index_page))
         .route("/api/status", get(status))
         .route("/api/sync", axum::routing::post(sync))
         .route("/api/models", get(list_models))
@@ -74,19 +89,325 @@ pub fn app(state: AppState) -> Router {
         .route("/api/session/:id/history", get(session_history))
         .route("/api/chunk/:id", get(chunk_preview))
         .route("/ws/:id", get(ws_chat))
-        .with_state(state)
+        // Origin first: a foreign page should not even learn whether a cookie
+        // would have worked.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_login,
+        ))
+        .layer(axum::middleware::from_fn(origin_guard))
+        .with_state(state);
+
+    public.merge(entry).merge(guarded)
 }
 
-/// Purpose: Start the server on 127.0.0.1 in the background; return the port bound.
+/// Purpose: Refuse a request that a page on another site made.
+///
+/// The browser attaches cookies to a WebSocket handshake and to form posts
+/// whatever the origin, so the cookie alone does not prove the request came from
+/// the KB's own page (spec §8.1). A missing `Origin` is allowed — `curl` and the
+/// tests make no claim about where they came from — but an `Origin` that cannot
+/// be matched to a `Host` is refused rather than waved through.
 ///
 /// # Contract
-/// - **Serves:** tests and `crate::serve`.
-/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8
-///   (loopback only). Port 0 asks the OS for a free port.
-/// - **Up:** `crate::serve`, `web_smoke` tests.
-/// - **Down:** `app`, tokio.
+/// - **Serves:** every mutating route and the WebSocket handshake.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `app`.
+/// - **Down:** `origin_allowed`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+async fn origin_guard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if !origin_allowed(request.headers(), host.as_deref()) {
+        return refuse(
+            axum::http::StatusCode::FORBIDDEN,
+            "cross-origin request refused",
+        );
+    }
+    next.run(request).await
+}
+
+/// Purpose: Refuse anything without a live cookie, when a password was configured.
+///
+/// # Contract
+/// - **Serves:** every guarded route (spec §8.1).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `app`.
+/// - **Down:** `Auth::valid`, `cookie_value`, `origin_allowed`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+async fn require_login(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(auth) = state.auth.as_ref() else {
+        // No password configured: the open local case, unchanged.
+        return next.run(request).await;
+    };
+
+    let token = cookie_value(request.headers(), COOKIE_NAME);
+    match token {
+        Some(token) if auth.valid(&token) => next.run(request).await,
+        _ => {
+            // The page itself redirects to the login form: a bookmark should
+            // land on something usable, not an empty shell whose every request
+            // then fails.
+            if request.uri().path() == "/" {
+                return axum::response::Response::builder()
+                    .status(axum::http::StatusCode::FOUND)
+                    .header(axum::http::header::LOCATION, "/login")
+                    .body(axum::body::Body::empty())
+                    .unwrap_or_else(|_| refuse(axum::http::StatusCode::UNAUTHORIZED, "login"));
+            }
+            refuse(axum::http::StatusCode::UNAUTHORIZED, "login required")
+        }
+    }
+}
+
+/// Purpose: Is the request's `Origin` the same site as the `Host` it was sent to?
+///
+/// A missing `Origin` is allowed: `curl` and the tests make no such claim.
+/// Behind nginx the public host is in `X-Forwarded-Host`, so that wins when
+/// present. An `Origin` with no `Host` to compare against is refused — the
+/// mismatch is the honest reading, and the alternative is a bypass.
+///
+/// # Contract
+/// - **Serves:** `origin_guard`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `origin_guard`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+pub fn origin_allowed(headers: &axum::http::HeaderMap, host: Option<&str>) -> bool {
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let forwarded = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let expected = if forwarded.is_empty() {
+        host.unwrap_or_default()
+    } else {
+        forwarded
+    };
+    if expected.is_empty() {
+        return false;
+    }
+    // Origin is a full origin (`scheme://host[:port]`); compare its authority.
+    let authority = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    authority.eq_ignore_ascii_case(expected)
+}
+
+/// Purpose: The value of one cookie from a request's `Cookie` header.
+///
+/// # Contract
+/// - **Serves:** `require_login` and `logout`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `require_login`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            raw.split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| k.trim() == name)
+                .map(|(_, v)| v.trim().to_string())
+        })
+}
+
+/// Purpose: A minimal refusal body, so every rejection looks the same.
+///
+/// # Contract
+/// - **Serves:** `require_login`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `require_login`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+fn refuse(status: axum::http::StatusCode, why: &str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(status)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )
+        .body(axum::body::Body::from(why.to_string()))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}
+
+/// Purpose: Serve the login form.
+///
+/// # Contract
+/// - **Serves:** the browser that has not logged in yet.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `app`.
+/// - **Down:** `assets/login.html`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+async fn login_page() -> Html<&'static str> {
+    Html(include_str!("../assets/login.html"))
+}
+
+/// Purpose: `{user, password}` in, `kb_session` cookie out.
+///
+/// # Contract
+/// - **Serves:** the login form's `fetch`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `app`'s `entry` routes.
+/// - **Down:** `Auth::login`, `set_cookie`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+async fn login(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> axum::response::Response {
+    let Some(auth) = state.auth.as_ref() else {
+        // No lock configured: there is nothing to log in to.
+        return refuse(axum::http::StatusCode::NO_CONTENT, "");
+    };
+    let Some(token) = auth.login(&body.user, &body.password) else {
+        // The delay is deliberate: it makes guessing cost time. Cheap, and the
+        // only brute-force defence a personal KB needs.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return refuse(axum::http::StatusCode::UNAUTHORIZED, "bad credentials");
+    };
+    // Secure only when TLS is really in front of us (nginx says so): marking it
+    // Secure on plain http would make the browser drop the cookie and login
+    // would silently do nothing.
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|p| p.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let cookie = format!(
+        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+        crate::auth::SESSION_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
+    );
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::SET_COOKIE, cookie)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(r#"{"ok":true}"#))
+        .unwrap_or_else(|_| refuse(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "cookie"))
+}
+
+/// Purpose: `{user, password}`, the login form's body.
+///
+/// # Contract
+/// - **Serves:** `login`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `login`.
+/// - **Down:** `serde`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+#[derive(Deserialize)]
+struct LoginBody {
+    /// The submitted username.
+    user: String,
+    /// The submitted password.
+    password: String,
+}
+
+/// Purpose: Spend the caller's token and clear the cookie.
+///
+/// # Contract
+/// - **Serves:** the page's logout action.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `app`'s `entry` routes.
+/// - **Down:** `Auth::logout`.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+async fn logout(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let (Some(auth), Some(token)) = (state.auth.as_ref(), cookie_value(&headers, COOKIE_NAME)) {
+        auth.logout(&token);
+    }
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(
+            axum::http::header::SET_COOKIE,
+            format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+        )
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(r#"{"ok":true}"#))
+        .unwrap_or_else(|_| refuse(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "logout"))
+}
+
+/// Purpose: Refuse to bind a reachable port with no password.
+///
+/// A warning scrolls away; the notes stay on the network. The check runs before
+/// the listener is created, so the server never comes up in that state.
+///
+/// # Contract
+/// - **Serves:** `spawn_guarded`, hence `loongagent kb` itself.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `spawn_guarded`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+pub fn check_exposure(host: &str, auth: Option<Credentials>) -> Result<(), String> {
+    if auth.is_some() {
+        return Ok(());
+    }
+    let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if loopback {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to serve {host} without a password: it would be reachable from other machines. \
+         Add --user NAME and --password (or LOONG_KB_PASSWORD), or bind 127.0.0.1 and put a \
+         reverse proxy in front."
+    ))
+}
+
+/// Purpose: Start the server on 127.0.0.1 with no password; return the port bound.
+///
+/// # Contract
+/// - **Serves:** tests and the open local case.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `web_smoke` tests.
+/// - **Down:** `spawn_guarded`.
 /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 pub fn spawn_on(root: &Path, port: u16, models: ModelSet) -> Result<u16, KbError> {
+    spawn_guarded(root, "127.0.0.1", port, models, None)
+}
+
+/// Purpose: Start the server on `host`, with a login guard when credentials are given.
+///
+/// `check_exposure` runs first: a reachable host with no password is refused
+/// here, before a socket exists, so the server never runs in that state.
+///
+/// # Contract
+/// - **Serves:** `crate::serve` and the auth tests.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.1.
+/// - **Up:** `spawn_on`, `crate::serve`, `auth` tests.
+/// - **Down:** `app`, `check_exposure`, tokio.
+/// - **Verify:** `cargo test -p loong-kb --test auth`.
+pub fn spawn_guarded(
+    root: &Path,
+    host: &str,
+    port: u16,
+    models: ModelSet,
+    credentials: Option<Credentials>,
+) -> Result<u16, KbError> {
+    check_exposure(host, credentials.clone()).map_err(KbError)?;
     let mut index = Index::open(root)?;
     index.sync_scan(root)?;
     let sessions = SessionStore::new(root)?;
@@ -95,7 +416,9 @@ pub fn spawn_on(root: &Path, port: u16, models: ModelSet) -> Result<u16, KbError
         index: Arc::new(Mutex::new(index)),
         sessions: Arc::new(sessions),
         models: Arc::new(Mutex::new(models)),
+        auth: credentials.map(|c| Arc::new(Auth::new(c))),
     };
+    let host = host.to_string();
     // A background multi-thread runtime owns the server for the process's life.
     let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     std::thread::spawn(move || {
@@ -111,7 +434,7 @@ pub fn spawn_on(root: &Path, port: u16, models: ModelSet) -> Result<u16, KbError
             }
         };
         rt.block_on(async move {
-            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            let listener = match tokio::net::TcpListener::bind((host.as_str(), port)).await {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = tx.send(Err(e.to_string()));
@@ -218,6 +541,9 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
             "indexing": false,
             "model_configured": !models.is_empty(),
             "model": models.selected_name(),
+            // Whether a password is configured: the page only offers "log out"
+            // where logging out means something (spec §8.1).
+            "guarded": state.auth.is_some(),
         })
     })
     .await;

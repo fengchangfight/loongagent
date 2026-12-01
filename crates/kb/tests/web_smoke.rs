@@ -436,6 +436,45 @@ impl WsClient {
     }
 }
 
+/// Purpose: The socket's scheme follows the page's, so an https site asks for wss.
+///
+/// Reported as "page loads but cannot send" behind nginx: the page hardcoded
+/// `ws://`, and a browser refuses a plain socket from an https page ("Mixed
+/// Content"), so the connection died before a single message was sent. Checked
+/// on the served markup, because that is what the browser is given.
+#[test]
+fn the_socket_scheme_follows_the_page_scheme() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+
+    // The defect lives in the constructor's argument, so check exactly that: the
+    // surrounding comments may legitimately mention ws:// when explaining why.
+    let call = body
+        .split("new WebSocket(")
+        .nth(1)
+        .expect("the page must open a socket")
+        .split(')')
+        .next()
+        .unwrap_or_default();
+    assert!(
+        !call.contains("ws://"),
+        "the socket must not be opened with a hardcoded ws://: {call}"
+    );
+    assert!(
+        call.contains("proto"),
+        "the socket URL must be built from the derived scheme: {call}"
+    );
+    assert!(
+        body.contains(r#"location.protocol === "https:" ? "wss:" : "ws:""#),
+        "the socket scheme must be derived from location.protocol"
+    );
+    assert!(
+        call.contains("//${location.host}/ws/"),
+        "the socket must still address the same host the page came from: {call}"
+    );
+}
+
 /// Purpose: The tab and the header both show the icon, from one URL the server really answers.
 ///
 /// A `link rel=icon` that 404s is invisible until you look at the tab and see a

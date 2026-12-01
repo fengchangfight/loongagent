@@ -291,7 +291,11 @@ async function openSession(id) {
 
 function connectWs() {
   if (ws) ws.close();
-  ws = new WebSocket(`ws://${location.host}/ws/${sessionId}`);
+  // The scheme must follow the page's: an https page is forbidden from opening a
+  // plain ws:// socket (Mixed Content), which is what "cannot send" looks like
+  // behind a TLS-terminating proxy. Same expression as `loongagent web`.
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}`);
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === "stage") {

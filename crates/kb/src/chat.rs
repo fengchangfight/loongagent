@@ -71,9 +71,9 @@ pub fn run_turn(
         .take(10)
         .rev()
         .filter_map(|r| match r {
-            Record::User { content, .. } => {
-                Some(ChatMessage::User { text: content.clone() })
-            }
+            Record::User { content, .. } => Some(ChatMessage::User {
+                text: content.clone(),
+            }),
             Record::Assistant { content, .. } => Some(ChatMessage::Assistant {
                 text: Some(content.clone()),
                 tool_calls: Vec::new(),
@@ -117,7 +117,10 @@ pub fn run_turn(
             }];
             messages.extend(history.iter().cloned());
             messages.push(ChatMessage::User { text: user_prompt });
-            let req = CompletionRequest { messages, tools: Vec::new() };
+            let req = CompletionRequest {
+                messages,
+                tools: Vec::new(),
+            };
             let resp = model.complete(&req).map_err(|e| KbError(e.to_string()))?;
             let text = resp.text.unwrap_or_default();
             on_delta(&text);
@@ -131,7 +134,10 @@ pub fn run_turn(
     let (cleaned, citations) = validate_citations(&answer, retrieved.hits.len());
     store.append(
         session_id,
-        &Record::User { content: question.to_string(), ts: now() },
+        &Record::User {
+            content: question.to_string(),
+            ts: now(),
+        },
     )?;
     store.append(
         session_id,
@@ -226,7 +232,13 @@ mod tests {
     static N: AtomicU64 = AtomicU64::new(0);
 
     /// Purpose: A fresh indexed tempdir + session store per test.
-    /// Contract: this module's fixture; one document about Rust.
+    ///
+    /// # Contract
+    /// - **Serves:** this module's tests; one document about Rust.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §7.
+    /// - **Up:** the tests.
+    /// - **Down:** `Index::{open, sync_scan}`, `SessionStore::new`.
+    /// - **Verify:** `cargo test -p loong-kb chat`.
     fn seeded() -> (PathBuf, Index, SessionStore) {
         let n = N.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("loong-kb-chat-{}-{n}", std::process::id()));
@@ -246,7 +258,8 @@ mod tests {
     /// Purpose: An out-of-range citation is stripped; valid ones stay (review focus #4).
     #[test]
     fn out_of_range_citations_are_stripped() {
-        let (clean, kept) = validate_citations("Rust is fast [1]. Also [9]! See [2] and [1] again.", 2);
+        let (clean, kept) =
+            validate_citations("Rust is fast [1]. Also [9]! See [2] and [1] again.", 2);
         assert_eq!(clean, "Rust is fast [1]. Also ! See [2] and [1] again.");
         assert_eq!(kept, vec![1, 2]);
     }
@@ -259,7 +272,10 @@ mod tests {
         // First call: query expansion (JSON). Second call: the answer with citations.
         let mut model = ScriptedModel::new(vec![
             loong_providers::CompletionResponse {
-                text: Some(r#"{"rewritten":"memory safety?","variants":["memory safety"],"titles":[]}"#.to_string()),
+                text: Some(
+                    r#"{"rewritten":"memory safety?","variants":["memory safety"],"titles":[]}"#
+                        .to_string(),
+                ),
                 tool_calls: Vec::new(),
                 usage: Default::default(),
             },

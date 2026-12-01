@@ -70,6 +70,11 @@ profile/control pack，显式加 `--centered`。`local.toml` 里的 `mode = "loc
 `loongagent sessions` / `resume [ID]` / `fork [ID]` / `delete ID`，以及 VS Code 面板
 （`clients/vscode`，编辑器 tab，自带 Webview，不依赖 Copilot）。
 
+独立的轻量知识库：`loongagent kb`（把当前目录的 Markdown 索引进本地 SQLite FTS5，
+在它自己的端口（默认 3310，区别于 `web` 的 3000）开一个最小聊天界面，回答带来源引用）。
+`--reindex` 重建索引，`--model` / `--expand-model` 覆盖回答与查询扩展用的模型。
+索引与会话存在 `<root>/.loongagent-kb/`，笔记本身从不被修改。
+
 ---
 
 ## 配置模型
@@ -235,8 +240,8 @@ skills/commands、**插件**、七个内置工具（`read_file` / `write_file` /
 可选的**分层记忆**（R 模式 + S 模式、后台增量、`recall`/`expand`、F2 可见性）和**控制面**
 （签名 pack 由固定公钥验签后才进 control 层（高于 org），`loongagent-control` 二进制与 runbook 都在；身份/SSO、
 审计、密钥轮换还没做完）。Linux 与 **Windows** 都能构建运行，命令面一致。
-测试 2325 个通过、21 个忽略。
-<!-- test-counts: 2325 passed, 21 ignored -->
+测试 2326 个通过、21 个忽略。
+<!-- test-counts: 2326 passed, 21 ignored -->
 
 **没做完，也不假装**：subagents、插件的索引/搜索与逐插件开关（现在用 `disable_skills`）、
 第三方内容的签名与信任分级（[ADR-0018](docs/decisions/0018-plugin-install-and-bootstrap.md)

@@ -17,8 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
 use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
 use axum::response::Html;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -190,9 +190,14 @@ async fn session_history(
 
 /// Purpose: One chunk's text and source lines, live from the file when possible.
 ///
-/// Contract: `GET /api/chunk/{id}?session=…` — reads the file at the recorded
-/// lines; when the file changed under the index, falls back to the stored text
-/// with `"stale": true` (spec §8).
+/// # Contract
+/// - **Serves:** `GET /api/chunk/:id` — reads the file at the recorded lines;
+///   when the file changed under the index, falls back to the stored text with
+///   `"stale": true` (spec §8).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `app`.
+/// - **Down:** `Index::chunk_by_id`, `fs_read_lines`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 async fn chunk_preview(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
@@ -245,11 +250,23 @@ async fn ws_chat(
 }
 
 /// Purpose: The per-connection loop: read a question, stream the answer, repeat.
-/// Contract: `ws_chat`; one turn at a time, the connection closes on error.
+///
+/// # Contract
+/// - **Serves:** `ws_chat`; one turn at a time, the connection closes on error.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `ws_chat`.
+/// - **Down:** `chat::run_turn` (via `spawn_blocking`).
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
+    /// Purpose: The client's one message shape; anything else is an error frame back.
+    ///
+    /// # Contract
+    /// - **Serves:** `chat_loop`'s parse step.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `chat_loop`.
+    /// - **Down:** serde.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
     #[derive(Deserialize)]
-    /// Purpose: The client's one message shape.
-    /// Contract: `chat_loop`; anything else is an error frame back.
     struct In {
         #[serde(rename = "type")]
         kind: String,
@@ -281,9 +298,16 @@ async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
                     }
                     None => None,
                 };
-                chat::run_turn(&index, &state.sessions, &sid, model_ref, &question, &mut |d| {
-                    deltas.push(d.to_string());
-                })
+                chat::run_turn(
+                    &index,
+                    &state.sessions,
+                    &sid,
+                    model_ref,
+                    &question,
+                    &mut |d| {
+                        deltas.push(d.to_string());
+                    },
+                )
             };
             result.map(|turn| (deltas, turn))
         })
@@ -292,7 +316,11 @@ async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
             Ok(Ok((deltas, turn))) => {
                 for delta in deltas {
                     let frame = serde_json::json!({ "type": "chunk", "delta": delta });
-                    if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
+                    if socket
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }

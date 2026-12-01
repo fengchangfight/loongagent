@@ -109,7 +109,11 @@ impl SessionStore {
         let path = self.dir.join(format!("{id}.jsonl"));
         fs::write(&path, "")?;
         let now = now_secs();
-        Ok(SessionMeta { id, title: "new session".to_string(), updated_at: now })
+        Ok(SessionMeta {
+            id,
+            title: "new session".to_string(),
+            updated_at: now,
+        })
     }
 
     /// Purpose: List sessions, most recently active first.
@@ -146,7 +150,11 @@ impl SessionStore {
                 })
                 .max()
                 .unwrap_or(0);
-            out.push(SessionMeta { id, title, updated_at });
+            out.push(SessionMeta {
+                id,
+                title,
+                updated_at,
+            });
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         Ok(out)
@@ -212,7 +220,13 @@ fn read_records(path: &Path) -> Vec<Record> {
 }
 
 /// Purpose: A unique, sortable-ish session id: unix-millis hex plus a counter.
-/// Contract: `SessionStore::create`; collision-checked against existing files.
+///
+/// # Contract
+/// - **Serves:** `SessionStore::create`; collision-checked against existing files.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §9.
+/// - **Up:** `SessionStore::create`.
+/// - **Down:** the filesystem existence check.
+/// - **Verify:** `cargo test -p loong-kb session`.
 fn new_id(dir: &Path) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -258,7 +272,10 @@ mod tests {
     /// Purpose: A user record with a fixed timestamp.
     /// Contract: this module's fixtures.
     fn user(content: &str, ts: i64) -> Record {
-        Record::User { content: content.to_string(), ts }
+        Record::User {
+            content: content.to_string(),
+            ts,
+        }
     }
 
     /// Purpose: An assistant record with citations.
@@ -279,7 +296,9 @@ mod tests {
         let root = root();
         let store = SessionStore::new(&root).expect("store");
         let meta = store.create().expect("create");
-        store.append(&meta.id, &user("hello", 100)).expect("append user");
+        store
+            .append(&meta.id, &user("hello", 100))
+            .expect("append user");
         store
             .append(&meta.id, &assistant("hi there [1]", vec![42], 101))
             .expect("append assistant");
@@ -299,8 +318,12 @@ mod tests {
         let store = SessionStore::new(&root).expect("store");
         let a = store.create().expect("a");
         let b = store.create().expect("b");
-        store.append(&a.id, &user("first session question", 100)).expect("append");
-        store.append(&b.id, &user("second session question", 200)).expect("append");
+        store
+            .append(&a.id, &user("first session question", 100))
+            .expect("append");
+        store
+            .append(&b.id, &user("second session question", 200))
+            .expect("append");
         let list = store.list().expect("list");
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, b.id, "most recent first: {list:?}");
@@ -327,10 +350,17 @@ mod tests {
         let root = root();
         let store = SessionStore::new(&root).expect("store");
         let meta = store.create().expect("create");
-        store.append(&meta.id, &user("good one", 100)).expect("append");
-        let path = root.join(".loongagent-kb/sessions").join(format!("{}.jsonl", meta.id));
-        fs::write(&path, "{not json}\n{\"role\":\"user\",\"content\":\"good two\",\"ts\":101}\n")
-            .expect("rewrite");
+        store
+            .append(&meta.id, &user("good one", 100))
+            .expect("append");
+        let path = root
+            .join(".loongagent-kb/sessions")
+            .join(format!("{}.jsonl", meta.id));
+        fs::write(
+            &path,
+            "{not json}\n{\"role\":\"user\",\"content\":\"good two\",\"ts\":101}\n",
+        )
+        .expect("rewrite");
         let history = store.history(&meta.id).expect("history");
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0], user("good two", 101));

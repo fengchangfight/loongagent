@@ -53,6 +53,10 @@ ALLOWED = {
     # the web portal — needs the client's root ($LOONGAGENT_HOME) to read the session catalogue,
     # and the schema so the page renders the protocol's own event kinds (design/web-surface.md §4)
     "loong-web": {"loong-config", "loong-schema"},
+    # the lightweight markdown knowledge base — a standalone surface over a directory
+    # of notes; it reads provider config and speaks to models, but knows nothing of
+    # the kernel or the session protocol (docs/superpowers/specs/2026-11-28-knowledge-base-design.md)
+    "loong-kb": {"loong-config", "loong-providers"},
     # the study surface mounted inside the web portal (docs/design/reverse.md §4):
     # it depends on the portal it is mounted in, never on the kernel directly.
     "loong-reverse-ui": {"loong-web"},
@@ -73,7 +77,7 @@ ALLOWED = {
     # the one binary that ties faces together
     "loongagent": {
         "loong-schema", "loong-protocol", "loong-eventlog", "loong-http", "loong-proc", "loong-manifest", "loong-providers",
-        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-reverse-ui", "loong-control", "loong-pack",
+        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-kb", "loong-reverse-ui", "loong-control", "loong-pack",
     },
 }
 

@@ -112,7 +112,9 @@ pub fn spawn_with_debounce(
                 Err(_) => continue,
             };
             for abs in ready {
-                let Ok(rel) = abs.strip_prefix(&root) else { continue };
+                let Ok(rel) = abs.strip_prefix(&root) else {
+                    continue;
+                };
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if rel.starts_with(".loongagent-kb/")
                     || rel.starts_with(".git/")
@@ -129,7 +131,10 @@ pub fn spawn_with_debounce(
             }
         }
     });
-    Ok(WatcherHandle { stop, thread: Some(thread) })
+    Ok(WatcherHandle {
+        stop,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(test)]
@@ -192,7 +197,10 @@ mod tests {
         // 3-line rewrite reports 1..=4 — what matters is the old 30-line span is gone.)
         let lines = idx.chunk_lines("a.md");
         assert_eq!(lines.len(), 1, "expected one chunk for a.md: {lines:?}");
-        assert!(lines[0].1 <= 4, "orphan chunk references old lines: {lines:?}");
+        assert!(
+            lines[0].1 <= 4,
+            "orphan chunk references old lines: {lines:?}"
+        );
         drop(idx);
         drop(handle);
     }

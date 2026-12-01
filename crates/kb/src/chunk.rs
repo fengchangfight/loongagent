@@ -59,7 +59,13 @@ pub(crate) const SPLIT_OVER: usize = 1200;
 pub(crate) const MERGE_UNDER: usize = 200;
 
 /// Purpose: One section's text, its heading path, and its line span.
-/// Contract: `split` internals only.
+///
+/// # Contract
+/// - **Serves:** `split`'s internal pipeline before chunks are numbered.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+/// - **Up:** `split`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb chunk`.
 struct RawChunk {
     heading_path: String,
     text: String,
@@ -105,6 +111,14 @@ pub fn split(path: &str, content: &str) -> (DocMeta, Vec<Chunk>) {
 
     // Cut the body into sections: one per ATX heading, plus a preamble when the
     // file opens with content before its first heading.
+    /// Purpose: One ATX-headed span of the source file.
+    ///
+    /// # Contract
+    /// - **Serves:** `split`'s section scan; `end` is exclusive, lines 0-based into `lines`.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `split`.
+    /// - **Down:** no calls; it is data.
+    /// - **Verify:** `cargo test -p loong-kb chunk`.
     struct Section {
         level: usize,
         heading: String,
@@ -124,7 +138,12 @@ pub fn split(path: &str, content: &str) -> (DocMeta, Vec<Chunk>) {
                     pre_start = Some(body_start);
                 }
             }
-            sections.push(Section { level, heading, start: i, end: lines.len() });
+            sections.push(Section {
+                level,
+                heading,
+                start: i,
+                end: lines.len(),
+            });
         }
     }
     if let Some(last) = sections.last_mut() {
@@ -132,12 +151,19 @@ pub fn split(path: &str, content: &str) -> (DocMeta, Vec<Chunk>) {
     }
     // A preamble (content before the first heading) becomes its own section;
     // an H1 that opens the file absorbs its padding, so only non-H1 preambles matter.
-    let opens_with_h1 = sections.first().is_some_and(|s| s.level == 1 && s.start == body_start);
+    let opens_with_h1 = sections
+        .first()
+        .is_some_and(|s| s.level == 1 && s.start == body_start);
     if pre_start.is_some() && !opens_with_h1 {
         let first = sections.first().map(|s| s.start).unwrap_or(lines.len());
         sections.insert(
             0,
-            Section { level: 0, heading: String::new(), start: body_start, end: first },
+            Section {
+                level: 0,
+                heading: String::new(),
+                start: body_start,
+                end: first,
+            },
         );
     }
     if sections.is_empty() {
@@ -161,7 +187,13 @@ pub fn split(path: &str, content: &str) -> (DocMeta, Vec<Chunk>) {
             stack.pop();
         }
         stack.push((s.level, s.heading.clone()));
-        paths.push(stack.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" > "));
+        paths.push(
+            stack
+                .iter()
+                .map(|(_, h)| h.as_str())
+                .collect::<Vec<_>>()
+                .join(" > "),
+        );
     }
 
     // Build raw chunks (heading-owning preamble when a file opens with an H1),
@@ -260,12 +292,21 @@ pub fn split(path: &str, content: &str) -> (DocMeta, Vec<Chunk>) {
         .filter(|t| !t.is_empty())
         .or_else(|| (!fm.title.is_empty()).then(|| fm.title.clone()))
         .unwrap_or(file_stem);
-    let meta = DocMeta { title, tags: fm.tags };
+    let meta = DocMeta {
+        title,
+        tags: fm.tags,
+    };
     (meta, out)
 }
 
 /// Purpose: The frontmatter's `title` and `tags`, and the line index the body starts at.
-/// Contract: `split`; returns defaults and 0 when no `---` block opens the file.
+///
+/// # Contract
+/// - **Serves:** `split`, which merges the title/tags into `DocMeta`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+/// - **Up:** `split`.
+/// - **Down:** no calls; line scanning only.
+/// - **Verify:** `cargo test -p loong-kb chunk`.
 fn parse_frontmatter(lines: &[&str]) -> (DocMeta, usize) {
     let mut title: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
@@ -278,7 +319,13 @@ fn parse_frontmatter(lines: &[&str]) -> (DocMeta, usize) {
         let line = lines[i];
         let trimmed = line.trim();
         if trimmed == "---" {
-            return (DocMeta { title: title.unwrap_or_default(), tags }, i + 1);
+            return (
+                DocMeta {
+                    title: title.unwrap_or_default(),
+                    tags,
+                },
+                i + 1,
+            );
         }
         if in_tags {
             if let Some(tag) = trimmed.strip_prefix("- ") {
@@ -327,7 +374,13 @@ fn atx_heading(line: &str) -> Option<(usize, String)> {
 }
 
 /// Purpose: Cut one over-long section at paragraph boundaries, one paragraph of overlap.
-/// Contract: `split`, for sections over `SPLIT_OVER` chars.
+///
+/// # Contract
+/// - **Serves:** `split`, for sections over `SPLIT_OVER` chars.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+/// - **Up:** `split`.
+/// - **Down:** no calls; paragraph arithmetic only.
+/// - **Verify:** `cargo test -p loong-kb chunk`.
 fn split_section(text: &str, start_line: u32, heading_path: &str, ordinal_base: u32) -> Vec<Chunk> {
     // Paragraphs carry their line span so the chunks can report real lines.
     let mut paras: Vec<(usize, usize)> = Vec::new(); // (start offset in lines, end offset exclusive)
@@ -394,7 +447,11 @@ mod tests {
     #[test]
     fn two_headings_give_two_chunks_with_line_ranges() {
         let para = |w: &str| w.repeat(60); // ~660 char bodies
-        let doc = format!("# Guide\n{}\n## Install\n{}\n", para("intro text "), para("install body "));
+        let doc = format!(
+            "# Guide\n{}\n## Install\n{}\n",
+            para("intro text "),
+            para("install body ")
+        );
         let (meta, chunks) = split("guide.md", &doc);
         assert_eq!(meta.title, "Guide");
         assert_eq!(chunks.len(), 2, "expected intro + install: {chunks:?}");
@@ -414,7 +471,11 @@ mod tests {
         let para = "word ".repeat(50); // 250 chars per paragraph
         let body = format!("# Big\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n");
         let (_meta, chunks) = split("big.md", &body);
-        assert!(chunks.len() >= 2, "expected a split: {} chunk(s)", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "expected a split: {} chunk(s)",
+            chunks.len()
+        );
         for chunk in &chunks {
             assert!(
                 chunk.text.len() <= SPLIT_OVER + 300,
@@ -441,7 +502,10 @@ mod tests {
         assert_eq!(meta.title, "T");
         assert_eq!(chunks.len(), 1, "the small section folds in: {chunks:?}");
         assert!(chunks[0].text.contains("short b"));
-        assert!(chunks[0].heading_path.ends_with('A'), "the later heading names the chunk");
+        assert!(
+            chunks[0].heading_path.ends_with('A'),
+            "the later heading names the chunk"
+        );
     }
 
     /// Purpose: A heading with no body yields no chunk and no panic (review focus #2).

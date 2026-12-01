@@ -41,6 +41,8 @@ pub struct ServeOptions {
 }
 
 impl Default for ServeOptions {
+    /// Purpose: The defaults the spec fixes: port 3310, no rebuild, no overrides.
+    /// Contract: `crates/cli/src/kb.rs` fills unset flags from here.
     fn default() -> Self {
         Self {
             port: 3310,
@@ -57,17 +59,57 @@ impl Default for ServeOptions {
 /// - **Serves:** the whole `loongagent kb` feature.
 /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §3.
 /// - **Up:** `crates/cli/src/kb.rs::run`.
-/// - **Down:** this task's placeholder binds the port and waits; Task 8 wires the web surface.
+/// - **Down:** `index::Index`, `watch::spawn`, `web::spawn_on`.
 /// - **Verify:** `cargo test -p loong-kb`.
 pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
     let root: PathBuf = root.to_path_buf();
-    let listener = std::net::TcpListener::bind(("127.0.0.1", opts.port))
-        .map_err(|e| format!("cannot bind 127.0.0.1:{}: {e}", opts.port))?;
+    // Index first: `--reindex` clears, then a scan brings it current.
+    let mut index = index::Index::open(&root).map_err(|e| e.to_string())?;
+    if opts.reindex {
+        index.rebuild().map_err(|e| e.to_string())?;
+    }
+    index.sync_scan(&root).map_err(|e| e.to_string())?;
+    let index = std::sync::Arc::new(std::sync::Mutex::new(index));
+
+    // The watcher keeps the index in step while the server runs.
+    let _watcher = watch::spawn(root.clone(), index.clone()).map_err(|e| e.to_string())?;
+
+    // No model configured is fine: the KB still serves search without synthesis.
+    let model = build_model(opts.model.as_deref());
+    if model.is_none() {
+        eprintln!("loongagent kb: no provider model configured; serving search only");
+    }
+
+    let port = web::spawn_on(&root, opts.port, model).map_err(|e| e.to_string())?;
     eprintln!(
-        "loongagent kb: serving {} at http://127.0.0.1:{} (placeholder — web surface lands in a later task)",
-        root.display(),
-        opts.port
+        "loongagent kb: serving {} at http://127.0.0.1:{port}",
+        root.display()
     );
-    drop(listener);
-    Ok(())
+
+    // Block until Ctrl-C: the web server runs on its own runtime threads. A
+    // signal-handler-free wait is fine for a local dev server — Ctrl-C's default
+    // action ends the process, and the derived state is rebuildable.
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Purpose: Build the answering model from config and the `--model` override.
+///
+/// # Contract
+/// - **Serves:** `serve`. `None` means search-only mode (spec §10).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `serve`.
+/// - **Down:** `loong_config`, `loong_providers::OpenAiCompat`.
+/// - **Verify:** `cargo test -p loong-kb`.
+fn build_model(model: Option<&str>) -> Option<Box<dyn loong_providers::Model>> {
+    let base = std::env::var("LOONGAGENT_BASE_URL").ok()?;
+    let name = model
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("LOONGAGENT_MODEL").ok())
+        .unwrap_or_else(|| "local".to_string());
+    let key = std::env::var("LOONGAGENT_API_KEY").ok();
+    Some(Box::new(loong_providers::OpenAiCompat::new(
+        base, name, key,
+    )))
 }

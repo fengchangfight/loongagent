@@ -117,12 +117,14 @@ pub fn retrieve(
 }
 
 /// Purpose: Ask the model for query variants; fall back to the raw question.
-/// Contract: `retrieve`; any failure returns `Expansion` with only the raw question.
-fn expand(
-    model: Option<&mut dyn Model>,
-    question: &str,
-    history: &[ChatMessage],
-) -> Expansion {
+///
+/// # Contract
+/// - **Serves:** `retrieve`; any failure returns `Expansion` with only the raw question.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6 step 1.
+/// - **Up:** `retrieve`.
+/// - **Down:** `Model::complete`, `parse_expansion`.
+/// - **Verify:** `cargo test -p loong-kb retrieve`.
+fn expand(model: Option<&mut dyn Model>, question: &str, history: &[ChatMessage]) -> Expansion {
     let fallback = || Expansion {
         rewritten: None,
         variants: vec![question.to_string()],
@@ -135,12 +137,13 @@ fn expand(
     for msg in history.iter().rev().take(6).rev() {
         let (role, text) = match msg {
             ChatMessage::User { text } => ("user", text.clone()),
-            ChatMessage::Assistant { text, .. } => {
-                ("assistant", text.clone().unwrap_or_default())
-            }
+            ChatMessage::Assistant { text, .. } => ("assistant", text.clone().unwrap_or_default()),
             _ => continue,
         };
-        context.push_str(&format!("{role}: {}\n", text.chars().take(200).collect::<String>()));
+        context.push_str(&format!(
+            "{role}: {}\n",
+            text.chars().take(200).collect::<String>()
+        ));
     }
     let system = "You rewrite a knowledge-base search question. Given the question and recent \
         conversation, output ONLY a JSON object, no prose: {\"rewritten\": string, \
@@ -154,7 +157,9 @@ fn expand(
     };
     let req = CompletionRequest {
         messages: vec![
-            ChatMessage::System { text: system.to_string() },
+            ChatMessage::System {
+                text: system.to_string(),
+            },
             ChatMessage::User { text: user },
         ],
         tools: Vec::new(),
@@ -169,7 +174,13 @@ fn expand(
 }
 
 /// Purpose: Parse the model's JSON into an Expansion; `None` when it is not parseable.
-/// Contract: `expand`; tolerates prose around the JSON object.
+///
+/// # Contract
+/// - **Serves:** `expand`; tolerates prose around the JSON object.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6.
+/// - **Up:** `expand`.
+/// - **Down:** `serde_json`.
+/// - **Verify:** `cargo test -p loong-kb retrieve`.
 fn parse_expansion(text: &str, question: &str) -> Option<Expansion> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
@@ -197,7 +208,11 @@ fn parse_expansion(text: &str, question: &str) -> Option<Expansion> {
         .get("rewritten")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    Some(Expansion { rewritten, variants, titles })
+    Some(Expansion {
+        rewritten,
+        variants,
+        titles,
+    })
 }
 
 /// Purpose: Build the FTS5 MATCH string for one query variant.
@@ -220,7 +235,7 @@ fn fts_query_string(variant: &str) -> String {
             || ('\u{3040}'..='\u{30ff}').contains(&c)
             || ('\u{ac00}'..='\u{d7af}').contains(&c)
     };
-    let mut flush = |cjk_run: &mut String, ascii_run: &mut String, tokens: &mut Vec<String>| {
+    let flush = |cjk_run: &mut String, ascii_run: &mut String, tokens: &mut Vec<String>| {
         let chars: Vec<char> = cjk_run.chars().collect();
         // Sliding pieces of 3 with stride 2: trigram needs ≥ 3 chars to match,
         // and the overlap keeps 2-char words ("语义") covered by a neighbour.
@@ -263,7 +278,11 @@ fn fts_query_string(variant: &str) -> String {
     if tokens.is_empty() {
         return String::new();
     }
-    tokens.iter().map(|t| quote_phrase(t)).collect::<Vec<_>>().join(" OR ")
+    tokens
+        .iter()
+        .map(|t| quote_phrase(t))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 /// Purpose: Double-quote a phrase for MATCH, escaping inner quotes.
@@ -274,10 +293,17 @@ fn quote_phrase(text: &str) -> String {
 }
 
 /// Purpose: Reciprocal-rank fuse several ranked lists, then apply metadata boosts.
-/// Contract: `retrieve`; k=60, boosts and caps from spec §6.
+///
+/// # Contract
+/// - **Serves:** `retrieve`; k=60, boosts and caps from spec §6.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6.
+/// - **Up:** `retrieve`.
+/// - **Down:** `Index::document`.
+/// - **Verify:** `cargo test -p loong-kb retrieve`.
 fn fuse(index: &Index, lists: Vec<Vec<RawHit>>) -> Vec<Hit> {
     const K: f64 = 60.0;
-    let mut scores: std::collections::HashMap<i64, (RawHit, f64)> = std::collections::HashMap::new();
+    let mut scores: std::collections::HashMap<i64, (RawHit, f64)> =
+        std::collections::HashMap::new();
     for list in &lists {
         for (rank0, hit) in list.iter().enumerate() {
             let entry = scores
@@ -312,7 +338,11 @@ fn fuse(index: &Index, lists: Vec<Vec<RawHit>>) -> Vec<Hit> {
             }
         })
         .collect();
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     // Caps: ≤ 3 per document (overlapping ranges in one document count as one),
     // ≤ 8 total (spec §6).
     let mut out: Vec<Hit> = Vec::new();
@@ -349,17 +379,35 @@ mod tests {
     static N: AtomicU64 = AtomicU64::new(0);
 
     /// Purpose: A fresh indexed tempdir with the module's fixture documents.
-    /// Contract: every test in this module.
+    ///
+    /// # Contract
+    /// - **Serves:** every test in this module.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §6.
+    /// - **Up:** the tests.
+    /// - **Down:** `Index::{open, sync_scan}`.
+    /// - **Verify:** `cargo test -p loong-kb retrieve`.
     fn seeded() -> (PathBuf, Index) {
         let n = N.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("loong-kb-ret-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("tempdir");
         let docs = [
-            ("rust.md", "# Rust\n\nRust is a systems language focused on memory safety and ownership.\n"),
-            ("python.md", "# Python\n\nPython is a dynamic language loved for scripting and glue code.\n"),
-            ("search.md", "# Search\n\nFull text search ranks documents by term frequency and rarity.\n"),
-            ("db.md", "# Database\n\nSQLite stores tables and indexes in one file on disk.\n"),
+            (
+                "rust.md",
+                "# Rust\n\nRust is a systems language focused on memory safety and ownership.\n",
+            ),
+            (
+                "python.md",
+                "# Python\n\nPython is a dynamic language loved for scripting and glue code.\n",
+            ),
+            (
+                "search.md",
+                "# Search\n\nFull text search ranks documents by term frequency and rarity.\n",
+            ),
+            (
+                "db.md",
+                "# Database\n\nSQLite stores tables and indexes in one file on disk.\n",
+            ),
             ("zh.md", "# 笔记\n\n语义搜索把问题变成向量再比较相似度。\n"),
         ];
         for (rel, body) in docs {
@@ -406,13 +454,7 @@ mod tests {
     #[test]
     fn shared_hits_fuse_above_solo_hits() {
         let (_root, index) = seeded();
-        let out = retrieve(
-            &index,
-            None,
-            "memory safety ownership",
-            &[],
-        )
-        .expect("retrieve");
+        let out = retrieve(&index, None, "memory safety ownership", &[]).expect("retrieve");
         // rust.md matches both query terms; nothing else matches both.
         assert_eq!(out.hits[0].path, "rust.md", "{:?}", out.hits);
     }

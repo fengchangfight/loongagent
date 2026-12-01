@@ -16,25 +16,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static N: AtomicU64 = AtomicU64::new(0);
 
 /// Purpose: A fresh tempdir with two markdown files, indexed.
-/// Contract: this file's fixture.
+///
+/// # Contract
+/// - **Serves:** this file's tests.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** the tests.
+/// - **Down:** `std::fs`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 fn seeded_root() -> PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!("loong-kb-web-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("tempdir");
-    fs::write(root.join("rust.md"), "# Rust\n\nRust is a systems language for memory safety.\n")
-        .expect("write");
-    fs::write(root.join("python.md"), "# Python\n\nPython is a dynamic scripting language.\n")
-        .expect("write");
+    fs::write(
+        root.join("rust.md"),
+        "# Rust\n\nRust is a systems language for memory safety.\n",
+    )
+    .expect("write");
+    fs::write(
+        root.join("python.md"),
+        "# Python\n\nPython is a dynamic scripting language.\n",
+    )
+    .expect("write");
     root
 }
 
 /// Purpose: One blocking HTTP GET against the running server; returns (status, body).
-/// Contract: this file's tests; reads the full response on Connection: close.
+///
+/// # Contract
+/// - **Serves:** this file's tests; reads the full response on Connection: close.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** the tests.
+/// - **Down:** `std::net::TcpStream`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 fn http_get(port: u16, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
-        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .expect("write");
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).expect("read");
@@ -49,7 +70,13 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
 }
 
 /// Purpose: One blocking HTTP POST with a JSON body; returns (status, body).
-/// Contract: this file's tests.
+///
+/// # Contract
+/// - **Serves:** this file's tests.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** the tests.
+/// - **Down:** `std::net::TcpStream`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 fn http_post(port: u16, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     let req = format!(
@@ -106,7 +133,10 @@ fn chunk_endpoint_returns_source() {
     let (status, body) = http_get(port, &format!("/api/chunk/{id}"));
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("start_line"), "{body}");
-    assert!(body.contains("rust.md") || body.contains("python.md"), "{body}");
+    assert!(
+        body.contains("rust.md") || body.contains("python.md"),
+        "{body}"
+    );
 }
 
 /// Purpose: `/` serves the chat page.
@@ -116,5 +146,9 @@ fn index_page_serves() {
     let port = loong_kb::web::spawn_on(&root, 0, None).expect("spawn");
     let (status, body) = http_get(port, "/");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("kb"), "page must mention kb: {}", &body[..200.min(body.len())]);
+    assert!(
+        body.contains("kb"),
+        "page must mention kb: {}",
+        &body[..200.min(body.len())]
+    );
 }

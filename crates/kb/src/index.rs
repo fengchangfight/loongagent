@@ -159,14 +159,22 @@ impl Index {
             let conn = Connection::open(&db)?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
             let index = Index { conn };
-            index.migrate().map_err(|e2| KbError(format!("{e}; then {e2}")))?;
+            index
+                .migrate()
+                .map_err(|e2| KbError(format!("{e}; then {e2}")))?;
             return Ok(index);
         }
         Ok(index)
     }
 
     /// Purpose: Create the schema when absent.
-    /// Contract: `open`; idempotent.
+    ///
+    /// # Contract
+    /// - **Serves:** `open`; idempotent.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 (Storage).
+    /// - **Up:** `open`.
+    /// - **Down:** rusqlite `execute_batch`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
     fn migrate(&self) -> Result<(), KbError> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS documents(
@@ -211,7 +219,6 @@ impl Index {
         Ok(())
     }
 
-
     /// Purpose: Bring the index in line with the files on disk.
     ///
     /// # Contract
@@ -246,12 +253,10 @@ impl Index {
                 .ok();
             match known {
                 Some((m, s)) if m == mtime && s == size => {}
-                Some(_) => {
-                    match self.index_file(root, &rel) {
-                        Ok(()) => report.updated += 1,
-                        Err(_) => report.skipped += 1,
-                    }
-                }
+                Some(_) => match self.index_file(root, &rel) {
+                    Ok(()) => report.updated += 1,
+                    Err(_) => report.skipped += 1,
+                },
                 None => match self.index_file(root, &rel) {
                     Ok(()) => report.added += 1,
                     Err(_) => report.skipped += 1,
@@ -293,8 +298,7 @@ impl Index {
             .unwrap_or(0);
         let size = meta.len() as i64;
         // Non-UTF8 markdown is skipped, never fatal (spec §11).
-        let content =
-            fs::read_to_string(&abs).map_err(|e| KbError(format!("{rel}: {e}")))?;
+        let content = fs::read_to_string(&abs).map_err(|e| KbError(format!("{rel}: {e}")))?;
         let (doc_meta, chunks) = chunk::split(rel, &content);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -323,14 +327,32 @@ impl Index {
              ON CONFLICT(path) DO UPDATE SET
                mtime=excluded.mtime, size=excluded.size, title=excluded.title,
                tags=excluded.tags, indexed_at=excluded.indexed_at",
-            params![rel, mtime, size, doc_meta.title, doc_meta.tags.join(" "), now],
+            params![
+                rel,
+                mtime,
+                size,
+                doc_meta.title,
+                doc_meta.tags.join(" "),
+                now
+            ],
         )?;
-        let capped: &[Chunk] = if chunks.len() > 200 { &chunks[..200] } else { &chunks };
+        let capped: &[Chunk] = if chunks.len() > 200 {
+            &chunks[..200]
+        } else {
+            &chunks
+        };
         for c in capped {
             tx.execute(
                 "INSERT INTO chunks(doc, heading_path, text, start_line, end_line, ordinal)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![rel, c.heading_path, c.text, c.start_line, c.end_line, c.ordinal],
+                params![
+                    rel,
+                    c.heading_path,
+                    c.text,
+                    c.start_line,
+                    c.end_line,
+                    c.ordinal
+                ],
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
@@ -374,7 +396,7 @@ impl Index {
         Ok(())
     }
 
-        /// Purpose: The title column of the document row, for fusion weighting.
+    /// Purpose: The title column of the document row, for fusion weighting.
     ///
     /// # Contract
     /// - **Serves:** `crate::retrieve`'s title/tag/recency boosts.
@@ -484,11 +506,15 @@ impl Index {
     pub fn stats(&self) -> IndexStats {
         let files = self
             .conn
-            .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM documents", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .unwrap_or(0) as usize;
         let chunks = self
             .conn
-            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .unwrap_or(0) as usize;
         IndexStats { files, chunks }
     }
@@ -517,7 +543,13 @@ impl Index {
 
 /// Purpose: List every indexable markdown path under root, relative, skipping
 /// excluded directories (`.git`, `.loongagent-kb`, `node_modules`, `target`).
-/// Contract: `sync_scan`; paths use `/` separators on every platform.
+///
+/// # Contract
+/// - **Serves:** `sync_scan`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+/// - **Up:** `Index::sync_scan`.
+/// - **Down:** `std::fs::read_dir`.
+/// - **Verify:** `cargo test -p loong-kb index`.
 fn walk_markdown(root: &Path) -> Result<Vec<PathBuf>, KbError> {
     const SKIP: [&str; 4] = [".git", ".loongagent-kb", "node_modules", "target"];
     let mut out = Vec::new();
@@ -575,7 +607,13 @@ mod tests {
     fn open_on_empty_root_is_empty() {
         let root = root();
         let index = Index::open(&root).expect("open");
-        assert_eq!(index.stats(), IndexStats { files: 0, chunks: 0 });
+        assert_eq!(
+            index.stats(),
+            IndexStats {
+                files: 0,
+                chunks: 0
+            }
+        );
         assert!(root.join(".loongagent-kb/index.db").exists());
     }
 
@@ -631,7 +669,11 @@ mod tests {
         let root = root();
         write(&root, "real.md", "# Real\n\nreal body text here\n");
         let mut index = Index::open(&root).expect("open");
-        write(&root, ".loongagent-kb/note.md", "# Fake\n\nmust not be indexed\n");
+        write(
+            &root,
+            ".loongagent-kb/note.md",
+            "# Fake\n\nmust not be indexed\n",
+        );
         let report = index.sync_scan(&root).expect("scan");
         assert_eq!(report.added, 1, "{report:?}");
         assert_eq!(index.stats().files, 1);

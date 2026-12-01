@@ -41,13 +41,47 @@ pub struct Turn {
     pub had_hits: bool,
 }
 
+/// Purpose: Which part of a turn is running; sent as a `stage` frame (spec §8).
+///
+/// # Contract
+/// - **Serves:** the page's thinking bubble, which must never sit silent.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `run_turn`, `crate::web`'s WS loop.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    /// Looking things up: search, including the query-expansion model call.
+    Retrieving,
+    /// The answer model is being called; text follows.
+    Answering,
+}
+
+impl Stage {
+    /// Purpose: The name the wire and the page use.
+    ///
+    /// # Contract
+    /// - **Serves:** the `stage` frame and the page's label lookup.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web`'s forwarding loop.
+    /// - **Down:** none.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Stage::Retrieving => "retrieving",
+            Stage::Answering => "answering",
+        }
+    }
+}
+
 /// Purpose: Run one question through retrieval and cited answering.
 ///
 /// # Contract
-/// - **Serves:** `crate::web`'s WS loop; `on_delta` receives streamed text as it arrives.
-/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §7.
+/// - **Serves:** `crate::web`'s WS loop; `on_stage` reports progress, `on_delta`
+///   receives streamed text as it arrives.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §7, §8.
 /// - **Up:** `crate::web`.
-/// - **Down:** `crate::retrieve::retrieve`, `Model::complete`, `SessionStore::append`.
+/// - **Down:** `crate::retrieve::retrieve`, `Model::complete_streaming`, `SessionStore::append`.
 /// - **Verify:** `cargo test -p loong-kb chat`.
 pub fn run_turn(
     index: &Index,
@@ -55,6 +89,7 @@ pub fn run_turn(
     session_id: &str,
     mut model: Option<&mut dyn Model>,
     question: &str,
+    on_stage: &mut dyn FnMut(Stage),
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<Turn, KbError> {
     let now = || {
@@ -83,6 +118,7 @@ pub fn run_turn(
 
     // The model drives both expansion (inside retrieve) and answering; the two
     // uses are sequential reborrows of the same &mut.
+    on_stage(Stage::Retrieving);
     let retrieved = match model.as_mut() {
         Some(m) => retrieve::retrieve(index, Some(&mut **m), question, &history)?,
         None => retrieve::retrieve(index, None, question, &history)?,
@@ -121,10 +157,15 @@ pub fn run_turn(
                 messages,
                 tools: Vec::new(),
             };
-            let resp = model.complete(&req).map_err(|e| KbError(e.to_string()))?;
-            let text = resp.text.unwrap_or_default();
-            on_delta(&text);
-            text
+            on_stage(Stage::Answering);
+            // Stream, don't collect: the page must see the answer as it is
+            // written (spec §8). `complete_streaming` is a *preview* by contract,
+            // so the authoritative text stays `resp.text`, which citation
+            // validation below cleans up.
+            let resp = model
+                .complete_streaming(&req, on_delta)
+                .map_err(|e| KbError(e.to_string()))?;
+            resp.text.unwrap_or_default()
         }
         None => {
             // No provider configured: the caller shows the hits without synthesis.
@@ -132,6 +173,23 @@ pub fn run_turn(
         }
     };
     let (cleaned, citations) = validate_citations(&answer, retrieved.hits.len());
+    // Record number + file together: the number is what the text says, the file
+    // is what a reloaded page renders. Recording a bare chunk id loses both (the
+    // reported "only an id after F5" bug).
+    let sources = citations
+        .iter()
+        .filter_map(|n| {
+            retrieved
+                .hits
+                .get(n - 1)
+                .map(|h| crate::session::CitationSource {
+                    n: *n,
+                    chunk_id: h.chunk_id,
+                    path: h.path.clone(),
+                    heading_path: h.heading_path.clone(),
+                })
+        })
+        .collect();
     store.append(
         session_id,
         &Record::User {
@@ -143,10 +201,7 @@ pub fn run_turn(
         session_id,
         &Record::Assistant {
             content: cleaned.clone(),
-            citations: citations
-                .iter()
-                .filter_map(|n| retrieved.hits.get(n - 1).map(|h| h.chunk_id))
-                .collect(),
+            sources,
             retrieved: retrieved.hits.iter().map(|h| h.chunk_id).collect(),
             rewritten: retrieved.expansion.rewritten.clone(),
             ts: now(),
@@ -286,18 +341,22 @@ mod tests {
             },
         ]);
         let mut deltas: Vec<String> = Vec::new();
+        let mut stages: Vec<&'static str> = Vec::new();
         let turn = run_turn(
             &index,
             &store,
             &session.id,
             Some(&mut model),
             "memory safety",
+            &mut |s| stages.push(s.as_str()),
             &mut |d| deltas.push(d.to_string()),
         )
         .expect("turn");
         assert_eq!(turn.citations, vec![1], "{:?}", turn);
         assert!(turn.had_hits);
         assert!(!turn.answer.contains("[9]"), "stripped: {}", turn.answer);
+        // Progress is reported in order, before the answer text (spec §8).
+        assert_eq!(stages, vec!["retrieving", "answering"], "{stages:?}");
         let history = store.history(&session.id).expect("history");
         assert_eq!(history.len(), 2, "user + assistant");
     }
@@ -314,6 +373,7 @@ mod tests {
             &session.id,
             Some(&mut model),
             "quantum entanglement zebra crossings",
+            &mut |_| {},
             &mut |_| {},
         )
         .expect("turn");

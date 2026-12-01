@@ -18,6 +18,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::KbError;
 
+/// Purpose: One citation, kept complete: the number the answer used and the file it points at.
+///
+/// The record stores this rather than a bare chunk id because the page must be
+/// able to render a chip from history alone. A chunk id is not enough for two
+/// reasons: it is not the `[n]` number the text shows, and it carries no file
+/// name — so a reloaded page could only print the id (spec §9).
+///
+/// # Contract
+/// - **Serves:** `GET /api/session/{id}/history`, so a reload shows file names.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §9.
+/// - **Up:** `Record::Assistant`, `crate::chat::run_turn`, `crate::web`.
+/// - **Down:** serde.
+/// - **Verify:** `cargo test -p loong-kb session`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CitationSource {
+    /// The 1-based number the answer wrote in `[n]`.
+    pub n: usize,
+    /// The chunk the number pointed at, kept so the chip can still preview.
+    pub chunk_id: i64,
+    /// The file's path within the KB root: what the chip shows.
+    pub path: String,
+    /// The heading chain inside that file, for the preview's title.
+    pub heading_path: String,
+}
+
 /// Purpose: One line in a session file: a user or assistant message.
 ///
 /// # Contract
@@ -40,8 +65,12 @@ pub enum Record {
     Assistant {
         /// The answer text (citation markers validated and stripped as needed).
         content: String,
-        /// Chunk ids the answer cited, in first-appearance order.
-        citations: Vec<i64>,
+        /// The citations the answer kept, each with its number and its file.
+        ///
+        /// Empty for records written before sources were kept; the page then
+        /// shows the text without chips rather than a bare id.
+        #[serde(default)]
+        sources: Vec<CitationSource>,
         /// Every chunk id that was retrieved this turn, cited or not.
         retrieved: Vec<i64>,
         /// The rewritten self-contained question, when expansion rewrote one.
@@ -278,13 +307,28 @@ mod tests {
         }
     }
 
-    /// Purpose: An assistant record with citations.
-    /// Contract: this module's fixtures.
+    /// Purpose: An assistant record with citations, one source per chunk id.
+    ///
+    /// # Contract
+    /// - **Serves:** this module's roundtrip and corrupt-line tests.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §9.
+    /// - **Up:** `append_and_history_roundtrip` and its neighbours.
+    /// - **Down:** `Record::Assistant`, `CitationSource`.
+    /// - **Verify:** `cargo test -p loong-kb session`.
     fn assistant(content: &str, citations: Vec<i64>, ts: i64) -> Record {
         Record::Assistant {
             content: content.to_string(),
             retrieved: citations.clone(),
-            citations,
+            sources: citations
+                .iter()
+                .enumerate()
+                .map(|(i, id)| CitationSource {
+                    n: i + 1,
+                    chunk_id: *id,
+                    path: "note.md".to_string(),
+                    heading_path: "Note".to_string(),
+                })
+                .collect(),
             rewritten: None,
             ts,
         }
@@ -306,7 +350,12 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], user("hello", 100));
         match &history[1] {
-            Record::Assistant { citations, .. } => assert_eq!(citations, &vec![42]),
+            Record::Assistant { sources, .. } => {
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0].n, 1, "the number the text uses");
+                assert_eq!(sources[0].chunk_id, 42, "the chunk to preview");
+                assert_eq!(sources[0].path, "note.md", "the name the page shows");
+            }
             other => panic!("expected assistant: {other:?}"),
         }
     }
@@ -364,6 +413,39 @@ mod tests {
         let history = store.history(&meta.id).expect("history");
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0], user("good two", 101));
+    }
+
+    /// Purpose: A record written before sources existed still loads, with no chips.
+    ///
+    /// Old files carry `"citations":[chunk ids]` and no `sources`. Those must
+    /// parse (the answer text is still worth showing) rather than make the whole
+    /// session unreadable. The page then shows no chips instead of wrong ones.
+    #[test]
+    fn old_records_without_sources_still_load() {
+        let root = root();
+        let store = SessionStore::new(&root).expect("store");
+        let meta = store.create().expect("create");
+        let path = root
+            .join(".loongagent-kb/sessions")
+            .join(format!("{}.jsonl", meta.id));
+        fs::write(
+            &path,
+            "{\"role\":\"user\",\"content\":\"old question\",\"ts\":1}\n\
+             {\"role\":\"assistant\",\"content\":\"old answer [1]\",\"citations\":[7],\
+             \"retrieved\":[7],\"rewritten\":null,\"ts\":2}\n",
+        )
+        .expect("write old format");
+        let history = store.history(&meta.id).expect("history");
+        assert_eq!(history.len(), 2, "{history:?}");
+        match &history[1] {
+            Record::Assistant {
+                content, sources, ..
+            } => {
+                assert_eq!(content, "old answer [1]");
+                assert!(sources.is_empty(), "no invented citations: {sources:?}");
+            }
+            other => panic!("expected assistant: {other:?}"),
+        }
     }
 
     /// Purpose: An empty session titles itself "new session".

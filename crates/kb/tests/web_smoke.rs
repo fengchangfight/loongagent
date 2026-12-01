@@ -69,6 +69,39 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
     (status, body)
 }
 
+/// Purpose: One blocking HTTP GET returning the raw bytes and the headers, for the icon.
+///
+/// # Contract
+/// - **Serves:** the favicon test, which must compare binary bytes.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** this file's tests.
+/// - **Down:** `std::net::TcpStream`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn http_get_raw(port: u16, path: &str) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read");
+    // Split the head from the body on the raw bytes: a PNG cannot go through
+    // String::from_utf8_lossy without being destroyed.
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("head/body separator");
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head, buf[split + 4..].to_vec())
+}
+
 /// Purpose: One blocking HTTP POST with a JSON body; returns (status, body).
 ///
 /// # Contract
@@ -136,6 +169,305 @@ fn scripted_models(names: &[&str], selected: Option<&str>) -> loong_kb::models::
         })
         .collect();
     loong_kb::models::ModelSet::new(slots, selected)
+}
+
+/// Purpose: A model that streams three deltas but refuses to finish until the test
+/// says it saw the first one.
+///
+/// This is how the streaming test can fail *deterministically* instead of by
+/// timing: a server that buffers deltas and replays them after the turn cannot
+/// deliver `first` while this model is still inside `complete_streaming` — so
+/// the wait for the gate never ends and the test times out with a clear message.
+///
+/// # Contract
+/// - **Serves:** `streams_chunks_while_the_model_is_still_running`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8
+///   (chunks are forwarded while the model runs, not replayed afterwards).
+/// - **Up:** the streaming test.
+/// - **Down:** `loong_providers::Model`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+struct GateModel {
+    /// The test sends on this after it has read the first chunk frame.
+    gate: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl loong_providers::Model for GateModel {
+    /// Purpose: Answer at once, streaming the answer in two deltas.
+    /// Contract: the non-streaming path; forwards to `complete_streaming`'s text.
+    fn complete(
+        &mut self,
+        _req: &loong_providers::CompletionRequest,
+    ) -> Result<loong_providers::CompletionResponse, loong_providers::ModelError> {
+        Ok(loong_providers::CompletionResponse {
+            text: Some("first second".to_string()),
+            tool_calls: Vec::new(),
+            usage: loong_providers::Usage::default(),
+        })
+    }
+
+    /// Purpose: Emit `first`, block until the test saw it, then finish with ` second`.
+    ///
+    /// # Contract
+    /// - **Serves:** `streams_chunks_while_the_model_is_still_running`.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `chat::run_turn`'s streaming path.
+    /// - **Down:** `loong_providers::Model`.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    ///
+    /// Blocks up to 20 s, so a buffering server fails the test instead of hanging
+    /// it forever.
+    fn complete_streaming(
+        &mut self,
+        _req: &loong_providers::CompletionRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<loong_providers::CompletionResponse, loong_providers::ModelError> {
+        on_delta("first");
+        let gate = self.gate.lock().expect("gate");
+        let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
+        on_delta(" second");
+        Ok(loong_providers::CompletionResponse {
+            text: Some("first second".to_string()),
+            tool_calls: Vec::new(),
+            usage: loong_providers::Usage::default(),
+        })
+    }
+}
+
+/// Purpose: A `ModelSet` holding one `GateModel`, plus the sender the test fires.
+///
+/// # Contract
+/// - **Serves:** the streaming test.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `streams_chunks_while_the_model_is_still_running`.
+/// - **Down:** `GateModel`, `ModelSlot`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn gate_model() -> (loong_kb::models::ModelSet, std::sync::mpsc::Sender<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let model = GateModel {
+        gate: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+    };
+    let set = loong_kb::models::ModelSet::new(
+        vec![loong_kb::models::ModelSlot {
+            name: "gate".to_string(),
+            model: std::sync::Arc::new(std::sync::Mutex::new(
+                Box::new(model) as Box<dyn loong_providers::Model>
+            )),
+        }],
+        None,
+    );
+    (set, tx)
+}
+
+/// Purpose: A model set whose adapter first expands the query, then cites chunk 1.
+///
+/// # Contract
+/// - **Serves:** `history_keeps_the_file_a_citation_points_at`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §9.
+/// - **Up:** that test.
+/// - **Down:** `ScriptedModel::new`, `ModelSlot`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn citing_models() -> loong_kb::models::ModelSet {
+    let model = loong_providers::ScriptedModel::new(vec![
+        loong_providers::CompletionResponse {
+            text: Some(
+                r#"{"rewritten":"memory safety","variants":["memory safety"],"titles":[]}"#
+                    .to_string(),
+            ),
+            tool_calls: Vec::new(),
+            usage: loong_providers::Usage::default(),
+        },
+        loong_providers::CompletionResponse {
+            text: Some("Rust is a systems language for memory safety [1].".to_string()),
+            tool_calls: Vec::new(),
+            usage: loong_providers::Usage::default(),
+        },
+    ]);
+    loong_kb::models::ModelSet::new(
+        vec![loong_kb::models::ModelSlot {
+            name: "citing".to_string(),
+            model: std::sync::Arc::new(std::sync::Mutex::new(
+                Box::new(model) as Box<dyn loong_providers::Model>
+            )),
+        }],
+        None,
+    )
+}
+
+/// Purpose: A minimal RFC6455 client: handshake, send one text frame, read text frames.
+///
+/// # Contract
+/// - **Serves:** the streaming tests, which must see frames *as they arrive*.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `streams_chunks_while_the_model_is_still_running`.
+/// - **Down:** `std::net::TcpStream`, base64-free fixed handshake key.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+struct WsClient {
+    /// The upgraded socket; reads time out so a silent server fails the test.
+    stream: TcpStream,
+    /// Bytes read past the current frame's end.
+    buf: Vec<u8>,
+}
+
+impl WsClient {
+    /// Purpose: Connect to `/ws/{id}` and complete the upgrade.
+    /// # Contract
+    /// - **Serves:** the streaming tests' upgrade step
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `WsClient::connect`'s callers
+    /// - **Down:** `std::net::TcpStream`
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn connect(port: u16, session_id: &str) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .expect("timeout");
+        // A fixed key is fine: the server does not verify the client's nonce here.
+        let req = format!(
+            "GET /ws/{session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("handshake");
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).expect("handshake read");
+            buf.push(byte[0]);
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 101"),
+            "websocket upgrade failed: {text}"
+        );
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Purpose: Send one masked text frame with the given JSON.
+    /// # Contract
+    /// - **Serves:** the tests, to send one JSON frame
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `WsClient`
+    /// - **Down:** RFC6455 masking
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn send_json(&mut self, json: &str) {
+        let payload = json.as_bytes();
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81u8];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.stream.write_all(&frame).expect("write frame");
+    }
+
+    /// Purpose: Read one text frame, parsed as JSON; panics on timeout, close, or non-text.
+    /// # Contract
+    /// - **Serves:** the tests, to read one JSON frame
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `WsClient`
+    /// - **Down:** `serde_json`
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn recv_json(&mut self) -> serde_json::Value {
+        loop {
+            let (opcode, payload) = self.recv_frame();
+            match opcode {
+                1 => {
+                    let s = String::from_utf8_lossy(&payload).to_string();
+                    return serde_json::from_str(&s).expect("json frame");
+                }
+                8 => panic!("server closed the connection while a frame was expected"),
+                _ => continue, // ping/pong/control frames are not the test's business
+            }
+        }
+    }
+
+    /// Purpose: Read one whole WebSocket frame, filling `buf` from the socket as needed.
+    /// # Contract
+    /// - **Serves:** `recv_json`
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `WsClient`
+    /// - **Down:** the server's frames
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn recv_frame(&mut self) -> (u8, Vec<u8>) {
+        /// Purpose: Read from the socket until `buf` holds at least `n` bytes.
+        /// Contract: panics with the frame size on EOF, so a silent server is loud.
+        fn need(client: &mut WsClient, n: usize) {
+            let mut chunk = [0u8; 4096];
+            while client.buf.len() < n {
+                let read = client
+                    .stream
+                    .read(&mut chunk)
+                    .unwrap_or_else(|e| panic!("read frame ({n} bytes needed): {e}"));
+                assert!(read > 0, "server closed the connection");
+                client.buf.extend_from_slice(&chunk[..read]);
+            }
+        }
+        need(self, 2);
+        let opcode = self.buf[0] & 0x0F;
+        let len_byte = self.buf[1] & 0x7F;
+        let (len, mut off) = match len_byte {
+            126 => {
+                need(self, 4);
+                (
+                    u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize,
+                    4usize,
+                )
+            }
+            127 => {
+                need(self, 10);
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&self.buf[2..10]);
+                (u64::from_be_bytes(b) as usize, 10usize)
+            }
+            n => (n as usize, 2usize),
+        };
+        off += len;
+        need(self, off);
+        let payload = self.buf[off - len..off].to_vec();
+        self.buf.drain(..off);
+        (opcode, payload)
+    }
+}
+
+/// Purpose: The tab and the header both show the icon, from one URL the server really answers.
+///
+/// A `link rel=icon` that 404s is invisible until you look at the tab and see a
+/// blank page-shaped placeholder, so the bytes are fetched here too, not just the
+/// markup asserted.
+#[test]
+fn the_page_and_the_tab_show_the_same_icon() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+
+    for path in ["/favicon.png", "/favicon.ico"] {
+        let (status, head, body) = http_get_raw(port, path);
+        assert_eq!(status, 200, "{path} must be served: {head}");
+        assert!(
+            head.to_lowercase().contains("content-type: image/png"),
+            "{path} must declare the image type: {head}"
+        );
+        assert!(
+            body.starts_with(&[0x89, b'P', b'N', b'G']),
+            "{path} must be the PNG itself, not a placeholder"
+        );
+    }
+
+    let (_status, body) = http_get(port, "/");
+    assert!(
+        body.contains(r#"<link rel="icon""#) && body.contains("/favicon.png"),
+        "the tab names the icon"
+    );
+    assert!(
+        body.contains(r#"<img src="/favicon.png""#),
+        "the header shows the icon beside the title"
+    );
 }
 
 /// Purpose: `/api/status` reports the two indexed files.
@@ -307,4 +639,271 @@ fn no_models_is_search_only() {
     let (_s, body) = http_get(port, "/api/status");
     let v: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(v["model_configured"].as_bool(), Some(false), "{body}");
+}
+
+/// Purpose: A turn reports progress the moment it starts, before any answer text.
+///
+/// The reported experience was "no sign of thinking, then the whole answer at
+/// once". The first thing the page needs is a frame saying the turn began; this
+/// asserts it arrives before any chunk.
+#[test]
+fn a_turn_announces_its_stage_before_answering() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, scripted_models(&["k3"], None)).expect("spawn");
+    let (status, body) = http_post(port, "/api/sessions");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sid = v["id"].as_str().expect("id").to_string();
+
+    let mut ws = WsClient::connect(port, &sid);
+    ws.send_json(r#"{"type":"user_message","content":"what does rust.md say?"}"#);
+
+    let first = ws.recv_json();
+    assert_eq!(
+        first["type"].as_str(),
+        Some("stage"),
+        "the first frame must report progress, not an answer: {first}"
+    );
+    let stage = first["stage"].as_str().unwrap_or("");
+    assert!(
+        ["retrieving", "expanding", "answering"].contains(&stage),
+        "known stage name: {first}"
+    );
+}
+
+/// Purpose: Chunks reach the browser while the model is still generating (spec §8).
+///
+/// The model refuses to finish until this test has read the first chunk, so the
+/// test can only pass if the server forwards deltas as they arrive. A server
+/// that collects them and replays them at the end fails here by timeout.
+#[test]
+fn streams_chunks_while_the_model_is_still_running() {
+    let root = seeded_root();
+    let (models, gate) = gate_model();
+    let port = loong_kb::web::spawn_on(&root, 0, models).expect("spawn");
+    let (status, body) = http_post(port, "/api/sessions");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sid = v["id"].as_str().expect("id").to_string();
+
+    let mut ws = WsClient::connect(port, &sid);
+    ws.send_json(r#"{"type":"user_message","content":"what does rust.md say?"}"#);
+
+    // Read until the first chunk. The model is blocked inside complete_streaming
+    // until we release it below, so only a live relay can produce this frame.
+    let mut first_chunk = String::new();
+    loop {
+        let frame = ws.recv_json();
+        match frame["type"].as_str() {
+            Some("chunk") => {
+                first_chunk = frame["delta"].as_str().unwrap_or("").to_string();
+                break;
+            }
+            Some("stage") => continue,
+            other => panic!("unexpected frame before the first chunk: {other:?} {frame}"),
+        }
+    }
+    assert_eq!(first_chunk, "first", "the opening delta arrives live");
+
+    // The model is still running; let it finish.
+    gate.send(()).expect("release the model");
+
+    let mut rest = String::new();
+    let answer = loop {
+        let frame = ws.recv_json();
+        match frame["type"].as_str() {
+            Some("chunk") => rest.push_str(frame["delta"].as_str().unwrap_or("")),
+            Some("answer_done") => break frame["answer"].as_str().unwrap_or("").to_string(),
+            Some("stage") => continue,
+            other => panic!("unexpected frame after the first chunk: {other:?} {frame}"),
+        }
+    };
+    assert_eq!(rest, " second", "the remaining delta arrives");
+    assert_eq!(
+        answer, "first second",
+        "answer_done carries the validated final answer the page should show"
+    );
+}
+
+/// Purpose: History keeps what each citation points at, so a reload still shows a file name.
+///
+/// The reported bug: after the first answer the chips read `[1] rust.md`, but an
+/// F5 leaves only `[42]` — a chunk id with no file name. The live frame carries
+/// `hits`, so it can label the chips; history carried only chunk ids and lost the
+/// citation numbers, so a reloaded page has nothing to render. This pins the
+/// contract the page needs: every assistant record names its sources.
+#[test]
+fn history_keeps_the_file_a_citation_points_at() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, citing_models()).expect("spawn");
+    let (status, body) = http_post(port, "/api/sessions");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sid = v["id"].as_str().expect("id").to_string();
+
+    let mut ws = WsClient::connect(port, &sid);
+    ws.send_json(r#"{"type":"user_message","content":"what about memory safety?"}"#);
+    loop {
+        let frame = ws.recv_json();
+        if frame["type"].as_str() == Some("answer_done") {
+            assert_eq!(frame["citations"][0].as_u64(), Some(1), "{frame}");
+            break;
+        }
+    }
+
+    // What a reloaded page fetches: the record must stand on its own.
+    let (status, body) = http_get(port, &format!("/api/session/{sid}/history"));
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let assistant = v
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["role"].as_str() == Some("assistant"))
+        .expect("an assistant record");
+    let sources = assistant["sources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the record must name its sources: {assistant}"));
+    assert_eq!(sources.len(), 1, "{assistant}");
+    assert_eq!(
+        sources[0]["n"].as_u64(),
+        Some(1),
+        "citation number: {assistant}"
+    );
+    assert_eq!(
+        sources[0]["path"].as_str(),
+        Some("rust.md"),
+        "file name, not just an id: {assistant}"
+    );
+    assert!(
+        sources[0]["chunk_id"].as_i64().is_some(),
+        "still clickable: {assistant}"
+    );
+}
+
+/// Purpose: Status counts the files on disk, so the page can say how complete the index is.
+///
+/// Reporting `files` alone answers "how many are indexed" but not "how many
+/// exist", and the difference is the question the user actually asked.
+#[test]
+fn status_compares_the_index_with_the_files_on_disk() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_s, body) = http_get(port, "/api/status");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    // seeded_root writes two markdown files and the server scanned them.
+    assert_eq!(v["files"].as_u64(), Some(2), "{body}");
+    assert_eq!(v["on_disk"].as_u64(), Some(2), "{body}");
+    assert_eq!(v["in_sync"].as_u64(), Some(2), "{body}");
+    assert_eq!(v["pending"].as_u64(), Some(0), "{body}");
+    assert_eq!(v["complete"].as_bool(), Some(true), "{body}");
+
+    // A file appearing behind the server's back must show up as pending, with
+    // its name, so the page can tell the user which one.
+    std::fs::write(root.join("new-note.md"), "# New\n\nwritten after startup\n").expect("write");
+    let (_s, body) = http_get(port, "/api/status");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["on_disk"].as_u64(), Some(3), "{body}");
+    assert_eq!(v["pending"].as_u64(), Some(1), "{body}");
+    assert_eq!(v["complete"].as_bool(), Some(false), "{body}");
+    assert_eq!(
+        v["pending_paths"][0].as_str(),
+        Some("new-note.md"),
+        "{body}"
+    );
+}
+
+/// Purpose: A file that cannot be indexed is reported skipped, with its reason.
+///
+/// Otherwise it would sit in `pending` forever and the line would never read
+/// complete, which is how a status indicator becomes noise.
+#[test]
+fn status_reports_unindexable_files_as_skipped() {
+    let root = seeded_root();
+    std::fs::write(root.join("binary.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write");
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_s, body) = http_get(port, "/api/status");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["skipped"].as_u64(), Some(1), "{body}");
+    assert_eq!(v["pending"].as_u64(), Some(0), "{body}");
+    assert_eq!(
+        v["skipped_files"][0]["path"].as_str(),
+        Some("binary.md"),
+        "{body}"
+    );
+    assert!(
+        v["skipped_files"][0]["reason"].as_str().unwrap_or("").len() > 3,
+        "the reason must be readable: {body}"
+    );
+}
+
+/// Purpose: `POST /api/sync` repairs the drift the status just reported.
+#[test]
+fn sync_indexes_a_pending_file_and_clears_the_warning() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    std::fs::write(root.join("late.md"), "# Late\n\nadded while serving\n").expect("write");
+    let (_s, body) = http_get(port, "/api/status");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["pending"].as_u64(), Some(1), "{body}");
+
+    let (status, body) = http_post(port, "/api/sync");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["added"].as_u64(), Some(1), "{body}");
+    assert_eq!(v["complete"].as_bool(), Some(true), "{body}");
+
+    let (_s, body) = http_get(port, "/api/status");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["in_sync"].as_u64(), Some(3), "{body}");
+    assert_eq!(v["complete"].as_bool(), Some(true), "{body}");
+}
+
+/// Purpose: The page shows the completeness counts and offers the sync action.
+///
+/// Structural, because the page is static HTML: the status line must render
+/// `in_sync/on_disk`, and the not-complete state must be a button that opens the
+/// list and can run `POST /api/sync`.
+#[test]
+fn page_shows_index_completeness_and_can_sync() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+    assert!(
+        body.contains("s.in_sync") && body.contains("s.on_disk"),
+        "the status line counts what is indexed against what exists"
+    );
+    assert!(
+        body.contains("/api/sync"),
+        "the warning comes with the action that fixes it"
+    );
+    assert!(
+        body.contains("pending_paths"),
+        "the page can say which files are not indexed"
+    );
+}
+
+/// Purpose: The page shows a thinking bubble immediately and handles stage frames.
+///
+/// Without this the page is silent between the click and the first token — the
+/// exact complaint. Structural, because the page is static HTML.
+#[test]
+fn page_shows_thinking_before_the_first_token() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+    assert!(body.contains("thinking"), "page has a thinking indicator");
+    assert!(body.contains("\"stage\""), "page reacts to stage frames");
+    assert!(
+        body.contains("answer_done") && body.contains("m.answer"),
+        "page replaces the preview with the validated answer"
+    );
+    assert!(
+        body.contains("rec.sources"),
+        "a reloaded page labels chips from history, not from a bare citation number"
+    );
+    assert!(
+        body.contains("onclose"),
+        "a dropped socket must not leave the bubble spinning"
+    );
 }

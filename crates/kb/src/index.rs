@@ -2,7 +2,8 @@
 //!
 //! # Contract
 //! - **Serves:** retrieval (`crate::retrieve`) and the web layer's status/preview.
-//! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+//! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5
+//!   and, for `completeness`, §8 (Status).
 //! - **Upstream:** `crate::web` (serve), `crate::watch`, `crate::retrieve`.
 //! - **Downstream:** `crate::chunk::split`, rusqlite with bundled SQLite (FTS5).
 //! - **Verify:** `cargo test -p loong-kb index`.
@@ -74,6 +75,79 @@ pub struct ScanReport {
     /// Files skipped: non-UTF8, excluded directories, oversized.
     pub skipped: usize,
 }
+
+/// Purpose: One file the index could not take, with the reason it could not.
+///
+/// # Contract
+/// - **Serves:** `Completeness`, and through it the page's status line.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** `Index::completeness`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb index`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedFile {
+    /// Path relative to the KB root.
+    pub path: String,
+    /// Why it could not be indexed, e.g. `not UTF-8`.
+    pub reason: String,
+}
+
+/// Purpose: How far the index has got compared with the files on disk.
+///
+/// The index is derived, so "how many documents are indexed" is only meaningful
+/// as a comparison against the disk. Counts are always exact; the path lists are
+/// capped at `LIST_CAP` because the page shows a short list, not an inventory —
+/// at the §12 ceiling of 10k files a full list would be noise.
+///
+/// # Contract
+/// - **Serves:** `GET /api/status`, so the page can say `128/130 files`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** `Index::completeness`, `crate::web::status`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb index`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Completeness {
+    /// Markdown files the walk found.
+    pub on_disk: usize,
+    /// Files indexed with the mtime+size they still have.
+    pub in_sync: usize,
+    /// Files on disk that are neither indexed nor skipped, counted exactly.
+    pub pending: usize,
+    /// Up to `LIST_CAP` of those paths, sorted.
+    pub pending_paths: Vec<String>,
+    /// Files that cannot be indexed, counted exactly.
+    pub skipped: usize,
+    /// Up to `LIST_CAP` of those, sorted by path.
+    pub skipped_files: Vec<SkippedFile>,
+    /// Indexed documents whose file is gone, counted exactly.
+    pub orphaned: usize,
+    /// Up to `LIST_CAP` of those paths, sorted.
+    pub orphaned_paths: Vec<String>,
+}
+
+impl Completeness {
+    /// Purpose: True when every file on disk is indexed or honestly skipped.
+    ///
+    /// # Contract
+    /// - **Serves:** the page's status line and its "sync now" button.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+    /// - **Up:** `crate::web::status`.
+    /// - **Down:** its own fields.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn complete(&self) -> bool {
+        self.pending == 0 && self.skipped == 0 && self.orphaned == 0
+    }
+}
+
+/// Purpose: How many paths `Completeness` lists before it stops.
+///
+/// # Contract
+/// - **Serves:** `Index::completeness`; keeps a big drift from bloating the JSON.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** `Index::completeness`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb index`.
+const LIST_CAP: usize = 20;
 
 /// Purpose: Index size, for the status endpoint.
 ///
@@ -185,6 +259,12 @@ impl Index {
                 tags TEXT NOT NULL DEFAULT '',
                 indexed_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS skipped(
+                path TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                mtime INTEGER NOT NULL,
+                size INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chunks(
                 id INTEGER PRIMARY KEY,
                 doc TEXT NOT NULL REFERENCES documents(path) ON DELETE CASCADE,
@@ -214,7 +294,7 @@ impl Index {
     pub fn rebuild(&mut self) -> Result<(), KbError> {
         self.conn.execute_batch(
             "INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all');
-             DELETE FROM chunks; DELETE FROM documents;",
+             DELETE FROM chunks; DELETE FROM documents; DELETE FROM skipped;",
         )?;
         Ok(())
     }
@@ -310,6 +390,31 @@ impl Index {
     /// - **Down:** `crate::chunk::split`, rusqlite transaction.
     /// - **Verify:** `cargo test -p loong-kb index`.
     pub fn index_file(&mut self, root: &Path, rel: &str) -> Result<(), KbError> {
+        match self.index_file_inner(root, rel) {
+            Ok(()) => {
+                // A file that indexes now is not skipped any more.
+                self.clear_skip(rel)?;
+                Ok(())
+            }
+            Err(e) => {
+                // Remember why: a file that cannot be indexed must not be
+                // mistaken for one that is merely waiting (spec §8, Status).
+                let (mtime, size) = stat_or_zero(root, rel);
+                self.set_skip(rel, &e.0, mtime, size)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Purpose: The actual work of `index_file`, so failures can be recorded around it.
+    ///
+    /// # Contract
+    /// - **Serves:** `index_file`.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** `index_file`.
+    /// - **Down:** `crate::chunk::split`, rusqlite transaction.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    fn index_file_inner(&mut self, root: &Path, rel: &str) -> Result<(), KbError> {
         let abs = root.join(rel);
         let meta = fs::metadata(&abs)?;
         let mtime = meta
@@ -414,8 +519,122 @@ impl Index {
             )?;
         }
         tx.execute("DELETE FROM documents WHERE path = ?1", params![rel])?;
+        tx.execute("DELETE FROM skipped WHERE path = ?1", params![rel])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Purpose: Remember that one file could not be indexed, and why.
+    ///
+    /// # Contract
+    /// - **Serves:** `index_file`'s failure path.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+    /// - **Up:** `index_file`.
+    /// - **Down:** rusqlite upsert.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    fn set_skip(&self, rel: &str, reason: &str, mtime: i64, size: i64) -> Result<(), KbError> {
+        self.conn.execute(
+            "INSERT INTO skipped(path, reason, mtime, size) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+               reason=excluded.reason, mtime=excluded.mtime, size=excluded.size",
+            params![rel, reason, mtime, size],
+        )?;
+        Ok(())
+    }
+
+    /// Purpose: Forget a skip once the file indexes cleanly.
+    ///
+    /// # Contract
+    /// - **Serves:** `index_file`'s success path; a fixed file must leave the list.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+    /// - **Up:** `index_file`.
+    /// - **Down:** rusqlite delete.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    fn clear_skip(&self, rel: &str) -> Result<(), KbError> {
+        self.conn
+            .execute("DELETE FROM skipped WHERE path = ?1", params![rel])?;
+        Ok(())
+    }
+
+    /// Purpose: How far the index has got compared with the files on disk.
+    ///
+    /// Walks the markdown with the same exclusions as `sync_scan` and compares
+    /// each file's mtime+size against `documents` and `skipped`. One `stat` per
+    /// file: at the §12 ceiling of 10k files that is a few tens of milliseconds,
+    /// which is why this is computed on demand rather than cached.
+    ///
+    /// # Contract
+    /// - **Serves:** `GET /api/status` and the page's status line.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+    /// - **Up:** `crate::web::status`.
+    /// - **Down:** `walk_markdown`, rusqlite queries.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn completeness(&self, root: &Path) -> Result<Completeness, KbError> {
+        let indexed: std::collections::HashMap<String, (i64, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, mtime, size FROM documents")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let skips: std::collections::HashMap<String, (String, i64, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, reason, mtime, size FROM skipped")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get(1)?, row.get(2)?, row.get(3)?),
+                ))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+
+        let mut out = Completeness::default();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rel_path in walk_markdown(root)? {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            // A file that vanished between the walk and the stat is simply gone.
+            let Ok((mtime, size)) = stat_or_zero_checked(root, &rel_path) else {
+                continue;
+            };
+            seen.insert(rel.clone());
+            out.on_disk += 1;
+            match indexed.get(&rel) {
+                Some(&(m, s)) if m == mtime && s == size => out.in_sync += 1,
+                // Skipped at the same mtime+size: it cannot be indexed, which is
+                // a different fact from not having got to it yet.
+                _ => match skips.get(&rel) {
+                    Some((reason, sm, ss)) if *sm == mtime && *ss == size => {
+                        out.skipped += 1;
+                        out.skipped_files.push(SkippedFile {
+                            path: rel.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    _ => {
+                        out.pending += 1;
+                        out.pending_paths.push(rel.clone());
+                    }
+                },
+            }
+        }
+        // Indexed, but the file is gone: the next scan removes the rows.
+        for path in indexed.keys() {
+            if !seen.contains(path) {
+                out.orphaned += 1;
+                out.orphaned_paths.push(path.clone());
+            }
+        }
+        out.pending_paths.sort();
+        out.pending_paths.truncate(LIST_CAP);
+        out.skipped_files.sort_by(|a, b| a.path.cmp(&b.path));
+        out.skipped_files.truncate(LIST_CAP);
+        out.orphaned_paths.sort();
+        out.orphaned_paths.truncate(LIST_CAP);
+        Ok(out)
     }
 
     /// Purpose: The title column of the document row, for fusion weighting.
@@ -572,6 +791,37 @@ impl Index {
 /// - **Down:** `std::path` comparisons only.
 /// - **Verify:** `cargo test -p loong-kb index`.
 pub(crate) const SKIP_DIRS: [&str; 4] = [".git", ".loongagent-kb", "node_modules", "target"];
+
+/// Purpose: An absolute path's (mtime, size) in the index's units, or a refusal.
+///
+/// # Contract
+/// - **Serves:** `Index::completeness`, which must tell a vanished file from a present one.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** `Index::completeness`.
+/// - **Down:** `std::fs::metadata`.
+/// - **Verify:** `cargo test -p loong-kb index`.
+fn stat_or_zero_checked(root: &Path, rel: &Path) -> Result<(i64, i64), ()> {
+    let meta = fs::metadata(root.join(rel)).map_err(|_| ())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok((mtime, meta.len() as i64))
+}
+
+/// Purpose: (mtime, size) for a skip record, or (0, 0) when the file cannot be read.
+///
+/// # Contract
+/// - **Serves:** `Index::index_file`'s failure path.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** `Index::index_file`.
+/// - **Down:** `std::fs::metadata`.
+/// - **Verify:** `cargo test -p loong-kb index`.
+fn stat_or_zero(root: &Path, rel: &str) -> (i64, i64) {
+    stat_or_zero_checked(root, Path::new(rel)).unwrap_or((0, 0))
+}
 
 /// Purpose: List every indexable markdown path under root, relative, skipping
 /// excluded directories (`.git`, `.loongagent-kb`, `node_modules`, `target`).
@@ -732,6 +982,141 @@ mod tests {
         assert_eq!(index.stats().files, 1);
         index.rebuild().expect("rebuild");
         assert_eq!(index.stats(), IndexStats::default());
+    }
+
+    /// Purpose: A scan makes the index complete: nothing pending, nothing skipped.
+    ///
+    /// This is the baseline the status line rests on: after the startup scan the
+    /// page must be able to say the whole knowledge base is indexed.
+    #[test]
+    fn completeness_after_a_scan_is_complete() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        write(&root, "sub/b.md", "# B\n\nbeta body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 2, "{c:?}");
+        assert_eq!(c.in_sync, 2, "{c:?}");
+        assert_eq!(c.pending, 0, "{c:?}");
+        assert_eq!(c.skipped, 0, "{c:?}");
+        assert_eq!(c.orphaned, 0, "{c:?}");
+        assert!(c.complete(), "{c:?}");
+    }
+
+    /// Purpose: A file written after the scan, and not yet indexed, is reported pending.
+    ///
+    /// This is the case the user asked about: "how many documents are indexed?"
+    /// only has an answer if the index is compared against the files on disk.
+    #[test]
+    fn completeness_reports_a_file_on_disk_that_is_not_indexed() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        // Written behind the index's back, as a missed watcher event would.
+        write(&root, "b.md", "# B\n\nbeta body text here\n");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 2, "{c:?}");
+        assert_eq!(c.in_sync, 1, "{c:?}");
+        assert_eq!(c.pending, 1, "{c:?}");
+        assert_eq!(c.pending_paths, vec!["b.md".to_string()], "{c:?}");
+        assert!(!c.complete(), "{c:?}");
+    }
+
+    /// Purpose: A changed file is pending until it is re-indexed.
+    #[test]
+    fn completeness_reports_a_changed_file_as_pending() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 1, "{c:?}");
+        assert_eq!(c.in_sync, 0, "{c:?}");
+        assert_eq!(c.pending_paths, vec!["a.md".to_string()], "{c:?}");
+    }
+
+    /// Purpose: A file that cannot be indexed is `skipped` with a reason, not `pending`.
+    ///
+    /// The distinction is the whole point: a non-UTF8 file will never be indexed,
+    /// so counting it as pending would warn about a problem that cannot be fixed
+    /// and would keep the status line permanently incomplete.
+    #[test]
+    fn completeness_counts_a_non_utf8_file_as_skipped_not_pending() {
+        let root = root();
+        write(&root, "ok.md", "# Ok\n\nfine body text here\n");
+        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 2, "{c:?}");
+        assert_eq!(c.in_sync, 1, "{c:?}");
+        assert_eq!(c.pending, 0, "a skipped file is not pending: {c:?}");
+        assert_eq!(c.skipped, 1, "{c:?}");
+        assert_eq!(c.skipped_files[0].path, "bad.md", "{c:?}");
+        assert!(
+            !c.skipped_files[0].reason.is_empty(),
+            "the reason is what makes it actionable: {c:?}"
+        );
+        assert!(!c.complete(), "{c:?}");
+    }
+
+    /// Purpose: A skipped file that becomes readable leaves the skipped list.
+    ///
+    /// Otherwise the reason would outlive its cause and the line would stay wrong.
+    #[test]
+    fn a_file_that_becomes_indexable_leaves_the_skipped_list() {
+        let root = root();
+        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        assert_eq!(index.completeness(&root).expect("first").skipped, 1);
+        write(&root, "bad.md", "# Fixed\n\nnow readable text\n");
+        index.sync_scan(&root).expect("rescan");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.skipped, 0, "{c:?}");
+        assert_eq!(c.in_sync, 1, "{c:?}");
+        assert!(c.complete(), "{c:?}");
+    }
+
+    /// Purpose: An indexed document whose file is gone is reported orphaned.
+    #[test]
+    fn completeness_reports_documents_whose_file_is_gone() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        write(&root, "b.md", "# B\n\nbeta body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        fs::remove_file(root.join("b.md")).expect("remove");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 1, "{c:?}");
+        assert_eq!(c.in_sync, 1, "{c:?}");
+        assert_eq!(c.orphaned, 1, "{c:?}");
+        assert_eq!(c.orphaned_paths, vec!["b.md".to_string()], "{c:?}");
+        assert!(!c.complete(), "{c:?}");
+    }
+
+    /// Purpose: One scan is all it takes to make a drifted index complete again.
+    ///
+    /// This is what the page's "sync now" button does (spec §8).
+    #[test]
+    fn a_scan_repairs_every_kind_of_drift() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        write(&root, "b.md", "# B\n\nbeta body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root).expect("scan");
+        write(&root, "c.md", "# C\n\ngamma body text here\n");
+        write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
+        fs::remove_file(root.join("b.md")).expect("remove");
+        assert!(!index.completeness(&root).expect("drifted").complete());
+        index.sync_scan(&root).expect("repair");
+        let c = index.completeness(&root).expect("completeness");
+        assert!(c.complete(), "{c:?}");
+        assert_eq!(c.on_disk, 2, "{c:?}");
+        assert_eq!(c.in_sync, 2, "{c:?}");
     }
 
     /// Purpose: Hidden and build directories are never walked.

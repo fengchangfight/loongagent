@@ -61,7 +61,12 @@ pub struct AppState {
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_page))
+        // The icon: both paths, because the browser asks for /favicon.ico by
+        // itself and the page should not be the only thing that knows the name.
+        .route(FAVICON_PATH, get(icon))
+        .route("/favicon.ico", get(icon))
         .route("/api/status", get(status))
+        .route("/api/sync", axum::routing::post(sync))
         .route("/api/models", get(list_models))
         .route("/api/models/select", axum::routing::post(select_model))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -129,25 +134,134 @@ pub fn spawn_on(root: &Path, port: u16, models: ModelSet) -> Result<u16, KbError
         .map_err(KbError)
 }
 
+/// Purpose: The icon the tab and the header show, as the PNG bytes themselves.
+///
+/// # Contract
+/// - **Serves:** `icon`, for `/favicon.png` and `/favicon.ico`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `icon`.
+/// - **Down:** the file `assets/favicon.png`, compiled in by `include_bytes!`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+pub const FAVICON: &[u8] = include_bytes!("../assets/favicon.png");
+
+/// Purpose: The path the page names in `<link rel="icon">`.
+///
+/// # Contract
+/// - **Serves:** the page markup and `icon`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `router`.
+/// - **Down:** none.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+pub const FAVICON_PATH: &str = "/favicon.png";
+
+/// Purpose: Answer a request for the icon, whichever of the two paths asked.
+///
+/// Browsers ask for `/favicon.ico` on their own when a page names no icon (and
+/// some ask anyway), so both paths answer the same bytes: the tab should not
+/// depend on the page having been right about the path.
+///
+/// # Contract
+/// - **Serves:** the browser's icon request; the page's `<link rel="icon">`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `router`.
+/// - **Down:** `FAVICON`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn icon() -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], FAVICON)
+}
+
 /// Purpose: Serve the single-page chat UI.
 /// Contract: `GET /`; the page is self-contained.
 async fn index_page() -> Html<&'static str> {
     Html(include_str!("../assets/kb.html"))
 }
 
-/// Purpose: `{root, files, chunks, model_configured, model}` for the header and status bar.
-/// Contract: `GET /api/status`; `root` is the absolute KB path the page displays (spec §8).
+/// Purpose: `{root, files, chunks, on_disk, pending, skipped, orphaned, complete, …}`.
+///
+/// The counts alone cannot say whether the index is complete, so this walks the
+/// files on disk and compares (spec §8, Status). `files`/`chunks` stay for the
+/// old line; `files` is what is indexed, `on_disk` what exists.
+///
+/// # Contract
+/// - **Serves:** the page's status line (`GET /api/status`).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** `Index::{stats, completeness}`, `ModelSet`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
 async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let stats = state.index.lock().expect("index").stats();
-    let models = state.models.lock().expect("models");
-    Json(serde_json::json!({
-        "root": state.root.display().to_string(),
-        "files": stats.files,
-        "chunks": stats.chunks,
-        "indexing": false,
-        "model_configured": !models.is_empty(),
-        "model": models.selected_name(),
-    }))
+    // The completeness walk is blocking I/O (one stat per file). Off the async
+    // threads, or a slow disk would stall a streaming answer in another tab.
+    let body = tokio::task::spawn_blocking(move || {
+        let index = state.index.lock().expect("index");
+        let stats = index.stats();
+        let c = index.completeness(&state.root).unwrap_or_default();
+        drop(index);
+        let models = state.models.lock().expect("models");
+        serde_json::json!({
+            "root": state.root.display().to_string(),
+            "files": stats.files,
+            "chunks": stats.chunks,
+            // How complete the index is: counted against the files on disk, not
+            // guessed (spec §8, Status).
+            "on_disk": c.on_disk,
+            "in_sync": c.in_sync,
+            "pending": c.pending,
+            "pending_paths": c.pending_paths,
+            "skipped": c.skipped,
+            "skipped_files": c.skipped_files.iter().map(|s| serde_json::json!({
+                "path": s.path,
+                "reason": s.reason,
+            })).collect::<Vec<_>>(),
+            "orphaned": c.orphaned,
+            "orphaned_paths": c.orphaned_paths,
+            "complete": c.complete(),
+            "indexing": false,
+            "model_configured": !models.is_empty(),
+            "model": models.selected_name(),
+        })
+    })
+    .await;
+    Json(body.unwrap_or_else(|_| serde_json::json!({ "error": "status task failed" })))
+}
+
+/// Purpose: Run one scan now, so a drifted index can be repaired from the page.
+///
+/// A warning the user cannot act on is a permanent worry, so the status line's
+/// "not complete" state comes with this (spec §8, Status). It takes the same
+/// index mutex a turn does, so it cannot interleave with one.
+///
+/// # Contract
+/// - **Serves:** the page's "sync now" button (`POST /api/sync`).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** `Index::sync_scan`, `Index::completeness`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn sync(State(state): State<AppState>) -> Json<serde_json::Value> {
+    // A full scan can take seconds at the §12 ceiling; on an async worker it
+    // would stall every other request, including a streaming answer.
+    let body = tokio::task::spawn_blocking(move || {
+        let mut index = state.index.lock().expect("index");
+        let report = match index.sync_scan(&state.root) {
+            Ok(r) => r,
+            Err(e) => return serde_json::json!({ "error": e.to_string() }),
+        };
+        let c = index.completeness(&state.root).unwrap_or_default();
+        let stats = index.stats();
+        serde_json::json!({
+            "added": report.added,
+            "updated": report.updated,
+            "removed": report.removed,
+            "skipped": report.skipped,
+            "files": stats.files,
+            "chunks": stats.chunks,
+            "on_disk": c.on_disk,
+            "in_sync": c.in_sync,
+            "pending": c.pending,
+            "complete": c.complete(),
+        })
+    })
+    .await;
+    Json(body.unwrap_or_else(|_| serde_json::json!({ "error": "sync task failed" })))
 }
 
 /// Purpose: The model bar's data: every profile model and the one selected.
@@ -333,52 +447,83 @@ async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
         let sid = session_id.clone();
         let question = input.content.clone();
         // run_turn is blocking (sync model calls): run it off the async threads.
-        let outcome = tokio::task::spawn_blocking(move || {
+        // Frames must reach the browser *while* it runs (spec §8), so the blocking
+        // side pushes events into a channel and this loop forwards them at once —
+        // collecting them and replaying at the end is the bug this replaced.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+        let task = tokio::task::spawn_blocking(move || {
             let index = state.index.lock().expect("index").clone_for_turn();
-            let mut deltas: Vec<String> = Vec::new();
-            let result = {
-                // The selection is server-wide (spec §8): read it per turn, so a
-                // switch made in another tab applies to the next question here.
-                // Only this model is locked for the turn, never the set.
-                let model_arc = state.models.lock().expect("models").selected_model();
-                let mut guard = model_arc.as_ref().map(|m| m.lock().expect("model"));
-                // One reborrow: MutexGuard → Box<dyn Model> → dyn Model.
-                let model_ref: Option<&mut dyn Model> = match guard.as_mut() {
-                    Some(g) => {
-                        let boxed: &mut Box<dyn Model> = &mut **g;
-                        Some(boxed.as_mut())
-                    }
-                    None => None,
-                };
-                chat::run_turn(
-                    &index,
-                    &state.sessions,
-                    &sid,
-                    model_ref,
-                    &question,
-                    &mut |d| {
-                        deltas.push(d.to_string());
-                    },
-                )
+            let tx = tx;
+            // A closed channel means the browser went away; the turn still runs to
+            // completion so the session keeps a record of the answer.
+            let emit = |evt: TurnEvent| {
+                let _ = tx.blocking_send(evt);
             };
-            result.map(|turn| (deltas, turn))
-        })
-        .await;
-        match outcome {
-            Ok(Ok((deltas, turn))) => {
-                for delta in deltas {
-                    let frame = serde_json::json!({ "type": "chunk", "delta": delta });
-                    if socket
-                        .send(Message::Text(frame.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+            // The selection is server-wide (spec §8): read it per turn, so a
+            // switch made in another tab applies to the next question here.
+            // Only this model is locked for the turn, never the set.
+            let model_arc = state.models.lock().expect("models").selected_model();
+            let mut guard = model_arc.as_ref().map(|m| m.lock().expect("model"));
+            // One reborrow: MutexGuard → Box<dyn Model> → dyn Model.
+            let model_ref: Option<&mut dyn Model> = match guard.as_mut() {
+                Some(g) => {
+                    let boxed: &mut Box<dyn Model> = &mut **g;
+                    Some(boxed.as_mut())
                 }
+                None => None,
+            };
+            chat::run_turn(
+                &index,
+                &state.sessions,
+                &sid,
+                model_ref,
+                &question,
+                &mut |stage| emit(TurnEvent::Stage(stage.as_str().to_string())),
+                &mut |delta| emit(TurnEvent::Delta(delta.to_string())),
+            )
+        });
+
+        // Forward each event as it happens; the channel closes when run_turn returns.
+        while let Some(evt) = rx.recv().await {
+            let frame = match evt {
+                TurnEvent::Stage(stage) => serde_json::json!({
+                    "type": "stage",
+                    "stage": stage,
+                }),
+                TurnEvent::Delta(delta) => serde_json::json!({
+                    "type": "chunk",
+                    "delta": delta,
+                }),
+            };
+            if socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                // Keep the turn running; stopping the forwarder is enough.
+                break;
+            }
+        }
+        let outcome = task.await;
+        match outcome {
+            Ok(Ok(turn)) => {
                 let done = serde_json::json!({
                     "type": "answer_done",
+                    // The validated answer: the page replaces the preview with it,
+                    // so stripped citation markers cannot linger on screen.
+                    "answer": turn.answer,
                     "citations": turn.citations,
+                    // What each citation points at, number and file together. The
+                    // page labels chips from this alone, so the live view and a
+                    // reloaded one render the same way (spec §8, §9).
+                    "sources": turn.citations.iter().filter_map(|n| {
+                        turn.hits.get(n - 1).map(|h| serde_json::json!({
+                            "n": n,
+                            "chunk_id": h.chunk_id,
+                            "path": h.path,
+                            "heading_path": h.heading_path,
+                        }))
+                    }).collect::<Vec<_>>(),
                     "rewritten": turn.rewritten,
                     "had_hits": turn.had_hits,
                     "hits": turn.hits.iter().map(|h| serde_json::json!({
@@ -398,4 +543,19 @@ async fn chat_loop(mut socket: WebSocket, state: AppState, session_id: String) {
             Err(_) => return,
         }
     }
+}
+
+/// Purpose: One progress event from the blocking turn to the async forwarding loop.
+///
+/// # Contract
+/// - **Serves:** `chat_loop`; the reason a chunk is not replayed after the turn.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+/// - **Up:** `chat_loop`'s `spawn_blocking` closure.
+/// - **Down:** `chat::Stage`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+enum TurnEvent {
+    /// A `stage` frame: which part of the turn is running.
+    Stage(String),
+    /// A `chunk` frame: answer text as the model wrote it.
+    Delta(String),
 }

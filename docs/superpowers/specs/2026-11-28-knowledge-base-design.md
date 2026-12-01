@@ -95,8 +95,14 @@ KB usable as a standalone tool.
 One SQLite database at `.loongagent-kb/index.db`. WAL mode. Tables:
 
 - `documents` — one row per markdown file: path (relative to root), mtime,
-  size, content hash, title (first `#` heading or filename), frontmatter tags,
-  word count, indexed_at. Unique index on path.
+  size, title (first `#` heading or filename), frontmatter tags, indexed_at.
+  Unique index on path. mtime+size is what decides "indexed" versus "changed"
+  (§8, Status), so they are part of the row rather than a separate hash.
+- `skipped` — one row per file that could not be indexed: path, reason, and the
+  mtime+size it failed at. The failed pass writes it, a later success clears it.
+  It exists so a file that *cannot* be indexed is distinguishable from one that
+  has not been got to yet — otherwise the status line would warn forever about
+  a problem no scan can fix.
 - `chunks` — chunk text, document id, heading path (e.g. `Guide > Install`),
   start/end line numbers, position in document.
 - `chunks_fts` — FTS5 virtual table over chunks, content-linked, two columns
@@ -156,7 +162,8 @@ not indexed as content.
 
 Indexing is atomic per file: parse → chunk → replace the file's rows in one
 transaction. A crash mid-file leaves the previous version indexed, never a
-half-indexed file.
+half-indexed file. A file that fails to index is recorded in `skipped` with the
+reason, so the failure is visible (§8, Status) instead of silently absent.
 
 ## 6. Retrieval
 
@@ -218,14 +225,38 @@ chunk text from the index is shown with a "file removed" note.
 Single self-contained page embedded in the binary via `include_str!`, same
 pattern as `crates/web`, served by an independent axum server. Two views:
 
+The page carries the loongagent icon twice, as the same bytes: `favicon.png`
+in the tab (`<link rel="icon">`) and small in the header beside the title. The
+`kb` server is its own origin, so it cannot borrow the chat page's icon from
+`crates/web` — it keeps its own copy under `crates/kb/assets/`. `/favicon.png`
+and the browsers' unprompted `/favicon.ico` request both answer with it, so the
+tab shows the icon without the page having to be believed about the path.
+
 - **Session list** — sessions from `.loongagent-kb/sessions/`, titled by the
   first user message, sorted by last activity. "New session" button; delete
   button per session.
 - **Chat** — message list (user/assistant), streaming assistant output, a
   collapsible "retrieved chunks" strip under each assistant message (chunk
   number, title, path), clickable citations, citation side-preview panel, and
-  a status line showing KB root, file count, and index state
-  (`indexing 42/…` / `ready`).
+  a status line showing KB root, how much of the knowledge base is indexed
+  (`128/130 files`), and the model state.
+
+  Streaming is a promise the server must keep, not a decoration. The page shows
+  a "thinking" bubble **the moment the question is sent** — never a silent gap:
+  - `{type:"stage",stage}` frames report progress before any answer text:
+    `retrieving` (the search, including the query-expansion model round-trip it
+    performs) and `answering` (the answer model is now being called). The first
+    frame of a turn is a `stage`, so feedback is immediate.
+  - `{type:"chunk",delta}` frames carry answer text as the model writes it,
+    forwarded while the model is still running — not collected and replayed
+    when the turn is over.
+  - `{type:"answer_done",answer,citations,sources,hits,rewritten}` closes the
+    turn. It carries the **validated** final answer, and the page replaces the
+    streamed preview with it: streaming is a preview (the provider contract says
+    so), so citation markers stripped during validation must not survive on
+    screen. `sources` — one `{n,chunk_id,path,heading_path}` per citation — is
+    what the chips are labelled from, and the same array is what history returns
+    (§9), so a reloaded conversation renders exactly like a live one.
 
 ### Header: where the knowledge base is
 
@@ -258,12 +289,42 @@ hidden.
 
 Transport: one WebSocket per chat for the turn stream, mirroring the web
 crate's bridge pattern but with a far smaller message vocabulary
-(`user_message`, `chunk`, `answer_done{citations}`, `error`). HTTP endpoints:
+(`user_message`, `stage`, `chunk`, `answer_done{answer,citations}`, `error`). HTTP endpoints:
 `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}`,
 `GET /api/session/{id}/history`, `GET /api/chunk/{id}`, `GET /api/status`,
-`GET /api/models`, `POST /api/models/select`.
+`POST /api/sync`, `GET /api/models`, `POST /api/models/select`.
 The server binds `127.0.0.1` only; `--port` selects the port; the CLI prints
 the URL and tries to open the browser, like `loongagent web`.
+
+### Status: how complete the index is
+
+The index is derived, so the only honest claim about it is a comparison with
+the files on disk. `GET /api/status` therefore walks the markdown — the same
+walk and the same exclusions as the startup scan — stats each file, and
+compares mtime+size against what `documents` recorded:
+
+- `on_disk` — markdown files the walk found.
+- `in_sync` — files indexed with the mtime+size they have right now.
+- `pending` — on disk, not indexed: a file the startup scan or the watcher has
+  not caught up with. `pending_paths` names up to 20 of them.
+- `skipped` — files that *cannot* be indexed, each with a reason, recorded in a
+  `skipped` table by the same pass that failed on it. This distinction is the
+  point: a non-UTF8 file is not a file waiting to be indexed, and without the
+  table it would sit in `pending` forever — a warning of a problem that does
+  not exist. `skipped_files` carries `{path, reason}`.
+- `orphaned` — documents in the index whose file is gone; the next scan removes
+  them. `orphaned_paths` names up to 20.
+
+`complete` is true when `pending`, `skipped` and `orphaned` are all zero. The
+page renders `128/130 files` and, when that is not complete, appends
+`· 2 pending` (`· 1 skipped`, `· 1 orphaned`) as a button: clicking it opens
+the list of paths with their reasons, and offers **sync now**
+(`POST /api/sync`, which runs one scan and answers with the fresh numbers).
+A warning without an action would just be a permanent worry.
+
+The walk costs one `stat` per markdown file — at the §12 ceiling of 10k files
+a few tens of milliseconds on a cold cache — and runs only when status is
+asked for, never per turn.
 
 ## 9. Sessions
 
@@ -272,12 +333,26 @@ KB sessions are deliberately not kernel sessions. Each is a JSONL file
 
 ```json
 {"role":"user","content":"...","ts":...}
-{"role":"assistant","content":"...","citations":[chunk_ids],"ts":...}
+{"role":"assistant","content":"...","sources":[...],"retrieved":[chunk_ids],"ts":...}
 ```
 
 A turn record additionally stores the rewritten query and the retrieved set
 for reproducibility. No event tree, no undo, no approval states. Deleting a
 session is deleting the file.
+
+A citation is stored as a whole source, not a bare chunk id:
+
+```json
+{"n":1,"chunk_id":42,"path":"notes/rust.md","heading_path":"Rust"}
+```
+
+Both halves are needed. `n` is the number the answer text shows (`[1]`), and
+`chunk_id` is not that number — storing only chunk ids made a reloaded page
+print `[42]` where the live page had shown `[1] notes/rust.md`. `path` is what
+the chip displays, so history is readable without asking the index, and still
+readable after a reindex moved that chunk. Records written before this field
+existed load with no sources: the page shows the answer text without chips
+rather than inventing labels.
 
 ## 10. Provider configuration
 
@@ -325,7 +400,9 @@ silently ignoring it.
   rebuild from scratch.
 - **Huge files** — files over 1 MiB are indexed (chunked) but capped at 200
   chunks each to keep index size sane; noted in status.
-- **Binary / non-UTF8** — skipped with a warning in status, never crashes.
+- **Binary / non-UTF8** — skipped, never crashes; the reason is kept in the
+  `skipped` table and shown in status (§8), so it is never mistaken for a file
+  that is merely waiting to be indexed.
 
 ## 12. Scale assumptions
 

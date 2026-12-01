@@ -4,17 +4,27 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>loongagent kb</title>
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
   :root { --bg:#0f1115; --panel:#161a22; --line:#262c38; --text:#e6e9ef; --dim:#8a93a6; --accent:#4f8cff; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.5 -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
   #top { display:flex; flex-direction:column; gap:8px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
   #toptop { display:flex; align-items:center; gap:12px; min-width:0; }
-  #top h1 { font-size:15px; margin:0; font-weight:600; white-space:nowrap; }
+  #top h1 { font-size:15px; margin:0; font-weight:600; white-space:nowrap; display:flex; align-items:center; gap:8px; }
+  /* The header mark is the same file the tab uses, so the two can never differ. */
+  #top h1 img { width:20px; height:20px; border-radius:5px; display:block; }
   #root { color:var(--dim); font-size:12px; font-family:ui-monospace,"SF Mono",Menlo,monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; min-width:0; }
   #root:hover { color:var(--text); }
   #root.copied { color:var(--accent); }
   #status { color:var(--dim); font-size:12px; margin-left:auto; white-space:nowrap; }
+  /* Not complete is a fact about the index, so it is clickable (spec §8, Status). */
+  #status .warn { background:none; border:0; color:#e0a030; font:inherit; cursor:pointer; padding:0; }
+  #status .warn:hover { text-decoration:underline; }
+  #preview .sec { color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.04em; margin:14px 0 4px; }
+  #preview .row { font-family:ui-monospace,Menlo,monospace; font-size:12px; color:var(--text); padding:2px 0; word-break:break-all; }
+  #preview .sync { margin-top:16px; background:var(--accent); color:#fff; border:0; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
+  #preview .sync:disabled { opacity:.6; cursor:default; }
   #new { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; white-space:nowrap; }
   #models { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   #models .label { color:var(--dim); font-size:12px; margin-right:2px; }
@@ -34,6 +44,16 @@
   .msg { margin-bottom:14px; max-width:78%; padding:10px 14px; border-radius:10px; white-space:pre-wrap; word-wrap:break-word; }
   .msg.user { background:var(--accent); color:#fff; margin-left:auto; }
   .msg.assistant { background:var(--panel); border:1px solid var(--line); }
+  /* The wait must be visible: label + three pulsing dots (spec §8). */
+  .think { display:inline-flex; align-items:center; gap:8px; color:var(--muted, #888); }
+  .think .dots { display:inline-flex; gap:3px; }
+  .think .dots i {
+    width:5px; height:5px; border-radius:50%; background:currentColor;
+    animation:blink 1.2s infinite ease-in-out;
+  }
+  .think .dots i:nth-child(2) { animation-delay:.2s; }
+  .think .dots i:nth-child(3) { animation-delay:.4s; }
+  @keyframes blink { 0%,80%,100% { opacity:.25 } 40% { opacity:1 } }
   .msg .cites { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; }
   .chip { background:var(--bg); border:1px solid var(--line); color:var(--dim); border-radius:12px; padding:2px 10px; font-size:12px; cursor:pointer; }
   .chip:hover { color:var(--text); border-color:var(--accent); }
@@ -48,7 +68,7 @@
 <body>
   <div id="top">
     <div id="toptop">
-      <h1>loongagent kb</h1>
+      <h1><img src="/favicon.png" alt="" width="20" height="20">loongagent kb</h1>
       <span id="root" title=""></span>
       <span id="status">…</span>
       <button id="new">+ New session</button>
@@ -68,7 +88,7 @@
   </div>
 <script>
 const $ = (s) => document.querySelector(s);
-let sessionId = null, ws = null, current = null, hitsByNum = {};
+let sessionId = null, ws = null, current = null;
 let models = [], selectedModel = null;
 
 async function api(method, path, body) {
@@ -99,7 +119,86 @@ function showRoot(p) {
 async function loadStatus() {
   const s = await api("GET", "/api/status");
   showRoot(s.root);
-  $("#status").textContent = `${s.files} files · ${s.chunks} chunks` + (s.model_configured ? "" : " · no model (search only)");
+  renderStatus(s);
+}
+
+// "How many documents are indexed?" only has an answer compared with the files
+// that exist, so the line reads `128/130 files` and never just a total
+// (spec §8, Status). Anything not in sync becomes a button: which files, and a
+// way to fix it.
+function renderStatus(s) {
+  const el = $("#status");
+  el.innerHTML = "";
+  el.appendChild(document.createTextNode(`${s.in_sync}/${s.on_disk} files · ${s.chunks} chunks`));
+  const problems = [];
+  if (s.pending) problems.push(`${s.pending} pending`);
+  if (s.skipped) problems.push(`${s.skipped} skipped`);
+  if (s.orphaned) problems.push(`${s.orphaned} orphaned`);
+  if (problems.length) {
+    const b = document.createElement("button");
+    b.className = "warn";
+    b.textContent = " · " + problems.join(" · ");
+    b.title = "click to see which files";
+    b.onclick = () => showSyncPanel(s);
+    el.appendChild(b);
+  }
+  if (!s.model_configured) {
+    el.appendChild(document.createTextNode(" · no model (search only)"));
+  }
+}
+
+// The list behind the warning. Each row says why the file is not in, so a
+// skipped file (which no scan can fix) is never mistaken for a lagging one.
+function showSyncPanel(s) {
+  const p = $("#preview");
+  p.innerHTML = "";
+  p.classList.add("open");
+  const h = document.createElement("div");
+  h.className = "src";
+  h.textContent = "index status";
+  p.appendChild(h);
+
+  const add = (title, rows) => {
+    if (!rows || !rows.length) return;
+    const t = document.createElement("div");
+    t.className = "sec";
+    t.textContent = title;
+    p.appendChild(t);
+    for (const row of rows) {
+      const line = document.createElement("div");
+      line.className = "row";
+      line.textContent = typeof row === "string" ? row : `${row.path} — ${row.reason}`;
+      p.appendChild(line);
+    }
+  };
+  add(`not indexed yet (${s.pending})`, s.pending_paths || []);
+  add(`cannot be indexed (${s.skipped})`, s.skipped_files || []);
+  add(`file is gone (${s.orphaned})`, s.orphaned_paths || []);
+  if (s.pending > (s.pending_paths || []).length) {
+    add("", [`…and ${s.pending - s.pending_paths.length} more`]);
+  }
+
+  const btn = document.createElement("button");
+  btn.className = "sync";
+  btn.textContent = "Sync now";
+  btn.onclick = async () => {
+    btn.disabled = true;
+    btn.textContent = "Syncing…";
+    const r = await api("POST", "/api/sync");
+    if (r.error) {
+      btn.textContent = "Sync failed";
+      const e = document.createElement("div");
+      e.className = "row";
+      e.textContent = "⚠ " + r.error;
+      p.appendChild(e);
+      return;
+    }
+    // Re-read the whole status: the panel shows counts, not just the report.
+    await loadStatus();
+    const fresh = await api("GET", "/api/status");
+    showSyncPanel(fresh);
+  };
+  p.appendChild(btn);
 }
 
 // The model bar mirrors `loongagent web`: every configured model on screen, the
@@ -170,12 +269,16 @@ async function newSession() {
 
 async function openSession(id) {
   sessionId = id;
-  hitsByNum = {};
   $("#msgs").innerHTML = "";
   const hist = await api("GET", "/api/session/" + id + "/history");
   for (const rec of hist) {
-    if (rec.role === "user") addMsg("user", rec.content);
-    else if (rec.role === "assistant") addMsg("assistant", rec.content, rec.citations || []);
+    if (rec.role === "user") {
+      addMsg("user", rec.content);
+    } else if (rec.role === "assistant") {
+      // Sources come from the record, so a reloaded page shows file names again
+      // instead of the bare numbers the text contains.
+      addMsg("assistant", rec.content, rec.sources || []);
+    }
   }
   connectWs();
   loadSessions();
@@ -186,21 +289,76 @@ function connectWs() {
   ws = new WebSocket(`ws://${location.host}/ws/${sessionId}`);
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.type === "chunk") {
-      if (!current) current = addMsg("assistant", "");
-      current.querySelector(".txt").textContent += m.delta;
+    if (m.type === "stage") {
+      // Progress before any text: the bubble is never silent (spec §8).
+      if (!current) current = startThinking();
+      setStage(current, m.stage);
+      scroll();
+    } else if (m.type === "chunk") {
+      if (!current) current = startThinking();
+      const t = current.querySelector(".txt");
+      if (current._thinking) { t.textContent = ""; current._thinking = false; }
+      t.textContent += m.delta;
       scroll();
     } else if (m.type === "answer_done") {
-      hitsByNum = {};
-      (m.hits || []).forEach((h, i) => hitsByNum[i + 1] = h);
-      if (current && m.citations && m.citations.length) addChips(current, m.citations);
+      if (current) {
+        // Streaming is only a preview: show the validated text the server kept,
+        // so markers stripped during citation checks do not linger on screen.
+        if (typeof m.answer === "string") {
+          current.querySelector(".txt").textContent = m.answer;
+          current._thinking = false;
+        }
+        if (m.sources && m.sources.length) addChips(current, m.sources);
+      }
       current = null;
       scroll();
     } else if (m.type === "error") {
-      addMsg("assistant", "⚠ " + m.message);
+      // Never leave the bubble spinning: it is the one the user is watching.
+      if (current && current._thinking) {
+        current.querySelector(".txt").textContent = "⚠ " + m.message;
+        current._thinking = false;
+      } else {
+        addMsg("assistant", "⚠ " + m.message);
+      }
       current = null;
     }
   };
+  ws.onclose = () => {
+    // A dropped socket must not look like a model still thinking.
+    if (current && current._thinking) {
+      current.querySelector(".txt").textContent = "⚠ connection closed";
+      current._thinking = false;
+      current = null;
+    }
+  };
+}
+
+// The label per stage, so the wait has a name instead of a blank bubble.
+const STAGE_LABEL = { retrieving: "searching", answering: "writing" };
+
+function startThinking() {
+  const d = addMsg("assistant", "");
+  d._thinking = true;
+  const t = d.querySelector(".txt");
+  const s = document.createElement("span");
+  s.className = "think";
+  const label = document.createElement("span");
+  label.className = "label";
+  label.textContent = "thinking";
+  const dots = document.createElement("span");
+  dots.className = "dots";
+  dots.innerHTML = "<i></i><i></i><i></i>";
+  s.appendChild(label);
+  s.appendChild(dots);
+  t.appendChild(s);
+  scroll();
+  return d;
+}
+
+function setStage(msgEl, stage) {
+  if (!msgEl || !msgEl._thinking) return;
+  const label = msgEl.querySelector(".think .label");
+  if (label && STAGE_LABEL[stage]) label.textContent = STAGE_LABEL[stage];
 }
 
 function addMsg(role, text, cites) {
@@ -214,14 +372,15 @@ function addMsg(role, text, cites) {
   return d;
 }
 
-function addChips(msgEl, cites) {
+function addChips(msgEl, sources) {
+  // One shape everywhere: {n, path, chunk_id}. Live frames and reloaded history
+  // both supply it, so a reload cannot fall back to printing a bare id.
   const row = document.createElement("div"); row.className = "cites";
-  for (const c of cites) {
-    const h = hitsByNum[c];
+  for (const s of sources) {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.textContent = h ? `[${c}] ${h.path}` : `[${c}]`;
-    chip.onclick = () => h && showPreview(h.chunk_id);
+    chip.textContent = s.path ? `[${s.n}] ${s.path}` : `[${s.n}]`;
+    if (s.chunk_id != null) chip.onclick = () => showPreview(s.chunk_id);
     row.appendChild(chip);
   }
   msgEl.appendChild(row);
@@ -242,6 +401,8 @@ function send() {
   const text = $("#in").value.trim();
   if (!text || !sessionId || !ws || ws.readyState !== 1) return;
   addMsg("user", text);
+  // Show the wait immediately; the server's first frame only confirms it.
+  current = startThinking();
   ws.send(JSON.stringify({ type: "user_message", content: text }));
   $("#in").value = "";
 }

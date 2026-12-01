@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod chat;
 pub mod chunk;
 pub mod index;
 pub mod retrieve;

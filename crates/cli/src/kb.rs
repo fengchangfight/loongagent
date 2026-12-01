@@ -68,8 +68,7 @@ pub(crate) fn kb_parse(rest: &[String]) -> Result<Option<KbArgs>, String> {
             }
             "--expand-model" => {
                 i += 1;
-                args.expand_model =
-                    Some(rest.get(i).ok_or("--expand-model needs a name")?.clone());
+                args.expand_model = Some(rest.get(i).ok_or("--expand-model needs a name")?.clone());
             }
             other => return Err(format!("kb: unknown flag {other:?}\n{KB_USAGE}")),
         }

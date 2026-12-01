@@ -45,6 +45,7 @@ mod control;
 mod headless;
 mod hooks;
 mod instructions;
+mod kb;
 mod local;
 mod mcp;
 mod plugin;
@@ -55,7 +56,6 @@ mod server;
 mod session;
 mod tui;
 mod web;
-mod kb;
 
 use crate::config_cmd::{config_explain, config_show, load_env_files};
 use crate::context::{context_rebuild, context_status, context_verify};

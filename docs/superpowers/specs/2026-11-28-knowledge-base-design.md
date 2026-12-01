@@ -286,10 +286,15 @@ It reads **the same model list as `loongagent web`**: the `[[models]]` entries
 in the config tree (`~/.loongagent/local.toml` locally, or a `--profile` file),
 each with its name, provider kind, endpoint and api_key reference. The key
 reference is resolved by the same code path and with the same env-first rules
-as the main agent, so there is one place to configure a model, not two. The
-`LOONGAGENT_BASE_URL` / `LOONGAGENT_MODEL` / `LOONGAGENT_API_KEY` environment
-pair is read only as a fallback when the profile defines no model at all, so a
-script that never wrote a profile still answers.
+as the main agent, so there is one place to configure a model, not two. That
+includes loading the env files (`~/.loongagent/env`, then the workspace's
+`.env`) *before* any reference is resolved: a `provider = "deepseek/…"` line
+expands to `env:LOONG_DEEPSEEK_KEY`, and with the file unloaded the adapter is
+built with no key and the provider answers 401. The other commands get this
+step from `Args::parse`; `kb` parses its own flags, so it performs the step
+itself. The `LOONGAGENT_BASE_URL` / `LOONGAGENT_MODEL` / `LOONGAGENT_API_KEY`
+environment pair is read only as a fallback when the profile defines no model
+at all, so a script that never wrote a profile still answers.
 
 The KB picks one model per turn from that list (spec §8: the choice is
 server-wide). `--model NAME` selects the startup model; otherwise `[router]

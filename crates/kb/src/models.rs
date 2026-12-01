@@ -69,19 +69,37 @@ impl ModelSet {
     }
 
     /// Purpose: True when the profile defined no model — the §10 search-only mode.
-    /// Contract: `crate::web`'s status and banner logic; membership only.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::web`'s status and banner logic.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+    /// - **Up:** `crate::web::status`, `list_models`, `crate::serve`.
+    /// - **Down:** membership of `slots`; no calls.
+    /// - **Verify:** `cargo test -p loong-kb models`.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
     /// Purpose: The names in profile order, for `GET /api/models`.
-    /// Contract: `crate::web::list_models`; no I/O.
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::web::list_models` and the startup log line.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web::list_models`, `crate::serve`.
+    /// - **Down:** clones `ModelSlot::name`; no calls.
+    /// - **Verify:** `cargo test -p loong-kb models`.
     pub fn names(&self) -> Vec<String> {
         self.slots.iter().map(|s| s.name.clone()).collect()
     }
 
     /// Purpose: The selected model's name, or `None` when nothing is configured.
-    /// Contract: `crate::web::status` and the answer frame; no I/O.
+    ///
+    /// # Contract
+    /// - **Serves:** `GET /api/status`, `GET /api/models` and the answer frame.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web::status`, `list_models`, `select_model`, `crate::serve`.
+    /// - **Down:** `slots`; no calls.
+    /// - **Verify:** `cargo test -p loong-kb models`.
     pub fn selected_name(&self) -> Option<&str> {
         self.slots.get(self.selected).map(|s| s.name.as_str())
     }

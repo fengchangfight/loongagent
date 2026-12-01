@@ -102,6 +102,12 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     }
     opts.reindex = args.reindex;
     opts.expand_model = args.expand_model;
+    // Before anything resolves a reference: the profile's `provider = "deepseek/…"`
+    // expands to `env:LOONG_DEEPSEEK_KEY`, and that value lives in the env file.
+    // Every command that parses an `Args` gets this for free; `kb` parses its own
+    // flags, so it must do the same step itself or it builds keyless adapters
+    // (measured: 401 from api.deepseek.com).
+    prepare_environment(&crate::config_dir(), &root);
     // The model list is the profile's `[[models]]` — the same source
     // `loongagent web` draws from (spec §10), so a model configured once shows
     // up in both surfaces. `--model` only chooses which one starts selected.
@@ -109,6 +115,20 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     opts.models = models;
     opts.selected = selected;
     loong_kb::serve(&root, opts)
+}
+
+/// Purpose: Put the env files' variables into this process before any key reference resolves.
+///
+/// # Contract
+/// - **Serves:** `run` — `loongagent kb` builds its own flags instead of going
+///   through `Args::parse`, so it must repeat the pre-resolution step itself.
+/// - **Design:** `docs/design/config-routing.md` §5;
+///   `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `run`.
+/// - **Down:** `crate::config_cmd::load_env_files`.
+/// - **Verify:** `cargo test -p loongagent env_file_is_loaded_before_references_resolve`.
+fn prepare_environment(home: &std::path::Path, workspace: &std::path::Path) {
+    crate::config_cmd::load_env_files(home, workspace);
 }
 
 /// Purpose: Build the KB's model set from the profile, honouring `--model`.
@@ -157,4 +177,40 @@ fn load_models(
         }
     }
     Ok((slots, selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Purpose: The `env:` references in a profile resolve, because kb reads the env
+    /// files every other command reads.
+    ///
+    /// This is the wiring behind the 401: `provider = "deepseek/…"` expands to the
+    /// *reference* `env:LOONG_DEEPSEEK_KEY`, whose value lives in `~/.loongagent/env`.
+    /// `Args::parse` loads that file; `loongagent kb` never parsed an `Args`, so it
+    /// resolved nothing and built adapters with no key. Measured: 401 from
+    /// api.deepseek.com before, a cited answer after.
+    #[test]
+    fn env_file_is_loaded_before_references_resolve() {
+        let home = std::env::temp_dir().join(format!("kb-env-home-{}", std::process::id()));
+        let workspace = std::env::temp_dir().join(format!("kb-env-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        // A name no other process or test uses, so this cannot race.
+        let probe = "LOONG_KB_ENV_PROBE";
+        std::env::remove_var(probe);
+        std::fs::write(home.join("env"), format!("{probe}=from-the-env-file\n")).expect("env file");
+
+        prepare_environment(&home, &workspace);
+
+        assert_eq!(
+            std::env::var(probe).ok().as_deref(),
+            Some("from-the-env-file"),
+            "the env file's variable must be in this process before a key reference is resolved"
+        );
+        std::env::remove_var(probe);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
 }

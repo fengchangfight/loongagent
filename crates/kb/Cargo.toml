@@ -1,0 +1,17 @@
+[package]
+name = "loong-kb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The lightweight local markdown knowledge base (docs/superpowers/specs/2026-11-28-knowledge-base-design.md)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+loong-config.workspace = true
+loong-providers.workspace = true
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+notify = "6"

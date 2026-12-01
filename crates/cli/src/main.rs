@@ -55,6 +55,7 @@ mod server;
 mod session;
 mod tui;
 mod web;
+mod kb;
 
 use crate::config_cmd::{config_explain, config_show, load_env_files};
 use crate::context::{context_rebuild, context_status, context_verify};
@@ -103,6 +104,9 @@ USAGE:
   loongagent repair [ID|PATH ...] [--all] [--check] [--cwd DIR]   renumber a log two writers broke
   loongagent repl           [--session PATH] [--cwd DIR] [--model NAME]   line mode (any pipe)
   loongagent web            [--session PATH] [--cwd DIR] [--model NAME] [--port N] [--bind IP]
+  loongagent kb             [--port N] [--reindex] [--model NAME] [--expand-model NAME]
+                            serve this directory's markdown as a knowledge base: index it,
+                            chat with it on its own port (default 3310), answers cite the notes
   loongagent reverse        [--cwd DIR] [--port N] [--bind IP]         a reverse-engineering study session:
                             serves the study tab (/reverse) beside the chat tab on one portal;
                             pick the target (a file or folder) at the top of that tab, and the
@@ -843,6 +847,7 @@ fn run() -> Result<(), String> {
         "sessions" => list_sessions(rest),
         "repl" => repl(Args::parse(rest)?),
         "web" => web(Args::parse(rest)?),
+        "kb" => crate::kb::run(rest),
         "reverse" => {
             // No target on the command line: it is chosen in the study tab
             // (docs/design/reverse.md §4.1). A target given anyway only prefills it.

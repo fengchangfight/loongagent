@@ -445,6 +445,27 @@ impl Index {
             .unwrap_or(0) as usize;
         IndexStats { files, chunks }
     }
+
+    /// Purpose: One document's chunks with their line spans, for consistency checks.
+    ///
+    /// # Contract
+    /// - **Serves:** the watcher test (orphan detection) and diagnostics.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
+    /// - **Up:** tests.
+    /// - **Down:** rusqlite query.
+    /// - **Verify:** `cargo test -p loong-kb watch`.
+    pub fn chunk_lines(&self, rel: &str) -> Vec<(u32, u32)> {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT start_line, end_line FROM chunks WHERE doc = ?1 ORDER BY ordinal")
+        {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![rel], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// Purpose: List every indexable markdown path under root, relative, skipping

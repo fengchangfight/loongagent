@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub mod chunk;
 pub mod index;
+pub mod retrieve;
 pub mod watch;
 
 /// Purpose: The settings one `kb` server run was started with.

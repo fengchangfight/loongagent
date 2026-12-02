@@ -26,8 +26,9 @@ Language: zh
 | **P2** 派生摘要可读 | ✅ **已实现（2026-10-13）** | L2 的**确定性一半**：切段、digest（改动文件/命令/测试成败转变/状态）、`summary`/`citation`/`summary_entity`/`summary_inputs` 落库、`recall`+`expand` 只读路径 | 任意 L2 都能展开到原文；引用区间全部有效且落在自身区间内；派生血缘记录为「原始事件区间」（非另一条摘要）；12 个测试覆盖 |
 | **P3** 后台常态 | ✅ **已实现（2026-10-13）** | 字节 tail（`tail.rs`）、增量 `sync`、`digest_pending` 补积压、`worker::step`/`run_activation`（前台让出 + 预算 + 统计）、截断自动重建 | 空闲看待机 27 µs；追加一个任务 8.4 ms 且不随日志增长；前台忙时 `Deferred` 且不读日志；**增量派生 == 全量重建**（有断言） |
 | **P4** 前台变浅 | ✅ **已实现（2026-10-13）** | L3 域地图（确定性 rollup）+ L4 全局地图（硬上限 400 token）+ 内核 `Category::CognitiveMap`、`Ledger::replace`、`refresh_map`；**引擎开启时不再丢弃任何交换** | L4 是**独立 system 消息**、置于系统提示之后、只一条且原地刷新；引擎开启的长会话 `dropped_messages == 0` 且首轮请求仍在；引擎关闭时行为与改造前**完全一致**（有对照测试） |
-| **P5** 语义层可选 | ✅ **已实现（2026-10-13）** | `Summarizer` trait、Ollama 原生客户端（`/api/chat`、`think=false`、JSON schema）、`Store::synthesize`（**纯增量**：合并而非覆盖）、**`recall`/`expand` 工具**（[recall.md](recall.md) §7.2）、`[context_engine]`/`[summarizer]` 的 `Profile` 解析（含 ADR-0008 权威：企业层可强制 `enabled=false`，用户层不能放宽；仓库层不得选 `summarizer.base_url`/`model`）、忠实度测试 | 未装模型 = R 模式行为（`NoSummarizer`）；装了 = 只补 `rejected`/`why`/`open_questions`/`conclusion`，**计算字段与引用一律不可被模型改写**（6 个测试）；**忠实度实测见 §14 未决项 2**：0.6B 编造 0、3B 编造 3；`recall` 有 6 个内核测试；`Profile` 侧 5 个测试；`ContextEngine` 测试（R 模式不碰模型、semantic 在后台并落库、模型不可达只降级那一段、未知 kind 失败关闭） |
-| **P5.5** 空闲窗口与可见性 | ✅ **已实现（2026-10-14）** | 模型调用移出前台：独立 worker 线程 + 第二个 `Store` + `WindowBudget`（`window_calls`/`window_tokens`，narrow-only 取最小）+ 整轮 busy 且在每次调用前让出；`ContextExplain` 的 `memory_mode`/`memory_summarizer`/`memory_degraded`/`memory_layers`/`memory_worker`；TUI F2 与状态栏 | **前台 6 次步边界 17–19 ms，而同一模型调用在前台要 301 ms**（`#[ignore]` measurement）；一次空闲窗口实测（7B）：窗口 1 = 4 段 / 10.44 s（含模型加载），窗口 2 = 4 段 / 5.50 s，合计 15.94 s；`refresh_never_calls_the_model` 结构性门禁；两个写者同库实测；TUI "off" 与 "on 还没产出" 显示不同、降级有测试 |
+| **P5** ~~语义层可选~~ | **已被 P7 取代（2026-12-02）** | `Summarizer` trait、Ollama 原生客户端（`/api/chat`、`think=false`、JSON schema）、`Store::synthesize`（**纯增量**：合并而非覆盖）、**`recall`/`expand` 工具**（[recall.md](recall.md) §7.2）、`[context_engine]`/`[summarizer]` 的 `Profile` 解析（含 ADR-0008 权威：企业层可强制 `enabled=false`，用户层不能放宽；仓库层不得选 `summarizer.base_url`/`model`）、忠实度测试 | 未装模型 = R 模式行为（`NoSummarizer`）；装了 = 只补 `rejected`/`why`/`open_questions`/`conclusion`，**计算字段与引用一律不可被模型改写**（6 个测试）；**忠实度实测见 §14 未决项 2**：0.6B 编造 0、3B 编造 3；`recall` 有 6 个内核测试；`Profile` 侧 5 个测试；`ContextEngine` 测试（R 模式不碰模型、semantic 在后台并落库、模型不可达只降级那一段、未知 kind 失败关闭） |
+| **P5.5** ~~空闲窗口与可见性~~ | **已被 P7 取代（2026-12-02）：引擎不再调模型，worker 删除** | 模型调用移出前台：独立 worker 线程 + 第二个 `Store` + `WindowBudget`（`window_calls`/`window_tokens`，narrow-only 取最小）+ 整轮 busy 且在每次调用前让出；`ContextExplain` 的 `memory_mode`/`memory_summarizer`/`memory_degraded`/`memory_layers`/`memory_worker`；TUI F2 与状态栏 | **前台 6 次步边界 17–19 ms，而同一模型调用在前台要 301 ms**（`#[ignore]` measurement）；一次空闲窗口实测（7B）：窗口 1 = 4 段 / 10.44 s（含模型加载），窗口 2 = 4 段 / 5.50 s，合计 15.94 s；`refresh_never_calls_the_model` 结构性门禁；两个写者同库实测；TUI "off" 与 "on 还没产出" 显示不同、降级有测试 |
+| **P7** 记忆永远开启 | 🚧 **取代 P5/P5.5（2026-12-02，ADR-0024）** | 删掉 `Summarizer`/Ollama 客户端/`NoSummarizer`/`[summarizer]`/`mode`；轮摘要由聊天同一个模型在回复末尾顺手写（`<memory>` 块，内核剥掉、只进 sidecar）；整理改成抬级阶梯 R0–R3，全程不调模型；触发点 95%、目标 10%；sidecar 版本不匹配自动重建 | 60 轮长会话门禁；`restructure_never_calls_the_model`（结构性，不依赖机器速度）；`recall` 后已有消息字节不变；被删段落仍可 `recall seq a-b` 取回 |
 | **P6**（待定） | 待定 | 内置推理：先做 candle spike（纯 Rust，决定是否需要 C++），再决定 `llama-cpp-2` 可选 feature 与 `agent-full` 产物 | 由 §14 未决项 1 拍板后再立项；**当前默认是 Ollama，P6 不是前置条件** |
 
 每个阶段的测试要求：**同一输入必得同一输出**（确定性部分）、**引用可校验**、
@@ -66,8 +67,8 @@ Language: zh
      实测结论是"能算的字段由程序算、模型只答 `why`/`open_questions`/`conclusion`"，
      不需要按字段分流两个模型；配置里的 `model_fast` 会被拒绝（[config.md](config.md) §11）。
    - 不引入任何新的 Rust 依赖（`loong-http` 已够用），二进制零膨胀；
-   - 用户环境需要 `ollama pull` 一个模型 —— 这是"可选装"的兑现方式，文档写明
-     "未安装 = R 模式，一切仍可用"。
+   - ~~用户环境需要 `ollama pull` 一个模型~~ —— **2026-12-02 作废（ADR-0024）**：
+     摘要改用聊天同一个模型，不再需要第二个模型，也不再需要"装了/没装"这个分支。
 
    **保留的备选**（不在本轮）：
    - `llama-cpp-2` 作为 `local-llm` 可选 feature 内置推理：需 cmake + C/C++（仅 CI 付一次），

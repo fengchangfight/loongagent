@@ -58,10 +58,11 @@ CREATE TABLE atom_entity (
 );
 CREATE INDEX atom_entity_e ON atom_entity(entity_id);
 
-CREATE TABLE summary (               -- L2/L3；L4 不落库（见下）
+CREATE TABLE summary (               -- L1（轮）/ L2 / L3；L4 不落库（见下）
   id            TEXT PRIMARY KEY,
-  level         INTEGER NOT NULL,    -- 2|3
-  scope         TEXT    NOT NULL,    -- episode:<id> | domain:<module>
+  level         INTEGER NOT NULL,    -- 1（轮摘要）| 2 | 3
+  scope         TEXT    NOT NULL,    -- turn:<n> | episode:<id> | domain:<module>
+  turn          INTEGER,             -- level = 1 时是第几轮（§5.6）
   title         TEXT    NOT NULL,
   content       TEXT    NOT NULL,
   status        TEXT    NOT NULL,    -- open|done|blocked|known（由程序算）
@@ -72,6 +73,8 @@ CREATE TABLE summary (               -- L2/L3；L4 不落库（见下）
   superseded_by TEXT,                -- 已定义、尚未被写过（§11.1）
   domain        TEXT,                -- L3 的模块归属，确定性规则（§14 未决项 6）
   tokens        INTEGER NOT NULL,
+  heat          INTEGER NOT NULL DEFAULT 0, -- 被 recall 的次数，每次整理周期清零
+  last_access_seq INTEGER,                  -- 最近一次被 recall 时的最大 seq
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 );
@@ -113,6 +116,12 @@ CREATE INDEX summary_entity_e ON summary_entity(entity_id);
   它是否过期。所以 `ContextExplain.memory_layers` 里 L4 的"条数"是 1（有地图）或 0
   （还没有），**不是** `summary_count(4)`（那恒为 0）。
 - **没有摘要全文索引表**，理由与测量见 §5.3 与 [rollout.md](rollout.md) §14 未决项 4。
+- **`schema_version` 不匹配时自动重建，不拒绝打开**（ADR-0024）。sidecar 是可丢弃缓存
+  （ADR-0003 保证能从 JSONL 重放），让"结构变了"等于"这个会话失忆"是错的默认。
+  重建是 O(日志) 的一次性开销，并写一条 `memory.degraded` 说明重建过。
+- **`heat` / `last_access_seq` 是使用记录，不是打分**：它们只决定 R3 删谁（
+  [flows/context-compaction.md](../design/flows/context-compaction.md) §2），
+  不做重要性预测，也不引入评分模型。
 
 ### 5.3 `atom.text` 存什么（决定索引质量与大小）
 
@@ -196,3 +205,28 @@ char-unigram 派生列（总量约 1.8 倍，且对 `LIKE` 语义无损、无字
 - 别名是**索引，不是记忆**：它不能替代原文，`expand` 仍强制给原文事件。
 - `record` 模式不做富化，因此没有别名，只有 OR 排序这一层。
 - 旧模型输出没有 `aliases` 字段时照样解析（`#[serde(default)]`）。
+
+### 5.6 `level = 1`：轮摘要（2026-12-02）
+
+一轮 = 一条 user 消息及其后续，到给用户的最终回复为止。轮末由聊天模型在回复末尾写一段
+`<memory>` 块（`title` / `did` / `conclusion` / `rejected` / `open` / `clues`），内核剥掉它、
+落成一条 `level = 1` 的 `summary`：
+
+| 字段 | 谁填 |
+|---|---|
+| `title` / `content`（`did`、`conclusion`、`rejected`、`open`） | 模型 |
+| `seq_from` / `seq_to` / `turn` / `created_at` | 程序，从这一轮的事件算 |
+| `files` / `commands` / `tests`（写在 `content` 的固定行里） | 程序，从 `tool.call` / `tool.result` 抽 |
+| `clues`（`content` 尾部 `别名：` 一行） | 程序（用户消息切词）∪ 模型（别名） |
+
+**为什么不采信模型说的文件名。** ADR-0017 §4 实测过：小模型会把"测试通过并已提交"的
+`status` 填成 `open` —— 能算的字段让模型猜就一定会错。所以 `status`、改动了哪些文件、
+跑了什么命令，一律由程序算；模型只写它真的擅长的那部分（结论、被否决的方案、未决问题）。
+
+**模型没写或写坏了怎么办。** 用程序抽的骨架生成一条最小摘要（谁改了哪些文件、跑了什么、
+成败如何），`producer` 标记降级，轮次正常结束。这是兜底，不是一个模式：用户不需要选择，
+也不会因为没选而失去记忆。
+
+**L2 与 L3 从 L1 聚合。** 原先 L2 由后台小模型读 digest 写 synthesis；ADR-0024 之后 L2/L3
+的正文由 L1 机械聚合（区间并集、线索并集、标题取首条），模型写的那半已经在 L1 里了。
+切段判据（§6.3）不变。

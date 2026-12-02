@@ -19,12 +19,15 @@ Language: zh
 
 ### 6.2 L2 的两段式：digest（确定性）与 synthesis（模型）
 
-- **digest（R 模式也有）**：把一个区间的 L1 记录压成结构化事实清单 —— 改动的文件、
-  运行的命令与结果、错误码、状态变化。零模型，纯模板。它已是强索引。
-- **synthesis（仅 S 模式）**：模型读 digest + 少量原文，产出"为什么/结论/被否决方案/
-  下一步"。这是唯一必须模型的地方 —— 而且**只让它产出真的需要理解的那几个字段**
-  （[principles.md](principles.md) §4.4 的字段归属表）。
-- 两者**共存**于同一条 `summary`（`producer` 区分），synthesis 失效时 digest 仍在。
+- **digest（确定性，永远在）**：把一个区间的记录压成结构化事实清单 —— 改动的文件、
+  运行的命令与结果、错误码、状态变化。零模型，纯模板。它已是强索引，也是每轮摘要
+  里 `files`/`commands`/`tests` 三个字段的来源。
+- **轮摘要（模型写，永远在）**：每轮结束时模型在回复末尾写一段 `<memory>` 块
+  （结论、被否决方案、未决问题），内核剥掉它、只存进 sidecar。这是它唯一写摘要的
+  时机 —— 此刻上下文最新、质量最高，而且是**顺手写**，不额外调用、不额外延迟。
+  它不进上下文：原文就在里面，再放一份就是同一段历史算两次账。
+- 两者**共存**于同一条 `summary`（`level = 1`，`producer` 区分），模型那半缺失或写坏时
+  digest 仍在，标 `degraded`，轮次照常结束。
 
 **一条 2026-10-14 修正：`rejected` 由程序算，不再问模型。**
 
@@ -133,41 +136,37 @@ L2 退化成"改了哪些文件、跑了什么、结果如何"的事实清单 �
 `crates/kernel/src/context_engine.rs` 是内核这一侧的把手；`crates/context` 不知道
 会话生命周期。它只做三件事：开 sidecar、在步边界做确定性派生、把语义富化交给线程。
 
-**"开"改变什么。** 前台在每次模型调用前带上 L4 全局地图；压缩不再丢整段 exchange
-（只清理陈旧的工具输出），因为 ADR-0017 的承诺是原文始终可达。关掉即回到 ADR-0006
-的旧行为，这是回滚路径。
+**"开"改变什么。** 前台在每次模型调用前带上 L4 全局地图；整理走抬级阶梯
+（[flows/context-compaction.md](../design/flows/context-compaction.md) §2），不丢原文。
+关掉只有一条路：企业策略把 `enabled` 设成 false，此时回到 ADR-0006 的旧行为。
+默认是开 —— 记忆不是用户要选的模式（ADR-0024）。
 
-**两半工作。** `refresh()` 在关键路径上，只做确定性部分：`sync` 新事件、`digest_pending`
-切段归纳、`digest_domains` 向上归并；当前这一轮看到的地图必须由它现算，晚一步的地图
-会谎报正在发生的事。模型调用不在关键路径上：它在 worker 线程里、在空闲窗口内、
-对着同一个 sidecar 的**第二个 `Store`** 运行。
+**引擎不再调模型。** 原先有一条后台路径（worker 线程 + 空闲窗口 + Ollama 上另一个
+小模型）写 L2 synthesis。它带来三样东西：一条只在有空闲时才工作的记忆、一个用户必须先
+判断"信不信"的模型选择、以及一份和前台压缩决策互不相认的摘要。ADR-0024 把它整条删掉：
+摘要由聊天用的同一个模型在轮末顺手写，引擎只做确定性的 `sync` / `digest_pending` /
+`digest_domains` / `seat_map`，全部在关键路径上，全部零调用。
 
-**为什么是第二个连接，而不是 `Arc<Mutex<Store>>`。** 共享一把锁会让前台等 worker
-正在进行的模型请求，失败只是往下挪了一层。两个连接在 SQLite 的短写事务上排队
-（WAL + `busy_timeout`），永远不等模型请求；模型调用时没有事务打开。
+**因此没有 worker，也没有第二个连接。** 曾经为"前台永不等待模型"设计的双 `Store` +
+`Arc<Mutex<>>` 权衡、前台忙闲信号、空闲窗口粒度，都随模型调用一起消失。剩下的
+`ContextEngine` 只持有打开的 sidecar 和配置。
 
-**线程归谁。** 线程属于引擎，因此属于 `Kernel`，因此属于会话：`Kernel::build` 打开它，
-`session.new` 换掉整个 kernel，drop 引擎就停掉 worker。它不属于 server 或 CLI：两者
-都走同一个工厂（`crates/cli/src/server.rs` 的 `build_kernel`），一次性 CLI 运行根本没有会话生命周期对象，
-而 kernel 测试直接构造引擎；放在任一表层，另一边就会忘记启动或停止。
-
-**前台信号。** 整个 **turn** 算忙：`Kernel::run` 在 `run_inner` 前后置位，worker 在开窗口前
-查一次，`Store::synthesize_window` 在每次模型调用前再查一次，所以新一轮会阻止后台
-开始新工作，也会让进行中的窗口在当前请求后停下（请求在途无法撤回）。前台从不等待
-worker：两个连接、没有共享锁，请求在 Ollama 进程里。一次性 headless 运行没有空闲窗口，
-因此不富化；它的 digest 仍然完整，store 仍可重建。
-
-**更细的窗口**（在工具调用的等待里富化）是等测量证明粗粒度规则浪费了工作之后再做
-的改进，不是把模型移出关键路径的必要条件。
+**归谁。** 引擎属于 `Kernel`，因此属于会话：`Kernel::build` 打开它，`session.new` 换掉
+整个 kernel。它不属于 server 或 CLI —— 两者都走同一个工厂
+（`crates/cli/src/server.rs` 的 `build_kernel`），放在任一表层另一边就会忘记打开。
 
 ---
 
-## 9. 事件种类（**尚未落地**）
+## 9. 事件种类
 
-后台工作与摘要变更都必须是**可见事件**，否则 ADR-0006 的"没有隐藏的注入"就破了。
-拟新增四类（`crates/schema/protocol.toml` → `scripts/gen-schema.py` 生成）：
+摘要与整理都必须是**可见事件**，否则 ADR-0006 的"没有隐藏的注入"就破了。
+（`crates/schema/protocol.toml` → `scripts/gen-schema.py` 生成。）
 
-> **实现状态（2026-10-14）：这四类事件目前一个都没有。** `protocol.toml` 里没有
+> **实现状态（2026-12-02）：`memory.*` 事件随 ADR-0024 一起落地 —— `memory.turn_summarized`、
+> `memory.restructured`、`memory.forgotten`、`memory.recalled`、`memory.degraded`。**
+> 更早那版计划里的 `memory.summary.updated` / `memory.superseded` / `memory.worker.state`
+> 不再实现：轮摘要取代了"摘要会被更新"，抬级从不覆盖历史行所以没有"被取代"，
+> worker 已经不存在。 `protocol.toml` 里没有
 > `memory.*` 事件，引擎也从不写日志 —— 它只读会话日志、只写自己的 sidecar。
 > 现状是：水位在 `meta` 表、摘要在 `summary` 表、worker 统计在进程内的
 > `ContextExplain.memory_worker`，**都不是事件**。所以"摘要变更可审计、水位不是
@@ -177,12 +176,13 @@ worker：两个连接、没有共享锁，请求在 Ollama 进程里。一次性
 
 | 事件 | 字段（要点） | 为什么必须是事件 |
 |---|---|---|
-| `memory.l1.materialized` | `seq_from`, `seq_to`, `atoms`, `entities`, `tokens` | 让"哪些事件已被索引"可审计、可续跑；水位不是暗状态 |
-| `memory.summary.updated` | `id`, `level`, `scope`, `producer`, `model`, `tokens`, `citations` | 摘要进入了前台上下文，它出现在日志里才算可解释 |
-| `memory.superseded` | `id`, `by`, `reason` | 结论被取代是**历史事实**，不能静默覆盖（[principles.md](principles.md) §4.1） |
-| `memory.worker.state` | `state`(idle/working/deferred), `pending`, `watermark`, `model_calls` | 后台花了多少、为什么停，是可查询的账 |
+| `memory.turn_summarized` | `id`, `seq_from`, `seq_to`, `tokens`, `degraded` | 这一轮的摘要存在，而且指向这个区间；`degraded` 说明模型那半缺失 |
+| `memory.restructured` | `from_percent`, `to_percent`, `rung`, `lifted`, `merged`, `forgotten` | 上下文为什么突然变小了、走了哪几格、有没有走到头 |
+| `memory.forgotten` | `id`, `seq_from`, `seq_to`, `reason` | 一段摘要从上下文消失是**历史事实**，不能静默（[principles.md](principles.md) §4.1）|
+| `memory.recalled` | `id`, `heat` | 哪段记忆被用过、几次；`heat` 决定删谁 |
+| `memory.degraded` | `reason` | 模型没写摘要 / 整理走到头 / sidecar 重建过，都必须说出来 |
 
-约定：这四类都 `ignorable = false`（核心事件）—— 一个读不懂摘要事件的读者，
+约定：这几类都 `ignorable = false`（核心事件）—— 一个读不懂摘要事件的读者，
 不该假装自己理解了这次会话的上下文是怎么被组织的。摘要**正文**不进事件，
 只进 `summary` 表：日志是真相，但真相是"摘要存在且指向这些区间"，不是摘要文本
 （全文进日志会让日志体积翻倍，而它对重建没有增量价值）。

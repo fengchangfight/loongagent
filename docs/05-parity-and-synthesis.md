@@ -42,7 +42,7 @@ rows below are what "not losing" means concretely.
 
 | CC feature | Our status | Where | Next |
 |---|---|---|---|
-| Auto-compaction: **clear old tool outputs first, then summarize**; keep newest ~20k verbatim | ⚠️ | ADR-0006 §4 + ADR-0017. R 模式 = 清工具输出后丢最老交换（2026-10-08 实现）；S 模式（分层引擎开启）= **不丢任何交换**，只清工具输出，摘要由 L2/L3 承担 | 还需真实长会话上验证 `recall` 能否一次收敛（ADR-0017 验证 ⑤） |
+| Auto-compaction: **clear old tool outputs first, then summarize**; keep newest ~20k verbatim | ⚠️ | ADR-0006 §4 + ADR-0017 + ADR-0024. 引擎常态开启：清工具输出 → 老轮换成它自己写的摘要行 → 合并相邻段 → 删最冷的段；**不丢任何原文**。逐字保留默认 3 轮，整理触发点 95%、目标 10% | 待 60 轮长会话门禁证明整理后能落回 10% 且第一轮的文件名仍可 `recall` |
 | `/compact <focus>`, partial summarization, `/rewind` (summarize from/up to here) | ⚠️ | ADR-0015 + T-12 give the substrate | define the command surface |
 | `/context` — what occupies the window | ✅ | ADR-0006 (ledger)；TUI **F2 面板**已渲染账本分类 + 记忆状态（2026-10-14） | CLI 只有 `loong context status`；`/context` 与 `context explain` 仍未定义 |
 | **Prompt-cache hit rate** in usage | ⚠️ | the request prefix is append-only inside a turn (`Kernel::seat_map`, 2026-10-28; test `the_request_prefix_is_append_only_within_a_turn`); provider-side cache accounting is not measured live yet | measure `cache_hit_tokens / tokens_in` on a real k3 session |

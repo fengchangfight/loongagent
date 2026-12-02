@@ -9,98 +9,59 @@ Language: zh
 
 ## 11. 配置（已接线部分 + 仍在草案部分）
 
-**owner 决定（2026-10-13）：小模型后端先用本机 Ollama。** 默认模型已按 2026-10-14 的
-忠实度重测改为 `qwen2.5:7b-instruct`（见 [rollout.md](rollout.md) §14 未决项 2）。
-**真正被解析的键**（`crates/config/src/layer.rs`，2026-10-14 核对）：只有下面这些。
-`RawContextEngine` / `RawSummarizer` 都是 `deny_unknown_fields`，所以写了未列出的键会
-**报错**，不会被静默忽略 —— 早期草案里的键照抄进配置会直接启动失败。
+**没有摘要模型可配了。** ADR-0024 删掉了独立的摘要后端（Ollama 小模型、`[summarizer]`
+整段、`mode` 键）：摘要由聊天用的同一个模型在轮末顺手写，因此不需要第二个模型、
+不需要第二个端点、也不需要用户先判断"信不信本地小模型"。曾经为此写的那些坑
+（`/v1` 忽略 `think:false`、`num_predict` 截断、0.6B 只会复述）随之失效 ——
+它们还是好记录，但已不属于配置面。
+
+**真正被解析的键**（`crates/config/src/layer.rs`）：只有下面这些。`RawContextEngine`
+是 `deny_unknown_fields`，所以写了未列出的键会**报错**，不会被静默忽略 ——
+旧的 `mode = "record"` 或 `[summarizer]` 段照抄进来会直接启动失败，报错信息指向本节。
 
 ```toml
 [context_engine]
-enabled = true                 # narrow-only。关掉 = 改造前的行为
-mode    = "semantic"           # record | semantic
-episode_events = 32            # ← 被解析，但**当前无人读取**（切段仍用常量，§6.3）
-l4_max_tokens = 400            # ← 被解析，但**当前无人读取**（L4 上限仍是常量，§7.1）
-
-[summarizer]                   # 仅 mode = "semantic" 时被读取
-enabled   = true               # narrow-only 开关：企业层可置 false，用户层不能放宽
-kind      = "ollama"           # ollama（原生 /api/chat）| off
-base_url  = "http://127.0.0.1:11434"   # 仓库层不得设置（ADR-0008）
-model     = "qwen2.5:7b-instruct"      # synthesis 的语义字段（默认模型，§14 未决项 2）
-window_calls = 4               # 每个空闲窗口最多几次归纳（narrow-only，取最小）
-window_tokens = 6000           # 每个空闲窗口最多多少 token（估算；narrow-only，取最小）
+enabled = true                    # narrow-only。唯一开关；false = 整个引擎不打开
+restructure_at_percent = 95       # narrow-only，取最小。窗口的 95% 触发整理
+restructure_target_percent = 10   # narrow-only，取最小。整理一次要打到窗口的 10% 以下
+keep_verbatim_turns = 3           # narrow-only，取最小。抬级后逐字保留几轮（当前轮不计）
+episode_events = 32               # ← 被解析，但**当前无人读取**（切段仍用常量，§6.3）
+l4_max_tokens = 400               # ← 被解析，但**当前无人读取**（L4 上限仍是常量，§7.1）
 ```
 
-**仍在草案、尚未接线的键**（写进配置会 `unknown field` 报错）：`store`、
-`episode_gap_secs`、`domain_rollup_episodes`、`recall_limit`、`recall_max_tokens`、
-`summarizer.model_fast`、`summarizer.think`、`summarizer.timeout_ms`、
-`summarizer.on_error`。它们描述的行为目前是写死的：`think = false` 与 60 s 超时在
-`OllamaSummarizer` 里，失败一律 degrade 到 digest，存储只有 sidecar 一种，recall 上限是
-`RECALL_MAX_CHARS = 4800`（常量），domain rollup 阈值是 `DOMAIN_ROLLUP_EPISODES = 3`
-（常量）。这些都列在 [status.md](status.md) §11.1。
+三个百分比/轮数都是 ADR-0008 的 narrow-only 键，**取最小值**：企业层可以更早触发、
+压得更狠、保留更少逐字历史（省钱、减少外发），用户层不能放宽。
 
-`window_calls` / `window_tokens` 是**每个空闲窗口**的硬预算（[principles.md](principles.md) §4.6），不是"每个步边界"，
-并且是 ADR-0008 的 narrow-only 键、**取最小值**：更高层可以把后台的花费压小，更低层
-不能把它放大。窗口用尽即休眠，下个窗口继续；一次失败计入调用预算，且（对同一个模型）
-不再重问该段。
+**缺省即开**：没有任何一层说过 `context_engine.enabled`，引擎就是开的。写成 `false`
+只有一个含义 —— 这个部署不允许把对话送进任何摘要流程（ADR-0008 的合规手段）。
 
-**缺省即关**：没有任何一层说过 `context_engine.enabled`，就按改造前的行为走。
+**仍要显式设 `budget_tokens` 时才生效**：它是企业的绝对上限，只收紧触发点，不替代
+窗口的 95%。不设时窗口自己决定。
 
-**怎么开启（不用手写文件）**：`loongagent local semantic on [模型]` 会把上面这些键写进
-`~/.loongagent/local.toml`（只对 `loongagent tui --local` 生效）；`local semantic off`
-关掉，`local semantic` 看当前状态与模型是否已 `ollama pull`。手写本节只用于受管模式
-（`~/.loongagent/profile.toml`）或按仓库收紧。
-
-**为什么默认是 `kind = "ollama"`（原生协议）而不是 `openai` 兼容端点** —— 本机实测：
-`/v1/chat/completions` 会**忽略 `think:false`**，把推理过程塞进 `reasoning` 字段并计入
-`completion_tokens`，一次 200 token 的预算全被推理链吃掉，`content` 只剩半句话。
-原生 `/api/chat` 带 `"think": false` 时格式正确、无推理开销。这是必须记在配置文档里的坑，
-否则"为什么摘要都是半截的"会变成一个查不出来源的问题。
-（`providers` 现有的 `OpenAiCompat` 因此**不适合**直接当摘要后端 —— 它没有 `think` 开关。）
-
-**答案预算 `num_predict` 是另一处"半截答案"**（2026-10-14 修，`OllamaSummarizer::new`）：
-预算是 400 token 时，345 次归纳里 **92 次**被截断 —— `content` 停在 JSON 字符串中间，报
-`EOF while parsing a string`，整段答案作废、退回 digest。截断位置和提示词大小无关
-（38 字符的 digest 与 9290 字符的都在 ~1850 列被切），说明卡的是**输出预算**，不是
-上下文窗口。现在默认 1024；真再被截断时 `done_reason="length"` 会写进原因
-（`… eval_count=N; raise num_predict`），而不是让人去猜一句 `EOF`。
-
-窄化规则（ADR-0008）：企业层可以**强制** `enabled=false`、`mode="record"`、
-指定 `summarizer.kind` 与可用模型；用户层不能放宽。`window_calls`/`window_tokens`
-同为 narrow-only，取最小值。
-
-CLI/TUI 面（**2026-10-14 的实际情况**）：
+CLI/TUI 面：
 
 ```
-loongagent local semantic                 # 已实现：看开/关、provider、模型、端点、是否已 pull
-loongagent local semantic on [模型]        # 已实现：打开语义模式并选摘要模型（写 local.toml）
-loongagent local semantic on --record      # 已实现：只做确定性派生，不调用模型
-loongagent local semantic off              # 已实现：关闭
+loongagent local memory            # 已实现：只读。水位、各层条数、摘要脊行数、是否降级
+loongagent local semantic …        # 已删除：报错并指向 local memory
 loong context status               # 已实现：水位、实体、各层条数、producer 分布
 loong context verify               # 已实现：引用完整性校验（§4.1）
 loong context rebuild              # 已实现：丢弃并重建派生库
 F2 面板                            # 已实现：账本分类 + 记忆状态（见 §11.1）
-
-loong context build [--all]        # **草案，未实现**
-loong context explain              # **草案，未实现**（L4 全文只出现在请求里）
-/context                            # **草案，未实现**（TUI 用 F2）
 ```
 
-`local semantic` 写在 `~/.loongagent/local.toml`（`local add` 的同一个文件），因此只对
-`loongagent tui --local` 生效；它用与 `local add` 相同的"文本手术"而不是重新序列化，
-文件里的注释和其他键不会被抹掉。摘要 provider 目前只有 `ollama` —— 见 [rollout.md](rollout.md) §14 未决项 1 的
-实测（OpenAI 兼容的 `/v1` 忽略 `think:false`），写别的 provider 会被具名拒绝。
+`local memory` 不接受参数：没有"打开/关闭"，也没有模型可选。它读的是
+`ContextEngine::memory_status()`，与 F2 面板同一个来源。
 
-（`loong context status` 里的 L4 计数一度用 `summary_count(4)`，那恒为 0；已改为与
-`memory_layers` 同一口径 —— L4 不是存储的行，见 [data-model.md](data-model.md) §5.2。）
+`ContextExplain` 的字段（**2026-12-02 改**）：删掉 `memory_mode` 与 `memory_summarizer`
+（"模式"这个词已经没有指称对象），保留 `memory_degraded`（降级原因，空=健康）、
+`memory_layers[]`（L1–L4 的条数与 token；L4 是"有地图=1 / 还没有=0"），新增
+`memory_ridge_lines`（摘要脊行数）与 `memory_verbatim_turns`（逐字层轮数）。
+`memory_worker` 随 worker 一起删除。TUI 在 F2 面板渲染它们，并在降级时于状态栏常驻
+`mem ⚠ degraded`。前台"为什么这句话在这里"的能力保持。
 
-`ContextExplain` 增加（**已实现，2026-10-14**）：`memory_mode`（引擎关时为空，否则
-`record`/`semantic`；"开/关"只认它，不认账本里有没有 `cognitive_map`）、
-`memory_summarizer`、`memory_degraded`（降级原因，空=健康）、
-`memory_layers[]`（L1–L4 的条数与 token；L4 是"有地图=1 / 还没有=0"）、
-`memory_worker`（state / windows / model_calls / enriched / failed / pending /
-deferrals / last_error）。前台"为什么这句话在这里"的能力保持。
-TUI 在 F2 面板渲染它们，并在降级时于状态栏常驻 `mem ⚠ degraded`。
+`rebuild` / `verify` 仍在，因为它们兑现的是"不丢原文"，不是可选装饰：sidecar 结构一变
+（版本不匹配）就自动重建，而不是让会话失忆 —— 一次 O(日志) 的代价换回记忆，
+并写 `memory.degraded` 说明重建过。
 
 ---
 

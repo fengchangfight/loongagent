@@ -58,7 +58,15 @@ outside a typed, visible, token-counted ledger entry.**
    - **Revised by [ADR-0017](0017-layered-context.md) (Proposed, 2026-10-14)**:
      with the layered memory enabled, the second half — dropping the oldest whole
      exchanges — is **disabled**; the original stays in the log and `recall` brings
-     it back. With the engine off this section stands exactly as written, and that
+     it back.
+   - **Further revised by [ADR-0024](0024-memory-always-on.md) (2026-12-02)**: with
+     the engine on, the compaction action becomes a **ladder R0–R3 in which no step
+     calls a model** — clear stale tool output, then lift the oldest whole turn into
+     the summary line that turn already wrote when it ended, then merge two adjacent
+     segments, then forget the coldest segment. A turn still in flight is never
+     lifted. Trigger and target are the model window's 95% and 10%, not a quarter
+     of it. With the engine off this section stands exactly as written, and the
+     only way to get the engine off is an org-level `enabled = false` — that
      equivalence is a control test rather than a promise.
 5. **Retrieval is a kernel service that writes through the ledger.** The
    layered pipeline (grep/symbols → token-budgeted repo map → explore

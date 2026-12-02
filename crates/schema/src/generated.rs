@@ -303,15 +303,18 @@ pub struct ContextExplain {
     pub entries: Vec<ContextEntry>,
     /// totals per category, largest first
     pub categories: Vec<ContextCategory>,
-    /// empty when the layered memory is off; record | semantic when it is on. This is the honest on/off answer: a new semantic session has no cognitive-map entry yet, so its absence cannot mean 'off'
-    pub memory_mode: String,
-    /// the local model that fills semantic fields, or none; empty in record mode
-    pub memory_summarizer: String,
     /// why the memory is degraded, empty when it is not (ADR-0017 §11.1)
     pub memory_degraded: String,
     /// one entry per layer: how many memories and what carrying them costs
     pub memory_layers: Vec<ContextLayer>,
-    pub memory_worker: ContextWorker,
+    /// the fill percent that starts a restructure; 0 when the memory is off. This is the honest on/off answer: a new session has no cognitive-map entry yet, so its absence cannot mean 'off'
+    pub memory_restructure_at_percent: u64,
+    /// the fill percent a restructure lowers the session to
+    pub memory_restructure_target_percent: u64,
+    /// how many turn summaries the ridge holds (L1)
+    pub memory_ridge_lines: u64,
+    /// how many recent turns are kept word for word before the ridge takes them
+    pub memory_verbatim_turns: u64,
 }
 
 /// One layer of the derived memory (ADR-0017 §10).
@@ -324,27 +327,6 @@ pub struct ContextLayer {
     pub count: u64,
     /// what this layer costs; the retrieval layer is not carried, so it is 0
     pub tokens: u64,
-}
-
-/// What the background enrichment worker has done (ADR-0017 §4.6, §10). Every field is a counter the worker keeps or a count read from the store; the state is never inferred from whether a map exists yet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextWorker {
-    /// off | idle | active | deferred | stopped
-    pub state: String,
-    /// idle windows entered
-    pub windows: u64,
-    /// requests sent, successful or not
-    pub model_calls: u64,
-    /// episodes a model added semantic fields to
-    pub enriched: u64,
-    /// requests that failed; each degraded exactly its own episode
-    pub failed: u64,
-    /// episodes still lacking semantic fields
-    pub pending: u64,
-    /// windows skipped because a turn was running
-    pub deferrals: u64,
-    /// the most recent enrichment failure, empty when there has been none
-    pub last_error: String,
 }
 
 /// Token total for one category of context.

@@ -114,7 +114,7 @@ L2–L4 是它的**递归归纳**。这样 L4/L3/L2/L1 是四层，底座独立�
 | 0003 JSONL 真相 + SQLite 派生 | **加强**：新增的是一套派生记忆，仍然可丢弃重建 |
 | 0004 微内核、固定核心 | 引擎放**独立 crate**（拟 `crates/context`），内核只调用其只读接口；摘要不进入内核的决策逻辑 |
 | 0006 上下文引擎 / 账本 | **修订 [principles.md](principles.md) §4**（压缩顺序与可逆性）；新增 `Category::CognitiveMap` 与 `Ledger::replace` |
-| 0008 配置分层 | 新增 `[context_engine]` 与 `[summarizer]`：全局开关是 narrow-only |
+| 0008 配置分层 | 新增 `[context_engine]`：全局开关 narrow-only，水位数字 free-override（`[summarizer]` 已被 ADR-0024 删除） |
 | 0013 Rust 单二进制 | 小模型后端必须可选；默认构建不引入 C/C++ 工具链与网络下载 |
 | 0015 两层树 | 引擎按会话内事件树工作；跨会话复用（T-10 知识而非会话）是**后续扩展**，见 [rollout.md](rollout.md) §12 |
 | 0014 会话导出/导入 | 派生记忆不进 bundle（只导出 JSONL）；导入后按需重建，重建是纯派生操作。这正好检验"可丢弃可重建"这条硬要求 |

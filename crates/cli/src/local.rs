@@ -10,13 +10,12 @@
 use super::*;
 
 use crate::config_cmd::resolve_reference;
-use crate::server::{DEFAULT_SUMMARIZER_MODEL, DEFAULT_SUMMARIZER_URL};
 
 /// Purpose: Dispatch the `local` subcommands, always resolving the local file whichever mode the caller typed.
-/// Serves: `loongagent local [list|add|delete|edit|check|ping|semantic]`.
+/// Serves: `loongagent local [list|add|delete|edit|check|ping|memory]`.
 /// Design: `docs/design/config-routing.md` §1 and §3.
 /// Up: `main.rs`'s `local` arm; no other caller.
-/// Down: `local_list`, `configure_local`, `local_delete`, `local_edit`, `local_check`, `local_ping` and `local_semantic`.
+/// Down: `local_list`, `configure_local`, `local_delete`, `local_edit`, `local_check`, `local_ping` and `local_memory`.
 /// Verify: `cargo test -p loongagent --test local_mode`.
 /// The local first run: get a key, prove it, and write the two files that make the
 /// next run uneventful.
@@ -48,9 +47,6 @@ pub(crate) fn local(mut args: Args) -> Result<(), String> {
     let words: Vec<String> = args.positional.clone();
     let sub = words.first().map(String::as_str).unwrap_or("");
     let rest = words.get(1).map(String::as_str);
-    // Everything after the subcommand, for the one whose arguments are not a single
-    // word (`local semantic on <model>`).
-    let tail: Vec<String> = words.iter().skip(1).cloned().collect();
     let path = loong_config::local_profile_path();
 
     match sub {
@@ -73,14 +69,17 @@ pub(crate) fn local(mut args: Args) -> Result<(), String> {
             let (settings, _) = args.settings_with_pack()?;
             local_ping(&settings, rest)
         }
-        // The layered memory's switch (ADR-0017). Here rather than at top level
-        // because it writes `local.toml` — the same file `local add/edit` own, and
-        // the only place a *summariser endpoint* may be chosen (a repository is
-        // refused it, ADR-0008).
-        "semantic" | "memory" => local_semantic(&args, &path, &tail),
+        // Read only: the layered memory has no switch left to flip, only a water
+        // level to print. `semantic` is kept as a one-version alias so muscle memory
+        // is not met with "unknown subcommand", but it says what it is now.
+        "memory" => local_memory(&args, &path),
+        "semantic" => {
+            eprintln!("`local semantic` 已改名为 `local memory`：记忆没有模式要选了（ADR-0024）。");
+            local_memory(&args, &path)
+        }
         other => Err(format!(
             "unknown local subcommand {other:?} — `loongagent local` lists what is \
-             configured; `local add|delete|edit|semantic` change it"
+             configured; `local add|delete|edit` change it"
         )),
     }
 }
@@ -118,7 +117,7 @@ pub(crate) fn session_needs_a_model(
         .to_string())
 }
 
-/// Purpose: Show what this install will actually run: the semantic switch, the models in slot order, and where the file is.
+/// Purpose: Show what this install will actually run: whether memory is on, the models in slot order, and where the file is.
 /// Serves: `loongagent local`.
 /// Design: `docs/design/config-routing.md` §3.
 /// Up: `local`; no other caller.
@@ -128,18 +127,12 @@ pub(crate) fn session_needs_a_model(
 fn local_list(args: &Args, path: &Path) -> Result<(), String> {
     let (settings, _) = args.settings_with_pack()?;
     println!("{}", path.display());
-    // Say whether the layered memory is on before anything else about models: it is a
-    // setting nobody should have to learn by editing this file, and it is independent
-    // of how many chat models are configured.
-    match settings.context_engine() {
-        Some(engine) if engine.mode == "semantic" && engine.summarizer != "off" => println!(
-            "分层记忆：on（摘要模型 {}）— `local semantic` 看详情",
-            engine
-                .summarizer_model
-                .as_deref()
-                .unwrap_or(DEFAULT_SUMMARIZER_MODEL)
-        ),
-        _ => println!("分层记忆：off — `local semantic on` 打开"),
+    // The memory is on unless a layer turned it off, and it never calls a model, so
+    // saying so takes one line — `local memory` prints the water level behind it.
+    if settings.context_engine().enabled {
+        println!("分层记忆：on（不调用模型）— `local memory` 看水位");
+    } else {
+        println!("分层记忆：off（被某一层关掉了）— `local memory` 看是哪层");
     }
     if settings.models.is_empty() {
         println!();
@@ -169,427 +162,45 @@ fn local_list(args: &Args, path: &Path) -> Result<(), String> {
     println!();
     println!("  进入会话：loongagent tui");
     println!("  加 / 删 / 改：local add [服务商] · local delete <序号|名字|服务商> · local edit");
-    println!("  分层记忆：local semantic [on [模型] | off]");
+    println!("  分层记忆：local memory（只看，水位写在 local.toml 里）");
     Ok(())
 }
 
-/// Purpose: The layered memory's switch: status, on with a summariser choice, or off.
-/// Serves: `loongagent local semantic [status|on|off]` (ADR-0017).
-/// Design: `docs/design/surfaces.md` §2; `docs/design/context-ledger.md` §4.
+/// Purpose: Say what the layered memory will do in a session here: it is always on, so the answer is the water level.
+/// Serves: `loongagent local memory`.
+/// Design: `docs/design/context-ledger.md` §4; `docs/context/config.md`.
 /// Up: `local`; no other caller.
-/// Down: `semantic_status`, `semantic_on` and `write_semantic_config`.
+/// Down: `Args::settings_with_pack` and `Profile::context_engine`.
 /// Verify: `cargo test -p loongagent --test local_mode`.
-/// The layered memory's local switch: `loongagent local semantic [status|on|off]`.
+/// `loongagent local memory` — read only, because there is nothing to switch.
 ///
-/// One command, because the two questions a person actually has are "is it on?" and
-/// "which model does it use?" — and ADR-0017 makes both settings, not code. It writes
-/// the same file `local add` writes, with the same text-surgery rule: the comments in
-/// `local.toml` are that file's only documentation, so nothing is re-serialized.
-fn local_semantic(args: &Args, path: &Path, words: &[String]) -> Result<(), String> {
-    let sub = words.first().map(String::as_str).unwrap_or("");
-    let model = words.get(1).map(String::as_str);
-    match sub {
-        "" | "status" | "show" => semantic_status(args, path),
-        "on" | "enable" => semantic_on(args, path, model),
-        "off" | "disable" => {
-            write_semantic_config(path, &SemanticWrite::Off)?;
-            println!("semantic   off — 只剩确定性检索层（原文仍然可检索、可 rebuild）");
-            println!("  {}", path.display());
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown `local semantic` subcommand {other:?}\n\
-             usage:\n\
-             \x20 loongagent local semantic                      看当前状态\n\
-             \x20 loongagent local semantic on [provider/]<model>  打开，选摘要模型\n\
-             \x20 loongagent local semantic on --record           只做确定性派生\n\
-             \x20 loongagent local semantic off                  关闭"
-        )),
-    }
-}
-
-/// Purpose: The three states `local semantic` writes, which are not the same setting: off, record-only, semantic.
-/// Serves: `local_semantic`, `semantic_on` and `write_semantic_config`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `local_semantic` and `semantic_on` build it; `write_semantic_config` consumes it.
-/// Down: no further call; it is data.
-/// Verify: `cargo test -p loongagent`.
-/// What `local semantic` writes. `Off` and `Record` are different states: one is the
-/// old compaction path, the other is the full retrieval layer with no model.
-enum SemanticWrite {
-    Off,
-    Record,
-    Semantic {
-        base_url: String,
-        model: String,
-        window_calls: usize,
-        window_tokens: u64,
-    },
-}
-
-/// Purpose: Say whether the engine is on and whether the chosen model is actually installed, which are different facts.
-/// Serves: `loongagent local semantic`.
-/// Design: `docs/design/context-ledger.md` §4 and §7.
-/// Up: `local_semantic`; no other caller.
-/// Down: `Args::settings_with_pack`, `Profile::context_engine` and `ollama_models`.
-/// Verify: `cargo test -p loongagent`.
-/// `loongagent local semantic` — what is configured, and whether the model is actually
-/// installed. "Configured" and "working" are different facts and the gap between them
-/// is exactly what a person is asking about.
-fn semantic_status(args: &Args, path: &Path) -> Result<(), String> {
+/// The memory used to have modes and a summariser to choose. Now it is deterministic:
+/// it costs no model call, it cannot be half-on, and the only thing a person can
+/// usefully decide is where the water level sits — which is a number in `local.toml`,
+/// printed here rather than edited through a subcommand.
+fn local_memory(args: &Args, path: &Path) -> Result<(), String> {
     let (settings, _) = args.settings_with_pack()?;
     println!("{}", path.display());
     println!();
     let engine = settings.context_engine();
-    match &engine {
-        Some(engine) if engine.mode == "semantic" && engine.summarizer != "off" => {
-            let model = engine
-                .summarizer_model
-                .as_deref()
-                .unwrap_or(DEFAULT_SUMMARIZER_MODEL);
-            let base = engine
-                .summarizer_base_url
-                .as_deref()
-                .unwrap_or(DEFAULT_SUMMARIZER_URL);
-            println!("  semantic   on");
-            println!("  mode       semantic");
-            println!("  provider   {}", engine.summarizer);
-            println!("  model      {model}");
-            println!("  base_url   {base}");
-            println!(
-                "  window     {} calls / {} tokens",
-                engine
-                    .summarizer_window_calls
-                    .unwrap_or(loong_kernel::context_engine::DEFAULT_WINDOW_CALLS),
-                engine
-                    .summarizer_window_tokens
-                    .unwrap_or(loong_kernel::context_engine::DEFAULT_WINDOW_TOKENS),
-            );
-            match ollama_models(base) {
-                Ok(models) if models.iter().any(|m| m == model) => {
-                    println!("  installed  yes")
-                }
-                Ok(models) if models.is_empty() => {
-                    println!("  installed  no — {base} 上一个模型都没有；先 `ollama pull {model}`")
-                }
-                Ok(_) => println!("  installed  no — 先 `ollama pull {model}`"),
-                Err(e) => println!("  installed  unknown — {e}"),
-            }
-        }
-        Some(engine) => {
-            println!("  semantic   record — 确定性派生，不调用模型");
-            println!("  mode       {}", engine.mode);
-        }
-        None => {
-            println!("  semantic   off");
-            println!();
-            println!("  打开：loongagent local semantic on");
-        }
+    if engine.enabled {
+        println!("  分层记忆   on（不调用模型）");
+        println!("  整理水位   {}%", engine.restructure_at_percent);
+        println!("  压到       {}%", engine.restructure_target_percent);
+        println!("  逐字轮数   {}", engine.keep_verbatim_turns);
+        println!();
+        println!(
+            "  改：在 {} 的 [context_engine] 里写 restructure_at_percent / \
+             restructure_target_percent / keep_verbatim_turns",
+            path.display()
+        );
+    } else {
+        println!("  分层记忆   off（有一层把它关了）");
+        println!();
+        println!("  找出是哪一层：loongagent config explain context_engine.enabled");
     }
     println!("  生效范围：loongagent tui（默认 local）");
     Ok(())
-}
-
-/// Purpose: Pick and write a summariser, then read the file back through the same resolver a session uses.
-/// Serves: `loongagent local semantic on [provider/]<model>`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `local_semantic`; no other caller.
-/// Down: `parse_summarizer_selector`, `summarizer_base_url`, `ollama_models`, `choose_model`, `write_semantic_config` and `Args::settings_with_pack`.
-/// Verify: `cargo test -p loongagent`.
-/// `loongagent local semantic on [provider/]<model>`.
-fn semantic_on(args: &Args, path: &Path, model_arg: Option<&str>) -> Result<(), String> {
-    if args.record {
-        write_semantic_config(path, &SemanticWrite::Record)?;
-        println!("semantic   record — 只做确定性派生，不调用模型");
-        println!("  {}", path.display());
-        return Ok(());
-    }
-    // The provider is checked before anything is written: a name the summariser cannot
-    // speak must fail here, not at the first episode.
-    let (provider, wanted) = parse_summarizer_selector(model_arg)?;
-    let base_url = summarizer_base_url(args.summarizer_base_url.as_deref());
-    let installed = ollama_models(&base_url).unwrap_or_default();
-    let existing = existing_summarizer_model(path);
-    let model = match wanted {
-        Some(model) => model,
-        None => choose_model(&installed, existing.as_deref())?,
-    };
-    if !installed.is_empty() && !installed.iter().any(|m| m == &model) {
-        eprintln!(
-            "[semantic] 注意：{base_url} 上没有 {model}；先 `ollama pull {model}`，\
-             否则每一段都会退回 digest（会在 F2 与 context status 里显示为 degraded）"
-        );
-    }
-    write_semantic_config(
-        path,
-        &SemanticWrite::Semantic {
-            base_url: base_url.clone(),
-            model: model.clone(),
-            window_calls: loong_kernel::context_engine::DEFAULT_WINDOW_CALLS,
-            window_tokens: loong_kernel::context_engine::DEFAULT_WINDOW_TOKENS,
-        },
-    )?;
-    println!("semantic   on");
-    println!("  provider   {provider}");
-    println!("  model      {model}");
-    println!("  base_url   {base_url}");
-    println!("  {}", path.display());
-    // Read back through the same resolver a session uses: a file that does not load,
-    // or that a higher layer overrules, must be reported now rather than discovered as
-    // an engine that silently stayed off.
-    let (resolved, _) = args.settings_with_pack()?;
-    match resolved.context_engine() {
-        Some(engine) if engine.mode == "semantic" && engine.summarizer != "off" => {}
-        _ => {
-            return Err(format!(
-                "{} 已写入，但用同一套分层解析出来语义引擎仍然是关的 — \
-                 检查更高优先级的一层是否把它强制关掉了",
-                path.display()
-            ))
-        }
-    }
-    println!();
-    println!("  生效范围：loongagent tui（默认 local；--centered 走控制面）");
-    Ok(())
-}
-
-/// Purpose: Read `[provider/]model`, refusing a provider the summariser cannot speak and saying why.
-/// Serves: `semantic_on`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `semantic_on`; the `local.rs` tests.
-/// Down: no further call; it splits the selector.
-/// Verify: `cargo test -p loongagent`.
-/// `[provider/]model` -> `("ollama", Some(model))`.
-///
-/// Only one provider exists, and that is a fact about the design rather than a stage
-/// of implementation: the summariser speaks Ollama's native `/api/chat` because the
-/// OpenAI-compatible shim was **measured** to ignore `think:false` and spend the whole
-/// budget on a reasoning trace. Saying so beats accepting `deepseek/…` and quietly
-/// doing nothing.
-fn parse_summarizer_selector(
-    selector: Option<&str>,
-) -> Result<(&'static str, Option<String>), String> {
-    let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(("ollama", None));
-    };
-    match selector.split_once('/') {
-        Some((provider, _)) if provider != "ollama" => Err(format!(
-            "摘要后端目前只有 ollama（本机），不能选 {provider:?}：它走 Ollama 原生 /api/chat，\
-             而 OpenAI 兼容的 /v1 实测会忽略 think:false、把预算花在推理链上。\
-             用 `loongagent local semantic on ollama/<模型>`，或直接写模型名"
-        )),
-        Some((_, model)) if model.trim().is_empty() => {
-            Err("`ollama/` 后面要跟模型名，例如 ollama/qwen2.5:7b-instruct".to_string())
-        }
-        Some((_, model)) => Ok(("ollama", Some(model.trim().to_string()))),
-        None => Ok(("ollama", Some(selector.to_string()))),
-    }
-}
-
-/// Purpose: The model to use when none was named: the configured one, the measured default, or the only installed one.
-/// Serves: `semantic_on`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `semantic_on`; the `local.rs` tests.
-/// Down: no further call; it compares names.
-/// Verify: `cargo test -p loongagent`.
-/// Which model to use when nobody named one: the one already configured, else the
-/// measured default, else the only installed one. With several installed and none of
-/// those, it **refuses and lists them** — guessing between 0.6B and 7B is a quality
-/// decision, and the faithfulness measurements in the design note are the reason it is
-/// not the tool's to make.
-fn choose_model(installed: &[String], existing: Option<&str>) -> Result<String, String> {
-    if let Some(existing) = existing {
-        if installed.is_empty() || installed.iter().any(|m| m == existing) {
-            return Ok(existing.to_string());
-        }
-    }
-    if installed.iter().any(|m| m == DEFAULT_SUMMARIZER_MODEL) {
-        return Ok(DEFAULT_SUMMARIZER_MODEL.to_string());
-    }
-    match installed {
-        [] => Err(format!(
-            "连接不到本机 ollama，或它一个模型都没有。先 `ollama serve` 和 \
-             `ollama pull {}`，或者指名一个已经有的：\
-             `loongagent local semantic on <模型>`",
-            DEFAULT_SUMMARIZER_MODEL
-        )),
-        [only] => Ok(only.clone()),
-        many => Err(format!(
-            "ollama 里有 {} 个模型，这里不替你猜用哪个：\n  {}\n用 \
-             `loongagent local semantic on <模型>` 选一个",
-            many.len(),
-            many.join("\n  ")
-        )),
-    }
-}
-
-/// Purpose: The summariser endpoint, with the OpenAI shim's `/v1` suffix removed.
-/// Contract: `local.rs` semantic switch; `semantic_on` and its test call it.
-/// The summariser endpoint. Ollama's native API has no `/v1`; a person who types one
-/// (because that is the shim's address) is corrected here rather than at the first
-/// request.
-fn summarizer_base_url(input: Option<&str>) -> String {
-    let raw = input
-        .unwrap_or(DEFAULT_SUMMARIZER_URL)
-        .trim()
-        .trim_end_matches('/');
-    raw.strip_suffix("/v1").unwrap_or(raw).to_string()
-}
-
-/// Purpose: The model names this Ollama can serve, or why it could not be asked.
-/// Contract: `local.rs` semantic switch; `semantic_status` and `semantic_on` call it.
-/// The model names this Ollama can serve, or why it could not be asked.
-fn ollama_models(base: &str) -> Result<Vec<String>, String> {
-    let url = format!("{}/api/tags", base.trim_end_matches('/'));
-    match loong_providers::probe::probe_models_url(&url, None) {
-        loong_providers::probe::Probe::Ok { models } => {
-            Ok(models.into_iter().map(|model| model.id).collect())
-        }
-        other => Err(loong_providers::probe::render(&other)),
-    }
-}
-
-/// Purpose: The `model` already written in this file's `[summarizer]`, so a switch keeps the last choice.
-/// Contract: `local.rs` semantic switch; `semantic_on` is the only caller.
-/// The `model = "…"` already in this file's `[summarizer]`, so switching the engine on
-/// again keeps the model the person chose last time.
-fn existing_summarizer_model(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let (_, lines) = take_section(&text, "summarizer", &[]);
-    lines
-        .iter()
-        .find_map(|line| quoted_value(line.trim(), "model"))
-}
-
-/// Purpose: Write or remove the memory tables in `local.toml` by text surgery, leaving every other byte alone.
-/// Serves: `local semantic on|off|on --record`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `local_semantic` and `semantic_on`; the `local.rs` tests.
-/// Down: `take_section`, `toml_escape` and `std::fs::write`.
-/// Verify: `cargo test -p loongagent`.
-/// Write (or remove) the `[context_engine]` and `[summarizer]` tables in `local.toml`,
-/// leaving every other byte of the file alone.
-fn write_semantic_config(path: &Path, write: &SemanticWrite) -> Result<(), String> {
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let (rest, ctx_extra) = take_section(&existing, "context_engine", &["enabled", "mode"]);
-    let (rest, sum_extra) = take_section(
-        &rest,
-        "summarizer",
-        &[
-            "enabled",
-            "kind",
-            "base_url",
-            "model",
-            "window_calls",
-            "window_tokens",
-        ],
-    );
-
-    let mut text = rest.trim_end().to_string();
-    if !text.is_empty() {
-        text.push_str("\n\n");
-    }
-    // No banner comment above the table: every write appends at the end, so a comment
-    // written *outside* the section is kept by the next `take_section` and copied
-    // again — one more line per switch. The tables are the documentation, and
-    // `local semantic` is the way to read them.
-    text.push_str("[context_engine]\n");
-    match write {
-        SemanticWrite::Off => text.push_str("enabled = false\n"),
-        SemanticWrite::Record => text.push_str("enabled = true\nmode = \"record\"\n"),
-        SemanticWrite::Semantic { .. } => text.push_str("enabled = true\nmode = \"semantic\"\n"),
-    }
-    for line in &ctx_extra {
-        text.push_str(line);
-        text.push('\n');
-    }
-    match write {
-        SemanticWrite::Semantic {
-            base_url,
-            model,
-            window_calls,
-            window_tokens,
-        } => {
-            text.push('\n');
-            text.push_str("[summarizer]\n");
-            text.push_str("enabled = true\n");
-            text.push_str("kind = \"ollama\"\n");
-            text.push_str(&format!("base_url = \"{}\"\n", toml_escape(base_url)));
-            text.push_str(&format!("model = \"{}\"\n", toml_escape(model)));
-            text.push_str(&format!("window_calls = {window_calls}\n"));
-            text.push_str(&format!("window_tokens = {window_tokens}\n"));
-            for line in &sum_extra {
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
-        // Off/record need no model, but a hand-written key in the old section is not
-        // this command's to delete.
-        _ if !sum_extra.is_empty() => {
-            text.push('\n');
-            text.push_str("[summarizer]\n");
-            for line in &sum_extra {
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
-        _ => {}
-    }
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// Purpose: Remove one section and return it, keeping comments and keys this command does not own.
-/// Serves: `write_semantic_config` and `existing_summarizer_model`.
-/// Design: `docs/design/context-ledger.md` §4.
-/// Up: `write_semantic_config` and `existing_summarizer_model`; no other caller.
-/// Down: no further call; it walks lines.
-/// Verify: `cargo test -p loongagent`.
-/// Remove one `[header]` table, returning the rest of the text and the section's body
-/// lines that are **not** keys this command owns. Comments, blank lines and unknown
-/// keys come back so a hand-written note in the section is not a casualty of a switch.
-fn take_section(text: &str, header: &str, managed: &[&str]) -> (String, Vec<String>) {
-    let marker = format!("[{header}]");
-    let mut rest = String::new();
-    let mut kept: Vec<String> = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == marker {
-            inside = true;
-            continue;
-        }
-        if inside && trimmed.starts_with('[') {
-            inside = false;
-        }
-        if inside {
-            let key = trimmed.split('=').next().unwrap_or("").trim();
-            if !managed.contains(&key) {
-                kept.push(line.to_string());
-            }
-            continue;
-        }
-        rest.push_str(line);
-        rest.push('\n');
-    }
-    while kept
-        .first()
-        .map(|line| line.trim().is_empty())
-        .unwrap_or(false)
-    {
-        kept.remove(0);
-    }
-    while kept
-        .last()
-        .map(|line| line.trim().is_empty())
-        .unwrap_or(false)
-    {
-        kept.pop();
-    }
-    (rest, kept)
 }
 
 /// Purpose: Delete the models a slot, a model name or a provider names, and keep the router default valid.
@@ -1985,7 +1596,7 @@ fn local_header() -> &'static str {
 }
 
 /// Purpose: Escape a value for a TOML basic string.
-/// Contract: `local.rs` file writing; `render`, `route_tail` and `write_semantic_config` call it.
+/// Contract: `local.rs` file writing; `render` and `route_tail` call it.
 /// Escape a value for a TOML basic string. Model ids are vendor-supplied and short,
 /// but the file is written by us and read by a parser, so the two must agree.
 fn toml_escape(value: &str) -> String {
@@ -2154,201 +1765,8 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------ the semantic switch
-
-    /// Purpose: A semantic-write fixture with fixed window budgets.
-    /// Contract: `local.rs` tests; the semantic-switch tests call it.
-    fn semantic(model: &str) -> SemanticWrite {
-        SemanticWrite::Semantic {
-            base_url: DEFAULT_SUMMARIZER_URL.to_string(),
-            model: model.to_string(),
-            window_calls: 4,
-            window_tokens: 6000,
-        }
-    }
-
-    /// Purpose: Resolve one file as a user layer, the way a session would read it.
-    /// Contract: `local.rs` tests; the semantic-switch tests call it.
-    fn resolved(path: &Path) -> loong_config::Profile {
-        loong_config::resolve(
-            &[(loong_config::Layer::User, path.to_path_buf())],
-            path.parent().unwrap(),
-        )
-        .unwrap()
-    }
-
-    /// Purpose: Turning semantic on writes a file a session resolves, and the configured models and comments survive.
-    #[test]
-    fn semantic_on_writes_a_file_that_resolves_and_keeps_the_models() {
-        let path = local_temp("semantic-on");
-        std::fs::write(
-            &path,
-            "# a comment somebody wrote\n[[models]]\nname = \"cheap\"\n\
-             provider = \"ollama/cheap\"\n\n[router]\ndefault = \"cheap\"\n",
-        )
-        .unwrap();
-
-        write_semantic_config(&path, &semantic("qwen2.5:7b-instruct")).unwrap();
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# a comment somebody wrote"), "{text}");
-        assert!(text.contains("name = \"cheap\""), "{text}");
-        assert!(text.contains("default = \"cheap\""), "{text}");
-
-        let profile = resolved(&path);
-        assert_eq!(profile.models.len(), 1, "the models survived");
-        let engine = profile.context_engine().expect("semantic is on");
-        assert_eq!(engine.mode, "semantic");
-        assert_eq!(engine.summarizer, "ollama");
-        assert_eq!(
-            engine.summarizer_model.as_deref(),
-            Some("qwen2.5:7b-instruct")
-        );
-        assert_eq!(
-            engine.summarizer_base_url.as_deref(),
-            Some(DEFAULT_SUMMARIZER_URL)
-        );
-        assert_eq!(engine.summarizer_window_calls, Some(4));
-    }
-
-    /// Purpose: Repeating the switch replaces its tables instead of appending a duplicate, and is byte-idempotent.
-    #[test]
-    fn switching_semantic_on_twice_does_not_duplicate_its_tables() {
-        // A duplicate `[context_engine]` is a file that will not load, so the second
-        // `on` has to replace rather than append. Repeating it must also be *byte*
-        // idempotent: anything written outside the section would be copied forward on
-        // every switch, which is how a file comes apart without anything being lost.
-        let path = local_temp("semantic-twice");
-        write_semantic_config(&path, &semantic("qwen2.5:3b")).unwrap();
-        write_semantic_config(&path, &semantic("qwen2.5:7b-instruct")).unwrap();
-        let once = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(sections(&once, "[context_engine]"), 1, "{once}");
-        assert_eq!(sections(&once, "[summarizer]"), 1, "{once}");
-        assert!(
-            !once.contains("qwen2.5:3b"),
-            "the old model is gone: {once}"
-        );
-        write_semantic_config(&path, &semantic("qwen2.5:7b-instruct")).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            once,
-            "writing the same setting twice is a no-op"
-        );
-    }
-
-    /// Purpose: Off means the engine is off, not merely empty, and the models remain.
-    #[test]
-    fn semantic_off_is_a_real_off_and_keeps_the_models() {
-        let path = local_temp("semantic-off");
-        std::fs::write(
-            &path,
-            "[[models]]\nname = \"cheap\"\nprovider = \"ollama/cheap\"\n\n[router]\ndefault = \"cheap\"\n",
-        )
-        .unwrap();
-        write_semantic_config(&path, &semantic("qwen2.5:7b-instruct")).unwrap();
-        write_semantic_config(&path, &SemanticWrite::Off).unwrap();
-
-        let profile = resolved(&path);
-        assert_eq!(profile.context_engine(), None, "off means off");
-        assert_eq!(profile.context_engine_enabled, Some(false));
-        assert_eq!(profile.models.len(), 1);
-    }
-
-    /// Purpose: Record mode needs no model and keeps the deterministic retrieval layer.
-    #[test]
-    fn record_mode_turns_the_model_off_and_keeps_the_retrieval_layer() {
-        let path = local_temp("semantic-record");
-        write_semantic_config(&path, &SemanticWrite::Record).unwrap();
-        let engine = resolved(&path).context_engine().expect("record is on");
-        assert_eq!(engine.mode, "record");
-        assert_eq!(engine.summarizer, "off", "record needs no model");
-    }
-
-    /// Purpose: Only Ollama is accepted as a summariser, and the refusal says why.
-    #[test]
-    fn a_remote_summariser_provider_is_refused_with_the_reason() {
-        // The provider list is short on purpose. Accepting `deepseek/…` here and
-        // silently doing nothing is the failure this check exists to prevent.
-        let error = parse_summarizer_selector(Some("deepseek/deepseek-flash")).unwrap_err();
-        assert!(error.contains("ollama"), "{error}");
-        assert!(error.contains("think"), "and says why: {error}");
-        assert_eq!(
-            parse_summarizer_selector(Some("ollama/qwen2.5:3b"))
-                .unwrap()
-                .1
-                .as_deref(),
-            Some("qwen2.5:3b")
-        );
-        assert_eq!(
-            parse_summarizer_selector(Some("qwen2.5:3b"))
-                .unwrap()
-                .1
-                .as_deref(),
-            Some("qwen2.5:3b")
-        );
-        assert_eq!(parse_summarizer_selector(None).unwrap(), ("ollama", None));
-    }
-
-    /// Purpose: The model choice keeps the configured one, prefers the measured default, and refuses to guess among several.
-    #[test]
-    fn choosing_a_model_refuses_to_guess_among_several() {
-        let several = vec!["qwen3:0.6b".to_string(), "qwen2.5:3b".to_string()];
-        assert!(
-            choose_model(&several, None).is_err(),
-            "picking between 0.6B and 3B is a quality decision, not a coin toss"
-        );
-        // What the person configured last stays theirs while it is still installed.
-        assert_eq!(
-            choose_model(&several, Some("qwen2.5:3b")).unwrap(),
-            "qwen2.5:3b"
-        );
-        // The measured default wins over an arbitrary first entry.
-        let with_default = vec!["qwen3:0.6b".to_string(), "qwen2.5:7b-instruct".to_string()];
-        assert_eq!(
-            choose_model(&with_default, None).unwrap(),
-            "qwen2.5:7b-instruct"
-        );
-        assert_eq!(
-            choose_model(&["llama3:8b".to_string()], None).unwrap(),
-            "llama3:8b"
-        );
-        assert!(choose_model(&[], None).unwrap_err().contains("ollama"));
-    }
-
-    /// Purpose: A summariser URL typed with `/v1` is corrected to Ollama's native endpoint.
-    #[test]
-    fn the_summariser_endpoint_drops_the_openai_shim_suffix() {
-        assert_eq!(
-            summarizer_base_url(Some("http://127.0.0.1:11434/v1/")),
-            "http://127.0.0.1:11434"
-        );
-        assert_eq!(summarizer_base_url(None), DEFAULT_SUMMARIZER_URL);
-        assert_eq!(
-            summarizer_base_url(Some("http://box:11434/")),
-            "http://box:11434"
-        );
-    }
-
-    /// Purpose: A key or comment the command does not own survives a semantic switch.
-    #[test]
-    fn a_hand_written_key_survives_a_switch() {
-        // The command owns `enabled`/`mode`/the endpoint keys. A key it does not own —
-        // or a comment — is not its to delete.
-        let path = local_temp("semantic-extra");
-        std::fs::write(
-            &path,
-            "[context_engine]\n# my note\nenabled = true\nmode = \"semantic\"\nepisode_events = 32\n",
-        )
-        .unwrap();
-        write_semantic_config(&path, &SemanticWrite::Off).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# my note"), "{text}");
-        assert!(text.contains("episode_events = 32"), "{text}");
-        assert!(text.contains("enabled = false"), "{text}");
-        assert_eq!(sections(&text, "[context_engine]"), 1, "{text}");
-    }
-
-    /// Purpose: A local session with no model is refused and names `local add`, while a managed one is left alone.
+    /// Purpose: 本地会话在接管终端前先要求一个模型，免得用户等半天才发现没东西能跑。
+    /// Contract: `local.rs` tests。
     #[test]
     fn a_local_session_needs_a_model_before_the_terminal_is_taken_over() {
         // A session with nothing to run cannot answer anything, and its first minutes are
@@ -2375,8 +1793,6 @@ mod tests {
             budget: None,
             keep_newest: None,
             max_steps: None,
-            summarizer_base_url: None,
-            record: false,
             debug_model: false,
             name: None,
             git_ref: None,

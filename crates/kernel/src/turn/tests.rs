@@ -4097,24 +4097,25 @@ fn the_context_view_says_what_the_next_request_will_carry() {
     );
 }
 
-/// Purpose: The explain view distinguishes memory off from on-but-empty and shows the deterministic digest after a turn.
+/// Purpose: The explain view distinguishes memory off from on-but-empty through the restructure trigger, and shows the ridge after a turn.
 #[test]
 fn the_context_view_says_which_memory_is_on_even_before_it_produces_a_map() {
     // "Off" and "on, but nothing produced yet" have the same ledger — neither has
     // a `cognitive_map` entry — so the explain view must carry the distinction
-    // itself. A surface left to infer it would draw a fresh semantic session as
-    // if the feature were switched off.
+    // itself. A surface left to infer it would draw a fresh session as if the
+    // feature were switched off. The trigger is the switch the restructure pass
+    // itself reads, so zero can only mean off.
     let off = Temp::new();
     let (model, _seen) = RecordingModel::new(vec![response(vec![], Some("ok"))]);
     let k = Kernel::create(&off.log, KernelConfig::new(&off.dir), Box::new(model)).unwrap();
     let explained = k.context_explain();
-    assert!(
-        explained.memory_mode.is_empty(),
-        "with no engine the mode is empty: {:?}",
-        explained.memory_mode
+    assert_eq!(
+        explained.memory_restructure_at_percent, 0,
+        "with no engine the ladder never runs"
     );
-    assert_eq!(explained.memory_worker.state, "off");
+    assert_eq!(explained.memory_restructure_target_percent, 0);
     assert!(explained.memory_layers.is_empty());
+    assert_eq!(explained.memory_verbatim_turns, 0);
 
     // Engine on, nothing derived yet.
     let on = Temp::new();
@@ -4126,10 +4127,14 @@ fn the_context_view_says_which_memory_is_on_even_before_it_produces_a_map() {
     ));
     let mut k = Kernel::create(&on.log, config, Box::new(model)).unwrap();
     let fresh = k.context_explain();
-    assert_eq!(fresh.memory_mode, "record", "on, and it says so");
-    assert!(
-        fresh.memory_summarizer.is_empty(),
-        "record mode has no model"
+    assert_eq!(
+        fresh.memory_restructure_at_percent, 95,
+        "on, and it says so"
+    );
+    assert_eq!(fresh.memory_restructure_target_percent, 10);
+    assert_eq!(
+        fresh.memory_verbatim_turns, 3,
+        "the shipped verbatim window"
     );
     let l4 = fresh
         .memory_layers
@@ -4148,10 +4153,9 @@ fn the_context_view_says_which_memory_is_on_even_before_it_produces_a_map() {
     );
 
     // After a turn the deterministic derivation has run, and the panel can show
-    // it — still without claiming a model wrote anything.
+    // it — with no model call anywhere in the path.
     k.submit("hi").unwrap();
     let after = k.context_explain();
-    assert_eq!(after.memory_mode, "record");
     let l2 = after
         .memory_layers
         .iter()
@@ -4159,43 +4163,32 @@ fn the_context_view_says_which_memory_is_on_even_before_it_produces_a_map() {
         .expect("an L2 row");
     assert!(l2.count >= 1, "the digest runs synchronously: {l2:?}");
     assert_eq!(
-        after.memory_worker.model_calls, 0,
-        "record mode asks no model"
+        after.memory_restructure_at_percent, 95,
+        "still on after the turn"
     );
 }
 
-/// Purpose: A semantic engine reports its mode and summariser name even when the model is unreachable, so a status panel does not guess.
+/// Purpose: The ridge grows as turns finish, and the explain view reports its length.
 #[test]
-fn a_semantic_session_names_its_model_in_the_explain_view() {
+fn the_ridge_grows_with_finished_turns() {
     let t = Temp::new();
-    let (model, _seen) = RecordingModel::new(vec![response(vec![], Some("ok"))]);
+    let (model, _seen) = RecordingModel::new(vec![
+        response(vec![], Some("第一轮")),
+        response(vec![], Some("第二轮")),
+    ]);
     let mut config = KernelConfig::new(&t.dir);
-    config.context_engine = Some(
-        crate::context_engine::ContextEngineConfig::new(
-            t.dir.join("session.context.db"),
-            t.log.clone(),
-        )
-        .with_summarizer(crate::context_engine::SummarizerChoice {
-            kind: "ollama".to_string(),
-            // Nothing listens there; the point is the *configuration*, which is
-            // what the panel must report even when the model is unreachable.
-            base_url: "http://127.0.0.1:1".to_string(),
-            model: "qwen3:0.6b".to_string(),
-            window_calls: 2,
-            window_tokens: 6000,
-        }),
-    );
-    let k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
-    let explained = k.context_explain();
-    assert_eq!(explained.memory_mode, "semantic");
-    assert_eq!(
-        explained.memory_summarizer, "ollama:qwen3:0.6b",
-        "which model, not just that there is one"
-    );
-    assert_ne!(
-        explained.memory_worker.state, "off",
-        "a semantic engine has a worker: {:?}",
-        explained.memory_worker.state
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    let before = k.context_explain().memory_ridge_lines;
+    k.submit("第一句").unwrap();
+    k.submit("第二句").unwrap();
+    let after = k.context_explain().memory_ridge_lines;
+    assert!(
+        after > before,
+        "two finished turns leave ridge lines: {before} -> {after}"
     );
 }
 
@@ -7463,15 +7456,11 @@ fn the_oldest_cold_stub_leaves_before_the_hot_one() {
         k.forget_coldest_ridge(&mut events),
         "a cold segment exists, so R3 can act"
     );
-    let forgotten = events
-        .iter()
-        .map(|seq| loong_eventlog::replay(&t.log).unwrap().events)
-        .next()
-        .and_then(|events| {
-            events
-                .into_iter()
-                .find(|event| event.kind == ev::MEMORY_FORGOTTEN)
-        })
+    let forgotten = loong_eventlog::replay(&t.log)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|event| event.kind == ev::MEMORY_FORGOTTEN)
         .expect("the deletion is in the log");
     assert_eq!(
         (

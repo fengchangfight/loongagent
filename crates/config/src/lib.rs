@@ -122,28 +122,20 @@ pub struct Profile {
     /// Tokens held back for the model's answer: compaction runs when the room left in the
     /// window falls below it. `0` or unset means the kernel's own default.
     pub reserved_context_size: Option<u64>,
-    /// The layered memory (ADR-0017). `None` means nobody has said, which reads as
-    /// **off**: the mechanism is opt-in, and the old compaction path is the default.
-    /// A firm setting it to `false` wins over a user setting it to `true`
-    /// (narrow-only), which is what makes "off" enforceable rather than advisory.
+    /// The layered memory (ADR-0017). It is **on** unless a layer says `false`;
+    /// there is no "semantic mode" left to switch, because nothing in the memory
+    /// calls a model. A firm setting it to `false` wins over a user setting it to
+    /// `true` (narrow-only), which is what makes "off" enforceable rather than
+    /// advisory.
     pub context_engine_enabled: Option<bool>,
-    /// `record` (deterministic summaries only) or `semantic` (adds a local model).
-    pub context_engine_mode: Option<String>,
+    /// Where the restructure pass starts, as a percentage of the context space.
+    pub context_engine_restructure_at_percent: Option<u64>,
+    /// Where it drives the context down to, also a percentage of the space.
+    pub context_engine_restructure_target_percent: Option<u64>,
+    /// How many newest completed turns stay verbatim after a restructure.
+    pub context_engine_keep_verbatim_turns: Option<usize>,
     pub context_engine_episode_events: Option<usize>,
     pub context_engine_l4_tokens: Option<u64>,
-    /// Whether a local summariser may run at all — narrow-only, like the engine
-    /// itself. Separate from `context_engine_enabled` because `record` mode is
-    /// useful with no model, and a firm may allow one and not the other.
-    pub summarizer_enabled: Option<bool>,
-    pub summarizer_kind: Option<String>,
-    pub summarizer_base_url: Option<String>,
-    pub summarizer_model: Option<String>,
-    /// The background enrichment window (ADR-0017 §4.6): at most this many model
-    /// calls / this many tokens per idle window. Narrow-only and **minimum wins**,
-    /// because a smaller window is the stricter one — a firm can cap what the
-    /// background may spend and no lower layer can raise it.
-    pub summarizer_window_calls: Option<usize>,
-    pub summarizer_window_tokens: Option<u64>,
     /// Resolved per action class. A `Vec` rather than a map because the order of
     /// action classes is not meaningful — inventing one to satisfy a `BTreeMap`
     /// would be a lie about the domain.

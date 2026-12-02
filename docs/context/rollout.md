@@ -4,8 +4,8 @@ Language: zh
 
 - **Up:** [README.md](README.md)
 - **Authority:** [ADR-0006](../decisions/0006-context-engine.md) · [ADR-0017](../decisions/0017-layered-context.md)
-- **Code:** `crates/context/tests/faithfulness.rs`, `crates/context/tests/search_cost.rs`, `crates/context/src/lib.rs`
-- **Verify:** `cargo test -p loong-context --test faithfulness -- --ignored --nocapture` · `./scripts/check.sh`
+- **Code:** `crates/context/tests/retrieval.rs`, `crates/context/tests/search_cost.rs`, `crates/context/src/lib.rs`
+- **Verify:** `cargo test -p loong-context` · `./scripts/check.sh`
 
 ## 12. 非目标（明确不做）
 
@@ -13,7 +13,8 @@ Language: zh
 - **不做向量检索作为主路径**。关键词+实体为主，语义检索是可选增强；
   理由是主路径必须能被 `grep` 式的确定行为解释。
 - **不把摘要当训练数据 / 不写入控制面**。
-- **不用主模型做归纳**（成本与"可选装"语义都不允许）。
+- ~~**不用主模型做归纳**~~：ADR-0024 翻了这条。会话自己的模型在轮末顺手写一段 `<memory>`，
+  不额外调用、不额外延迟，所以它不再是"用主模型做归纳"那种成本；后台那个小模型则整条删掉。
 - **不在本轮重写 `Ledger` 的预算/淘汰算法**，只加"原地替换 + 新分类"。
 
 ---

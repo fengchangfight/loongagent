@@ -302,74 +302,57 @@ pub struct ControlProvenance {
     pub profile: String,
 }
 
-/// The resolved layered-memory settings, ready for a caller to build a kernel
-/// config from. Plain values on purpose: `loong-config` decides *policy*, and the
-/// kernel decides how to run — a settings struct is the seam between them.
-#[derive(Debug, Clone, PartialEq, Eq)]
 /// Purpose: The resolved layered-memory settings, ready for a kernel config.
 /// Serves: the seam where config decides policy and the kernel decides how to run.
 /// Design: `docs/design/config-routing.md` §2; `docs/design/context-ledger.md`.
 /// Up: `Profile::context_engine`; the server when it builds the kernel config.
-/// Down: the kernel's context engine and summariser choice.
+/// Down: the kernel's context engine.
 /// Verify: `cargo test -p loong-config`.
+///
+/// Plain values on purpose: `loong-config` decides *policy*, and the kernel decides how
+/// to run — a settings struct is the seam between them. There is no summariser field
+/// left: the memory calls no model of its own (ADR-0024).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextEngineSettings {
-    /// `record` or `semantic`.
-    pub mode: String,
+    /// Whether the memory runs at all. False only when a layer said so: the switch is
+    /// the compliance answer, not an opt-in.
+    pub enabled: bool,
+    /// Where a restructure pass starts, as a percentage of the context space (95 shipped).
+    pub restructure_at_percent: u64,
+    /// Where it drives the context down to (10 shipped).
+    pub restructure_target_percent: u64,
+    /// How many newest completed turns stay verbatim (3 shipped).
+    pub keep_verbatim_turns: usize,
     pub episode_events: Option<usize>,
     pub l4_max_tokens: Option<u64>,
-    /// `ollama` or `off`.
-    pub summarizer: String,
-    pub summarizer_base_url: Option<String>,
-    pub summarizer_model: Option<String>,
-    /// One idle window's budget, `None` meaning "use the shipped default".
-    pub summarizer_window_calls: Option<usize>,
-    pub summarizer_window_tokens: Option<u64>,
 }
 
 impl Profile {
-    /// The layered memory's settings, or `None` when it is off or nobody has said.
+    /// The layered memory's settings.
     ///
-    /// `None` is the meaningful default: ADR-0017 makes the mechanism opt-in, and
-    /// "not mentioned anywhere" must not read as "on" — a session that started
-    /// summarising because a key was absent would be exactly the hidden behaviour
-    /// the ledger exists to prevent.
+    /// On unless somebody said `enabled = false` — not because the default was
+    /// forgotten, but because the memory is deterministic: no model call, no waiting,
+    /// and it is what keeps a long session usable. The old opt-in default existed when
+    /// switching it on also meant paying for a local model; that price is gone
+    /// (ADR-0024).
     ///
-    /// The summariser is only carried through when **both** switches allow it: the
-    /// engine on, mode `semantic`, and `summarizer.enabled` not `false`. A model
-    /// that cannot be reached is a runtime question; a model that is not permitted
-    /// is a policy one, and this function only answers the second.
-    /// Purpose: The layered-memory settings, or `None` when the mechanism is off or unmentioned.
-    /// Serves: the server's kernel build, and the rule that "not mentioned" never reads as "on".
+    /// Purpose: The layered-memory settings, on unless a layer turned the switch off.
+    /// Serves: the server's kernel build.
     /// Design: `docs/design/config-routing.md` §2; `docs/design/context-ledger.md`.
     /// Up: `crates/cli/src/server.rs` when it builds the context engine.
     /// Down: the typed `ContextEngineSettings` fields.
     /// Verify: `cargo test -p loong-config`.
-    pub fn context_engine(&self) -> Option<ContextEngineSettings> {
-        if self.context_engine_enabled != Some(true) {
-            return None;
-        }
-        let mode = self
-            .context_engine_mode
-            .clone()
-            .unwrap_or_else(|| "record".to_string());
-        let summarizer_allowed = self.summarizer_enabled != Some(false);
-        let summarizer = if mode == "semantic" && summarizer_allowed {
-            self.summarizer_kind
-                .clone()
-                .unwrap_or_else(|| "ollama".to_string())
-        } else {
-            "off".to_string()
-        };
-        Some(ContextEngineSettings {
-            mode,
+    pub fn context_engine(&self) -> ContextEngineSettings {
+        ContextEngineSettings {
+            enabled: self.context_engine_enabled.unwrap_or(true),
+            restructure_at_percent: self.context_engine_restructure_at_percent.unwrap_or(95),
+            restructure_target_percent: self
+                .context_engine_restructure_target_percent
+                .unwrap_or(10),
+            keep_verbatim_turns: self.context_engine_keep_verbatim_turns.unwrap_or(3),
             episode_events: self.context_engine_episode_events,
             l4_max_tokens: self.context_engine_l4_tokens,
-            summarizer,
-            summarizer_base_url: self.summarizer_base_url.clone(),
-            summarizer_model: self.summarizer_model.clone(),
-            summarizer_window_calls: self.summarizer_window_calls,
-            summarizer_window_tokens: self.summarizer_window_tokens,
-        })
+        }
     }
 
     /// Whether this install runs without a control plane.

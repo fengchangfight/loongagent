@@ -4,7 +4,7 @@ Language: zh
 
 - **Up:** [README.md](README.md)
 - **Authority:** [ADR-0006](../decisions/0006-context-engine.md) · [ADR-0017](../decisions/0017-layered-context.md)
-- **Code:** `crates/context/src/digest.rs`, `crates/context/src/synthesis.rs`, `crates/context/src/worker.rs`
+- **Code:** `crates/context/src/digest.rs`, `crates/context/src/synthesis.rs`, `crates/context/src/turn_ridge.rs`
 - **Verify:** `cargo test -p loong-context` · `./scripts/check.sh`
 
 ## 6. 流水线
@@ -12,9 +12,10 @@ Language: zh
 ### 6.1 统一形状
 
 ```
-新增事件 → L1 物化 → 索引 → 〔切段〕 → L2 归纳 → 归入模块 → L3 归纳 → L4 归纳
-                                  ↑                  ↑
-                              确定性 + 模型       确定性 + 模型
+新增事件 → L1 物化 → 索引 → 〔切段〕 → L2 归纳 → 归入模块 → L3 → L4
+                                  ↑                 ↑
+                            确定性（digest）    确定性（机械聚合）
+                                           轮摘要由聊天模型在轮末写进 L1
 ```
 
 ### 6.2 L2 的两段式：digest（确定性）与 synthesis（模型）
@@ -65,19 +66,22 @@ Language: zh
 }
 ```
 
-**关于上面这张图与实现的两点差别**（2026-10-14）：
+**关于上面这张图与实现的差别**（2026-10-14，2026-12-02 按 ADR-0024 更新）：
 
 - **没有单独的 `degraded` 字段。** 实际存储只有 `producer`：模型失败时它写成
   `digest+model:<name> (failed: <reason>)`，而 `ContextExplain.memory_degraded` 与
   `Store::degraded_synthesis()` 从这串文字把"N 段退回 digest"读出来。字段少一个，
   "这条摘要被模型碰过没有、碰成功了没有"就只有一处真相。
-- **`title` 不由模型改写**；digest 与 synthesis 的字段归属见 [principles.md](principles.md) §4.4。
-  `producer` 里是**默认模型**（实测已改为 7B，见 [rollout.md](rollout.md) §14 未决项 2）。
+- **`title` 不由模型改写**；digest 与轮摘要的字段归属见 [principles.md](principles.md) §4.4。
+  `producer` 记的是这一行的来源：`chat`（会话自己的模型在轮末写了记忆块）或
+  `skeleton`（模型没写，内核退到机械行）。没有第二个模型名可写 —— 引擎不调模型
+  （ADR-0024）。`why`/`open_questions`/`conclusion` 三个 `★模型` 字段现在由会话模型
+  在 `<memory>` 块里给出，L2 只是把它们从 L1 的轮摘要机械地聚合上来。
 
 **`tests` 保留"失败→通过"这个转变**，而不是只留最终结论 —— 因为"先失败后通过"正是
 "这个修复是被验证过的"的唯一证据。
 
-**本机实测（决定 S 模式怎么用 0.6B，见 [rollout.md](rollout.md) §14 未决项 1）**：
+**本机实测（历史记录：曾想用一个小模型在后台做 synthesis）**：
 - 直接把**原始事件清单**丢给 `qwen3:0.6b`：它会整段复述到 `rejected[]` 里，并且把
   `status` 猜成 `done`/`open` 乱来 —— **完全不可用**。
 - 把输入改成**已归纳的事实句**（"做法一：先深拷贝再合并 → 测试仍然失败，已放弃"），
@@ -85,6 +89,8 @@ Language: zh
   （`rejected":["做法一：先深拷贝再合并"]`，理由"测试仍然失败，已放弃"，35 token）。
 - 结论：**0.6B 不是不能用，是不能让它做"从原始记录里找结构"这件事** —— 这正是
   digest 该干的活。**给模型的输入质量比模型大小更决定成败**，这也是 [principles.md](principles.md) §4.4 的机制价值。
+- 这条实测最终没有变成产品：ADR-0024 让会话自己的模型顺手写，后台小模型整条删除。
+  留下它是因为"原始记录喂小模型会失败"这个结论仍然成立，而它正是 digest 存在的理由。
 
 ### 6.3 切段（episode 边界，确定性）
 
@@ -118,23 +124,24 @@ Language: zh
 |---|---|---|---|
 | Raw | 60 条事件（含 6 次 `read_file` 的完整输出、2 次 `cargo test` 全文） | — | ≈28k token |
 | L1 | 60 条 `atom`（`tool=read_file path=…`、`test:layer_merge FAILED/ok`、`commit:…`） | 确定性 | ≈9k token |
-| L2 | `episode:配置层叠失效` — 结论：深拷贝导致的层叠丢失，方案 B 修复<br>`rejected[]`：方案 A（只改 merge 顺序）— 原因：测试仍失败<br>`status: done`，`citations: [[118,143]]` | digest 确定性<br>synthesis 模型 | ≈120 token |
-| L3 | `domain:src/config` — 8 条 episode 的合流；本次新增"合并顺序不可依赖调用序"这条不变量 | 模型 | ≈400 token |
-| L4 | 全局地图新增/更新一行：`src/config` — 分层解析已稳定；不变量 3 条；最近变更：深拷贝修复 | 模型 | 全局 ≈380 token |
+| L2 | `episode:配置层叠失效` — 结论：深拷贝导致的层叠丢失，方案 B 修复<br>`rejected[]`：方案 A（只改 merge 顺序）— 原因：测试仍失败<br>`status: done`，`citations: [[118,143]]` | digest 确定性 | ≈120 token |
+| L3 | `domain:src/config` — 8 条 episode 的合流；本次新增"合并顺序不可依赖调用序"这条不变量 | 机械聚合 | ≈400 token |
+| L4 | 全局地图新增/更新一行：`src/config` — 分层解析已稳定；不变量 3 条；最近变更：深拷贝修复 | 机械现算 | 全局 ≈380 token |
 
 三次压缩之后：前台从 28k + 全局地图，降到"工作集 + 380 token"。
 而"方案 A 为什么被否决"仍然一步可达：`recall(query="层叠失效")` → L2 摘要（120 token，
 已含 `rejected[]`）→ 需要时 `expand` → 事件 118–143 的原文摘录。
 
-**这个例子同时说明为什么 digest 也必须存在**：如果模型不可用（R 模式），
-L2 退化成"改了哪些文件、跑了什么、结果如何"的事实清单 —— 它给不出"为什么"，
-但它仍然把 28k 压到几百 token，并且每一条都还能回到原文。R 模式不是残废模式，
-是**没有理解、但检索完整**的模式。
+**这个例子同时说明为什么 digest 也必须存在**：模型那一轮没写记忆块时（漏写、
+被截断、工具轮里写错位置），L2 退化成"改了哪些文件、跑了什么、结果如何"的事实
+清单 —— 它给不出"为什么"，但它仍然把 28k 压到几百 token，并且每一条都还能回到
+原文。这不是一个模式，是同一套记忆在模型缺席时的样子：没有理解，但检索完整。
 
-### 6.6 内核侧的后台 worker（kernel-side worker）
+### 6.6 内核侧的把手（kernel-side handle）
 
 `crates/kernel/src/context_engine.rs` 是内核这一侧的把手；`crates/context` 不知道
-会话生命周期。它只做三件事：开 sidecar、在步边界做确定性派生、把语义富化交给线程。
+会话生命周期。它只做三件事：开 sidecar、在步边界做确定性派生、在轮末把这一轮的
+摘要放到脊线上。
 
 **"开"改变什么。** 前台在每次模型调用前带上 L4 全局地图；整理走抬级阶梯
 （[flows/context-compaction.md](../design/flows/context-compaction.md) §2），不丢原文。
@@ -163,16 +170,13 @@ L2 退化成"改了哪些文件、跑了什么、结果如何"的事实清单 �
 （`crates/schema/protocol.toml` → `scripts/gen-schema.py` 生成。）
 
 > **实现状态（2026-12-02）：`memory.*` 事件随 ADR-0024 一起落地 —— `memory.turn_summarized`、
-> `memory.restructured`、`memory.forgotten`、`memory.recalled`、`memory.degraded`。**
+> `memory.restructured`、`memory.forgotten`、`memory.recalled`、`memory.degraded`，五类都在
+> `crates/schema/protocol.toml` 里，由内核在对应时刻写。**
 > 更早那版计划里的 `memory.summary.updated` / `memory.superseded` / `memory.worker.state`
 > 不再实现：轮摘要取代了"摘要会被更新"，抬级从不覆盖历史行所以没有"被取代"，
-> worker 已经不存在。 `protocol.toml` 里没有
-> `memory.*` 事件，引擎也从不写日志 —— 它只读会话日志、只写自己的 sidecar。
-> 现状是：水位在 `meta` 表、摘要在 `summary` 表、worker 统计在进程内的
-> `ContextExplain.memory_worker`，**都不是事件**。所以"摘要变更可审计、水位不是
-> 暗状态"这条承诺**还没有兑现**；这是 [status.md](status.md) §11.1 缺口表里的一条。`materialize.rs` 已经
-> 认得 `memory.summary.updated` / `memory.superseded` 两个 kind（遇到时按可检索事件
-> 物化），但那只是为将来预留的读取路径，不是有人在写它们。
+> worker 已经不存在。
+> `materialize.rs` 仍然认得 `memory.summary.updated` / `memory.superseded` 两个旧 kind
+> （万一读到旧日志，按可检索事件物化），那只是向后兼容的读取路径，没有人在写它们。
 
 | 事件 | 字段（要点） | 为什么必须是事件 |
 |---|---|---|

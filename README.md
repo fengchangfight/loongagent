@@ -232,19 +232,19 @@ loongagent use default       # 选一个
 
 **能用**：内核循环、分层配置、会话与 JSONL 日志（含派生 SQLite 索引）、上下文账本、压缩、
 权限 + Landlock 沙箱、hooks（shell/HTTP/MCP 三种）、MCP（工具与 prompt，stdio）、
-skills/commands、**插件**、七个内置工具（`read_file` / `write_file` / `edit` / `glob` /
-`grep` / `shell` / `web_fetch`，记忆打开时再加一个 `recall`）、四个界面（tui / web / repl / run）、流式回答、
-可选的**分层记忆**（R 模式 + S 模式、后台增量、`recall`/`expand`、F2 可见性）和**控制面**
+skills/commands、**插件**、七个内置工具加一个 `recall`、四个界面（tui / web / repl / run）、
+流式回答、**分层记忆**（默认开启、零模型调用：R0–R3 抬级、一轮一行脊线摘要、
+`recall`/`expand`、F2 可见性；`[context_engine] enabled = false` 是唯一开关）和**控制面**
 （签名 pack 由固定公钥验签后才进 control 层（高于 org），`loongagent-control` 二进制与 runbook 都在；身份/SSO、
 审计、密钥轮换还没做完）。Linux 与 **Windows** 都能构建运行，命令面一致。
-测试 2445 个通过、21 个忽略。
-<!-- test-counts: 2454 passed, 21 ignored -->
+测试 2408 个通过、18 个忽略。
+<!-- test-counts: 2408 passed, 18 ignored -->
 
 **没做完，也不假装**：subagents、插件的索引/搜索与逐插件开关（现在用 `disable_skills`）、
 第三方内容的签名与信任分级（[ADR-0018](docs/decisions/0018-plugin-install-and-bootstrap.md)
 留给 WASM 那一层）、LSP 代码工具、`grep`/`glob` 的 `.gitignore` 感知、MCP 的 HTTP 传输、
-多用户会话、`memory.*` 事件回写日志、`recall` 在真实长会话上的验证，以及**Windows 上的 OS 强制
-边界**——Landlock 是 Linux 的，那里 `sandbox self-test` 会如实报告不可用，边界退回策略而非内核。
+多用户会话、跨会话共享记忆、`recall` 在真实长会话上的验证，以及 **Windows 上的 OS 强制
+边界**——Landlock 是 Linux 的，那里 `sandbox self-test` 会如实报不可用。
 
-- **成本还没有计价**（`usd_micros` 恒为 0，账本按约 4 字符估算 token）；**`cargo clippy` 还不是 gate**：
-  代码没做过 lint sweep，加一个首次运行就失败的 gate 比没有更糟，它是格式化之后的下一步。
+- **成本还没有计价**（`usd_micros` 恒为 0，按约 4 字符估算 token）；**`cargo clippy` 还不是
+  gate**：代码没做过 lint sweep，加一个首次运行就失败的 gate 比没有更糟。

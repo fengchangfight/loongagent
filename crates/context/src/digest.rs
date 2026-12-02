@@ -583,48 +583,6 @@ pub fn render(
     out
 }
 
-/// Purpose: Append a model's answer to a rendered digest, strictly additively.
-/// Serves: the model may add a reason, never remove or rewrite a computed fact.
-/// Design: `docs/context/pipeline.md` §6.2.
-/// Up: `Store::synthesize_window`.
-/// Down: Reads `Synthesis`'s fields and extends the text; no callee.
-/// Verify: `cargo test -p loong-context --test semantic a_models_answer_is_added`.
-/// Append a model's answer to a rendered digest.
-///
-/// Strictly additive: no deterministic line is edited or removed, because those
-/// lines are computed from evidence and a model's opinion does not outrank a test
-/// result. If the model's `conclusion` disagrees with the computed status, both
-/// remain visible — the disagreement is information, and silently preferring the
-/// model is how a wrong summary becomes an invisible one.
-pub fn merge_synthesis(content: &str, synthesis: &crate::summarizer::Synthesis) -> String {
-    let mut out = content.trim_end().to_string();
-    if !synthesis.rejected.is_empty() {
-        out.push_str(&format!("被否决：{}\n", synthesis.rejected.join("；")));
-    }
-    if !synthesis.why.is_empty() {
-        out.push_str(&format!("原因：{}\n", synthesis.why.join("；")));
-    }
-    if !synthesis.open_questions.is_empty() {
-        out.push_str(&format!(
-            "未决问题：{}\n",
-            synthesis.open_questions.join("；")
-        ));
-    }
-    if let Some(conclusion) = &synthesis.conclusion {
-        out.push_str(&format!("模型结论：{conclusion}\n"));
-    }
-    // The aliases are the search index, in the same `content` column the search
-    // already scans. A column of their own would mean a schema version bump, and a
-    // version mismatch makes `Store::open` refuse the sidecar — every old session
-    // would lose its memory to gain a few words. One text line buys zero migration;
-    // the renderer skips lines that start with `别名：` so the model never reads an
-    // index as if it were the record.
-    if !synthesis.aliases.is_empty() {
-        out.push_str(&format!("别名：{}\n", synthesis.aliases.join("；")));
-    }
-    out
-}
-
 /// Purpose: Collapse ascending `seq` values into inclusive runs.
 /// Serves: a citation list that stays readable instead of one row per event.
 /// Design: `docs/context/recall.md` §7.2.

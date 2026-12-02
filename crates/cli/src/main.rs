@@ -84,10 +84,7 @@ USAGE:
   loongagent local add      [PROVIDER]                                     add models (a wizard)
   loongagent local delete   <slot|model|provider>                          remove them
   loongagent local edit                                                    open the file
-  loongagent local semantic [status]                                       the layered memory (ADR-0017)
-  loongagent local semantic on [ollama/MODEL] [--base-url URL]             turn it on, pick the summariser
-  loongagent local semantic on --record                                    deterministic layers only
-  loongagent local semantic off                                            turn it off
+  loongagent local memory                                                  the layered memory and its water level
   loongagent setup          [--profile PATH]                                write a profile
   loongagent                [--session ID|PATH] [--cwd DIR] [--new] [--local|--centered]  full-screen (default)
   loongagent tui            the same screen, named explicitly
@@ -222,12 +219,6 @@ struct Args {
     keep_newest: Option<u64>,
     /// Model calls one turn may take; 0 means no limit.
     max_steps: Option<usize>,
-    /// `local semantic --base-url URL`: where the *summariser* lives. Separate from a
-    /// model's `base_url` because it is a different endpoint and a different protocol
-    /// (Ollama's native `/api/chat`, not the OpenAI shim).
-    summarizer_base_url: Option<String>,
-    /// `local semantic on --record`: deterministic layers only, no model at all.
-    record: bool,
     /// `--debug-model`: append every raw model exchange to a sidecar next to the
     /// session log, so "did the server send `tool_calls` or prose?" is checkable.
     debug_model: bool,
@@ -319,8 +310,6 @@ impl Args {
             budget: None,
             keep_newest: None,
             max_steps: None,
-            summarizer_base_url: None,
-            record: false,
             debug_model: false,
             name: None,
             git_ref: None,
@@ -460,15 +449,6 @@ impl Args {
                             .map_err(|_| "--max-steps must be a number".to_string())?,
                     );
                 }
-                // `local semantic`: the summariser's own endpoint and the
-                // deterministic-only switch. `--base-url` is not the model's: the
-                // summariser speaks Ollama's native API, which has no `/v1`.
-                "--base-url" => {
-                    i += 1;
-                    args.summarizer_base_url =
-                        Some(rest.get(i).ok_or("--base-url needs an address")?.clone());
-                }
-                "--record" => args.record = true,
                 "--debug-model" => args.debug_model = true,
                 // `plugin add`: the name to install under, the branch or tag, the
                 // scope, where the skills live, the skills to seat at session start,

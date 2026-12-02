@@ -383,34 +383,25 @@ impl Kernel {
 
     // ------------------------------------------------------------- the loop
 
-    /// Run one turn while telling the context engine that the foreground is busy.
+    /// Run one turn, then leave one summary on the ridge for it.
     ///
-    /// The busy flag is what keeps background enrichment off the critical path
-    /// (ADR-0017 §4.6): the worker's own thread reads it and never opens a window
-    /// while a turn is running. Every path through [`Kernel::run_inner`] — an
-    /// answer, a stop, an approval question — clears it, including the error paths,
-    /// because a flag left set would starve the background for the session's life.
+    /// The turn's own account is written after `run_inner` returns, on every path —
+    /// answered, interrupted, failed — because a turn that did not finish still did
+    /// something worth keeping. A turn that stops for an approval is the one exception:
+    /// it has not ended, so it has no account of itself yet.
     ///
-    /// Purpose: Run one turn with the context engine told the foreground is busy.
-    /// Serves: a background worker that must not enrich context in the middle of a
-    /// turn.
-    /// Design: `docs/design/kernel-loop.md` §2.
+    /// Purpose: Run one turn and settle its ridge line afterwards.
+    /// Serves: a summary for every finished turn, with or without a restructure pass.
+    /// Design: `docs/design/kernel-loop.md` §2; ADR-0024 §2.
     /// Up: `Kernel::submit_with` and `Kernel::respond_to_approval_with`.
-    /// Down: `Kernel::run_inner`, `ContextEngine::set_foreground_busy`.
+    /// Down: `Kernel::run_inner`, `Kernel::finish_turn_memory`, `Kernel::backfill_ridges`.
     /// Verify: `cargo test -p loong-kernel turn::`.
     fn run(
         &mut self,
         events: Vec<u64>,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<TurnOutcome, KernelError> {
-        let engine = self.context_engine.as_ref();
-        if let Some(engine) = engine {
-            engine.set_foreground_busy(true);
-        }
         let result = self.run_inner(events, on_delta);
-        if let Some(engine) = self.context_engine.as_ref() {
-            engine.set_foreground_busy(false);
-        }
         // Every way a turn can end leaves one summary: answered, interrupted, or failed.
         // What the turn did is worth keeping even when it did not finish, and the row is
         // where a later lift finds it. A turn that stops for an approval is the one

@@ -103,14 +103,10 @@ pub fn kind_of(key: &str) -> Option<Kind> {
         // Which mode this install runs in. Free-override like `model`: the most local
         // layer that says wins, so a `--local` session layer beats the user's profile.
         "mode" => Kind::FreeOverride,
-        // Which mode to run in, and which local model to use. Endpoint-shaped keys
-        // (`summarizer.base_url`, `summarizer.model`) are free-override here and
-        // refused at the project layer in `from_file`.
-        "context_engine.mode"
-        | "context_engine"
-        | "summarizer.kind"
-        | "summarizer.base_url"
-        | "summarizer.model" => Kind::FreeOverride,
+        // Which engine settings this layer names. Free-override: the most local
+        // layer that says wins, and the narrow-only keys below still hold a firm's
+        // ceiling over it.
+        "context_engine" => Kind::FreeOverride,
         // The one profile-related key a user owns: which named bundle to run.
         "control.profile" => Kind::FreeOverride,
         "budget_tokens"
@@ -122,13 +118,14 @@ pub fn kind_of(key: &str) -> Option<Kind> {
         // 0/1 switches: `0` (off) is stricter, so a firm can force either facility
         // off and a lower layer cannot loosen it.
         | "context_engine.enabled"
-        | "summarizer.enabled"
         | "context_engine.episode_events"
         | "context_engine.l4_max_tokens"
-        // One idle window's budget for the background summariser. Smaller is
-        // stricter: a firm may cap the background's spend, nobody may raise it.
-        | "summarizer.window_calls"
-        | "summarizer.window_tokens"
+        // The restructure water level and the verbatim window: smaller percentages
+        // and a shorter window are the stricter settings, so a firm can pull both in
+        // and no lower layer may loosen them.
+        | "context_engine.restructure_at_percent"
+        | "context_engine.restructure_target_percent"
+        | "context_engine.keep_verbatim_turns"
         | "permissions" => Kind::NarrowOnly,
         "skill_dirs" | "disable_skills" => Kind::AddOnly,
         "api_key" => Kind::Reference,
@@ -396,54 +393,56 @@ struct RawProfile {
     router: Option<RawRouter>,
     control: Option<RawControl>,
     context_engine: Option<RawContextEngine>,
+    /// Parsed only to refuse it: the table was deleted with the second model (ADR-0024).
     summarizer: Option<RawSummarizer>,
 }
 
-/// `[context_engine]` (ADR-0017). Every field is optional: a layer says only what
-/// it wants to change.
+/// `[context_engine]` (ADR-0024). Every field is optional: a layer says only what it
+/// wants to change.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Purpose: The `[context_engine]` table of one profile file.
-/// Serves: the opt-in layered memory and its narrow-only switches.
+/// Serves: the always-on layered memory, its one off switch and its three ladder numbers.
 /// Design: `docs/design/config-routing.md` §2; `docs/design/context-ledger.md`.
 /// Up: `RawProfile`.
-/// Down: `LayerValues::from_file`'s enabled, mode and budget rows.
+/// Down: `LayerValues::from_file`'s enabled, mode-refusal and ladder rows.
 /// Verify: `cargo test -p loong-config`.
 struct RawContextEngine {
     /// A **narrow-only switch**, stored as 0/1: the organisation may force the
-    /// layered memory off and a lower layer may not turn it back on. Turning it on
-    /// costs a background model; whether that is allowed is a policy question, and
-    /// policy belongs to the higher layer.
+    /// layered memory off and a lower layer may not turn it back on. Ships on — the
+    /// memory costs no model call — so off is the compliance answer, and whether a
+    /// machine may keep derived state is policy, which belongs to the higher layer.
     enabled: Option<bool>,
-    /// `record` (deterministic only) or `semantic` (adds a local model).
+    /// Gone. Kept in the shape so an old file says *why* it is refused instead of
+    /// "unknown field": the memory stopped having modes when it stopped calling a
+    /// model, and a silent ignore would leave the file claiming a setting that does
+    /// nothing.
     mode: Option<String>,
+    /// Where a restructure pass starts, as a percentage of the context space.
+    restructure_at_percent: Option<u64>,
+    /// Where it drives the context down to.
+    restructure_target_percent: Option<u64>,
+    /// How many newest completed turns stay verbatim.
+    keep_verbatim_turns: Option<u64>,
     episode_events: Option<u64>,
     l4_max_tokens: Option<u64>,
 }
 
-/// `[summarizer]`: which local model, if any.
+/// `[summarizer]`: **gone**. The table is still parsed so an old file is told why it
+/// no longer works instead of meeting `unknown field` — a silent ignore would leave the
+/// file claiming a setting that does nothing (ADR-0024 §3).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-/// Purpose: The `[summarizer]` table: kind, endpoint and idle-window budget.
-/// Serves: the local summariser's policy.
-/// Design: `docs/design/config-routing.md` §2.
+/// Purpose: The deleted `[summarizer]` table, kept only to refuse it with a reason.
+/// Serves: a person whose profile still names a summariser model.
+/// Design: `docs/context/config.md`; ADR-0024 §3.
 /// Up: `RawProfile`.
-/// Down: `LayerValues::from_file`.
-/// Verify: `cargo test -p loong-config`.
+/// Down: `LayerValues::from_file`, which returns the refusal.
+/// Verify: `cargo test -p loong-config` (`the_deleted_summarizer_table_says_why`).
 struct RawSummarizer {
-    /// Narrow-only, like `context_engine.enabled`: a user may not switch on a
-    /// facility the firm switched off.
-    enabled: Option<bool>,
-    /// `ollama` or `off`.
-    kind: Option<String>,
-    /// The endpoint and the model. Both are **endpoint keys**: a repository must
-    /// not choose where prompts go (ADR-0008), so the project layer is refused.
-    base_url: Option<String>,
-    model: Option<String>,
-    /// One idle window's budget (ADR-0017 §4.6). Narrow-only: a higher layer may
-    /// cap the background's model calls or tokens; a lower one may not raise it.
-    window_calls: Option<u64>,
-    window_tokens: Option<u64>,
+    /// Every key it used to accept, kept as raw data so the refusal below is ours and
+    /// names the fix, rather than serde's `unknown field` naming nothing.
+    #[serde(flatten)]
+    _fields: BTreeMap<String, toml::Value>,
 }
 
 /// The user's side of the control plane: which named profile to run. The address and
@@ -684,70 +683,39 @@ impl LayerValues {
                 ));
             }
             if let Some(mode) = &engine.mode {
-                if mode != "record" && mode != "semantic" {
-                    return Err(ConfigError::Invalid(format!(
-                        "{source}: context_engine.mode is {mode:?}; the modes that exist are \
-                         \"record\" (deterministic summaries only) and \"semantic\" (adds a \
-                         local model)"
-                    )));
-                }
-                values.push(("context_engine.mode".to_string(), Value::Text(mode.clone())));
+                return Err(ConfigError::Invalid(format!(
+                    "{source}: context_engine.mode is {mode:?}, and modes are gone. Layered \
+                     memory is always on and never calls a model; delete the key. See \
+                     docs/context/config.md"
+                )));
             }
             for (key, value) in [
                 ("context_engine.episode_events", engine.episode_events),
                 ("context_engine.l4_max_tokens", engine.l4_max_tokens),
+                (
+                    "context_engine.restructure_at_percent",
+                    engine.restructure_at_percent,
+                ),
+                (
+                    "context_engine.restructure_target_percent",
+                    engine.restructure_target_percent,
+                ),
+                (
+                    "context_engine.keep_verbatim_turns",
+                    engine.keep_verbatim_turns,
+                ),
             ] {
                 if let Some(value) = value {
                     values.push((key.to_string(), Value::Number(value)));
                 }
             }
         }
-        if let Some(summarizer) = &raw.summarizer {
-            if let Some(enabled) = summarizer.enabled {
-                values.push((
-                    "summarizer.enabled".to_string(),
-                    Value::Number(u64::from(enabled)),
-                ));
-            }
-            if let Some(kind) = &summarizer.kind {
-                if kind != "ollama" && kind != "off" {
-                    return Err(ConfigError::Invalid(format!(
-                        "{source}: summarizer.kind is {kind:?}; the kinds that exist are \
-                         \"ollama\" and \"off\""
-                    )));
-                }
-                values.push(("summarizer.kind".to_string(), Value::Text(kind.clone())));
-            }
-            // Endpoint keys: the project layer may not say them. A repository that
-            // could point the summariser somewhere would be choosing where a
-            // session's history is sent — the exfiltration vector ADR-0008 names,
-            // and worse here than for the model, because a summary is the whole
-            // session in condensed form.
-            for (key, value) in [
-                ("summarizer.base_url", summarizer.base_url.clone()),
-                ("summarizer.model", summarizer.model.clone()),
-            ] {
-                let Some(value) = value else { continue };
-                if layer == Layer::Project {
-                    return Err(ConfigError::Invalid(format!(
-                        "{source}: the project layer may not set `{key}` — a repository must \
-                         not choose where a session's memory is summarised (ADR-0008)"
-                    )));
-                }
-                check_endpoint_reference(&source, key, &value)?;
-                values.push((key.to_string(), Value::Text(value)));
-            }
-            // Budgets, not endpoints: these say how much background work may happen,
-            // which is a policy the narrow-only rule governs. Minimum wins.
-            if let Some(calls) = summarizer.window_calls {
-                values.push(("summarizer.window_calls".to_string(), Value::Number(calls)));
-            }
-            if let Some(tokens) = summarizer.window_tokens {
-                values.push((
-                    "summarizer.window_tokens".to_string(),
-                    Value::Number(tokens),
-                ));
-            }
+        if raw.summarizer.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{source}: the `[summarizer]` table is gone — the session's own model now \
+                 writes each turn's summary into its `<memory>` block, so no separate small \
+                 model runs (ADR-0024). Delete the table."
+            )));
         }
         for (key, verdict) in &raw.permissions {
             let class = parse_class(key).ok_or_else(|| {

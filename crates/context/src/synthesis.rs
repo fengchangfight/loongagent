@@ -4,7 +4,7 @@
 //!
 //! # Contract
 //! - **Design:** `docs/context/pipeline.md` §6.4; `docs/context/recall.md` §7.1; `docs/design/context-ledger.md` §2.
-//! - **Upstream:** `crate::worker::step` and the kernel's `ContextEngine::refresh` call `Store::digest_domains`; `context_explain` and `loongagent context status` call `Store::global_map`.
+//! - **Upstream:** the kernel's `ContextEngine::refresh` calls `Store::digest_domains`; `context_explain` and `loongagent context status` call `Store::global_map`.
 //! - **Downstream:** The kernel carries `GlobalMap.content` in the foreground; `crate::summaries::put_summary` stores the L3 rows.
 //! - **Verify:** `cargo test -p loong-context` · `./scripts/check.sh`.
 
@@ -263,9 +263,9 @@ impl Store {
     /// Purpose: Build L3 maps for domains that have changed and write them as summaries.
     /// Serves: the same "only re-derive what is behind" rule as L2, one level up.
     /// Design: `docs/context/pipeline.md` §6.4.
-    /// Up: `crate::worker::step`, the kernel's `ContextEngine::refresh` and `loongagent context rebuild`.
+    /// Up: the kernel's `ContextEngine::refresh` and `loongagent context rebuild`.
     /// Down: `Store::summaries_at`, `domains_of`, `render_domain`, `l3_summary`, `same_l3` and `Store::put_summary`.
-    /// Verify: `cargo test -p loong-context --test synthesis the_worker_keeps_the_maps_current`.
+    /// Verify: `cargo test -p loong-context --test synthesis the_maps_stay_current_as_the_session_grows`.
     /// Build the L3 maps from the L2 episodes and write them as summaries.
     ///
     /// A domain's L3 is re-derived when its episodes have changed and not
@@ -361,7 +361,7 @@ fn l3_summary(id: &str, map: &DomainMap, content: String) -> Summary {
 }
 
 /// Purpose: Whether an L3 candidate says the same thing as the stored row.
-/// Serves: an unchanged domain map being skipped, so the worker can idle.
+/// Serves: an unchanged domain map being skipped, so a step boundary with nothing new costs nothing.
 /// Design: `docs/context/pipeline.md` §6.4.
 /// Up: `Store::digest_domains`.
 /// Down: Compares the fields; no other callee.

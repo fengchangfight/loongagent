@@ -168,8 +168,6 @@
           "tokens": 1
         }
       ],
-      "memory_mode": "<string>",
-      "memory_summarizer": "<string>",
       "memory_degraded": "<string>",
       "memory_layers": [
         {
@@ -179,32 +177,16 @@
           "tokens": 1
         }
       ],
-      "memory_worker": {
-        "state": "<string>",
-        "windows": 1,
-        "model_calls": 1,
-        "enriched": 1,
-        "failed": 1,
-        "pending": 1,
-        "deferrals": 1,
-        "last_error": "<string>"
-      }
+      "memory_restructure_at_percent": 1,
+      "memory_restructure_target_percent": 1,
+      "memory_ridge_lines": 1,
+      "memory_verbatim_turns": 1
     },
     "ContextLayer": {
       "level": 1,
       "scope": "<string>",
       "count": 1,
       "tokens": 1
-    },
-    "ContextWorker": {
-      "state": "<string>",
-      "windows": 1,
-      "model_calls": 1,
-      "enriched": 1,
-      "failed": 1,
-      "pending": 1,
-      "deferrals": 1,
-      "last_error": "<string>"
     },
     "ContextCategory": {
       "category": "<string>",

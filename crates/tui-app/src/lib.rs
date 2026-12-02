@@ -4770,13 +4770,10 @@ impl App {
         // memory carries its reason on the bar itself (`记忆 ⚠ 降级：…`), so the user
         // never has to open the panel to learn why.
         if let Some(context) = &self.context {
-            if !context.memory_mode.is_empty() {
+            if context.memory_restructure_at_percent > 0 {
                 hints.push(Span::raw("  "));
                 if context.memory_degraded.is_empty() {
-                    hints.push(Span::styled(
-                        format!("记忆 {}", context.memory_mode),
-                        MARK_QUIET,
-                    ));
+                    hints.push(Span::styled("记忆 开", MARK_QUIET));
                 } else {
                     hints.push(Span::styled(
                         format!("记忆 ⚠ 降级：{}", context.memory_degraded),
@@ -4801,25 +4798,25 @@ fn friendly_failure(message: &str) -> String {
     }
 }
 
-/// Purpose: Draw the layered memory's mode, layer counts, worker statistics and every degradation, keeping off distinct from not-yet-produced.
+/// Purpose: Draw the memory's on/off state, layer counts, ladder posture and every degradation, keeping off distinct from not-yet-produced.
 /// Serves: `draw_context`.
 /// Design: `docs/context/status.md` §11.1; `docs/design/surfaces.md` §3.
 /// Up: `App::draw_context`.
 /// Down: no call; it builds the panel's lines from `ContextExplain`.
 /// Verify: `cargo test -p loong-tui-app`.
-/// The layered memory's own state, as the debug panel draws it (ADR-0017 §10, §11.1).
 ///
-/// The honest part is what it does **not** do: it reads `memory_mode` rather than
-/// looking for a `cognitive_map` entry in the ledger. A semantic session's first
-/// turns have no map yet, and a panel that read "no map" as "engine off" would be
+/// The honest part is what it does **not** do: it reads `memory_restructure_at_percent`
+/// — the switch the restructure pass itself reads — rather than looking for a
+/// `cognitive_map` entry in the ledger or for a mode string. A new session's first
+/// turns have no map yet, and a panel that read "no map" as "memory off" would be
 /// unable to tell a feature that is off from one that has simply not produced
-/// anything — which is the dishonest display this design exists to avoid.
+/// anything yet.
 ///
-/// Degradation is always shown: a memory that quietly fell back to its digests is
-/// a memory whose answers are thinner than they look.
+/// Degradation is always shown: a memory that quietly fell back to its stubs is a
+/// memory whose answers are thinner than they look.
 fn memory_lines(explained: &loong_schema::generated::ContextExplain) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if explained.memory_mode.is_empty() {
+    if explained.memory_restructure_at_percent == 0 {
         lines.push(Line::from(vec![
             Span::styled("记忆  ", MARK_QUIET),
             Span::styled(
@@ -4833,20 +4830,24 @@ fn memory_lines(explained: &loong_schema::generated::ContextExplain) -> Vec<Line
         return lines;
     }
 
-    let summarizer = if explained.memory_summarizer.is_empty() {
-        "无（记录模式）".to_string()
-    } else {
-        explained.memory_summarizer.clone()
-    };
     lines.push(Line::from(vec![
         Span::styled("记忆  ", MARK_QUIET),
         Span::styled(
-            explained.memory_mode.clone(),
+            "开",
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("  摘要器 {summarizer}"), MARK_QUIET),
+        Span::styled(
+            format!(
+                "  重组 {}% → {}% · 逐字 {} 轮 · 山脊 {} 行",
+                explained.memory_restructure_at_percent,
+                explained.memory_restructure_target_percent,
+                explained.memory_verbatim_turns,
+                explained.memory_ridge_lines
+            ),
+            MARK_QUIET,
+        ),
     ]));
 
     // Counts first, because "how much memory is there" is the question; tokens are
@@ -4878,17 +4879,7 @@ fn memory_lines(explained: &loong_schema::generated::ContextExplain) -> Vec<Line
     }
     lines.push(Line::from(spans));
 
-    let worker = &explained.memory_worker;
-    lines.push(
-        Line::from(format!(
-            "        后台 {} · {} 次调用 · {} 条已整理 · {} 条待处理 · {} 条延后",
-            worker.state, worker.model_calls, worker.enriched, worker.pending, worker.deferrals
-        ))
-        .style(MARK_QUIET),
-    );
-
-    // Degradation is never optional. The engine-level reason and the worker's last
-    // error are both shown when they are different facts.
+    // Degradation is never optional.
     if !explained.memory_degraded.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("        降级：", Style::default().fg(Color::Yellow)),
@@ -4897,20 +4888,6 @@ fn memory_lines(explained: &loong_schema::generated::ContextExplain) -> Vec<Line
                 Style::default().fg(Color::Yellow),
             ),
         ]));
-    }
-    if !worker.last_error.is_empty() && !explained.memory_degraded.contains(&worker.last_error) {
-        lines.push(Line::from(vec![
-            Span::styled("        上次错误：", Style::default().fg(Color::Yellow)),
-            Span::styled(
-                worker.last_error.clone(),
-                Style::default().fg(Color::Yellow),
-            ),
-        ]));
-    } else if worker.failed > 0 && explained.memory_degraded.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            format!("        {} 条整理失败", worker.failed),
-            Style::default().fg(Color::Yellow),
-        )]));
     }
     lines
 }

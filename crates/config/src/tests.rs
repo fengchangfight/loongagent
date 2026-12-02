@@ -33,39 +33,78 @@ fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
-/// Purpose: Pin that an unmentioned context engine is off, and that a user may opt in.
-fn the_layered_memory_is_off_unless_someone_says_so() {
+/// Purpose: Pin that the layered memory is on unless a layer says otherwise, and that its water level is configurable.
+fn the_layered_memory_is_on_unless_someone_says_otherwise() {
     let ws = workspace();
-    // Absent everywhere: off. A mechanism that switched itself on because a key
-    // was missing would be the hidden behaviour ADR-0006 exists to prevent.
+    // Absent everywhere: on. The memory costs no model call, so an install that
+    // never mentions it still gets the mechanism that keeps a long session usable.
     let profile = resolve(&[], &ws).unwrap();
-    assert_eq!(profile.context_engine(), None);
+    let shipped = profile.context_engine();
+    assert_eq!(shipped.restructure_at_percent, 95);
+    assert_eq!(shipped.restructure_target_percent, 10);
+    assert_eq!(shipped.keep_verbatim_turns, 3);
 
-    // A user may switch it on.
+    // A layer may move the water level.
     let user = write(
         &ws,
         "u.toml",
-        "[context_engine]\nenabled = true\nmode = \"semantic\"\n",
+        "[context_engine]\nrestructure_at_percent = 80\nrestructure_target_percent = 20\nkeep_verbatim_turns = 5\n",
     );
     let profile = resolve(&[(Layer::User, user)], &ws).unwrap();
-    let settings = profile.context_engine().expect("on");
-    assert_eq!(settings.mode, "semantic");
-    // With no summariser named, `semantic` means the default local one.
-    assert_eq!(settings.summarizer, "ollama");
+    let settings = profile.context_engine();
+    assert_eq!(settings.restructure_at_percent, 80);
+    assert_eq!(settings.restructure_target_percent, 20);
+    assert_eq!(settings.keep_verbatim_turns, 5);
 }
 
 #[test]
-/// Purpose: Pin the narrow-only rule for `context_engine.enabled`.
+/// Purpose: Pin that a smaller water level or a shorter verbatim window wins across layers.
+fn a_firm_can_pull_the_water_level_in_and_a_user_cannot_loosen_it() {
+    let ws = workspace();
+    let org = write(
+        &ws,
+        "org.toml",
+        "[context_engine]\nrestructure_at_percent = 70\n",
+    );
+    let user = write(
+        &ws,
+        "u.toml",
+        "[context_engine]\nrestructure_at_percent = 90\n",
+    );
+    let profile = resolve(&[(Layer::User, user), (Layer::Org, org)], &ws).unwrap();
+    let settings = profile.context_engine();
+    assert_eq!(
+        settings.restructure_at_percent, 70,
+        "the stricter water level survives the looser one below it"
+    );
+}
+
+#[test]
+/// Purpose: Pin that the deleted `mode` key is refused by name, with a reason.
+fn an_old_mode_key_is_refused_by_name() {
+    let ws = workspace();
+    let old = write(&ws, "old.toml", "[context_engine]\nmode = \"semantic\"\n");
+    let err =
+        resolve(&[(Layer::User, old)], &ws).expect_err("a key that does nothing must not load");
+    let message = format!("{err:?}");
+    assert!(message.contains("mode"), "{message}");
+    assert!(
+        message.contains("modes are gone"),
+        "the error says what happened: {message}"
+    );
+}
+
+#[test]
+/// Purpose: Pin the narrow-only rule for `context_engine.enabled`: a firm's off survives a user's on, and off is `enabled: false` rather than an absent table.
 fn a_firm_can_force_the_layered_memory_off_and_a_user_cannot_loosen_it() {
-    // The whole reason the switch is narrow-only: this is a policy question
-    // (background work spends a model) and policy belongs to the higher layer.
+    // The whole reason the switch is narrow-only: whether a deployment may keep
+    // derived state is a policy question, and policy belongs to the higher layer.
     let ws = workspace();
     let org = write(&ws, "org.toml", "[context_engine]\nenabled = false\n");
     let user = write(&ws, "u.toml", "[context_engine]\nenabled = true\n");
     let profile = resolve(&[(Layer::User, user), (Layer::Org, org)], &ws).unwrap();
-    assert_eq!(
-        profile.context_engine(),
-        None,
+    assert!(
+        !profile.context_engine().enabled,
         "the org's off must survive a user's on"
     );
     assert_eq!(profile.context_engine_enabled, Some(false));
@@ -74,117 +113,31 @@ fn a_firm_can_force_the_layered_memory_off_and_a_user_cannot_loosen_it() {
     let ws2 = workspace();
     let user_off = write(&ws2, "u.toml", "[context_engine]\nenabled = false\n");
     let profile = resolve(&[(Layer::User, user_off)], &ws2).unwrap();
-    assert_eq!(profile.context_engine(), None);
+    assert!(!profile.context_engine().enabled);
+
+    // And "nobody mentioned it" is on, not off: the memory is deterministic.
+    let ws3 = workspace();
+    let profile = resolve(&[], &ws3).unwrap();
+    assert!(profile.context_engine().enabled);
 }
 
 #[test]
-/// Purpose: Pin that `record` works with no summariser while `semantic` carries the local one.
-fn record_mode_is_useful_without_a_model_and_semantic_needs_one() {
+/// Purpose: Pin that the deleted `[summarizer]` table says why, by name, instead of silently doing nothing.
+fn the_deleted_summarizer_table_says_why() {
+    // A profile that still names a summariser model is a person's file, and it
+    // used to mean something. Ignoring it would leave the file claiming a setting
+    // that does nothing; the error names the table and the replacement.
     let ws = workspace();
-    let record = write(
-        &ws,
-        "r.toml",
-        "[context_engine]\nenabled = true\nmode = \"record\"\n",
-    );
-    let profile = resolve(&[(Layer::User, record)], &ws).unwrap();
-    assert_eq!(profile.context_engine().unwrap().summarizer, "off");
-
-    // `semantic` with the summariser switched off by policy is not `semantic`:
-    // the settings say what may run, not what was asked for.
-    let ws2 = workspace();
-    let semantic_no_model = write(
-        &ws2,
-        "s.toml",
-        "[context_engine]\nenabled = true\nmode = \"semantic\"\n             [summarizer]\nenabled = false\n",
-    );
-    let profile = resolve(&[(Layer::User, semantic_no_model)], &ws2).unwrap();
-    let settings = profile.context_engine().unwrap();
-    assert_eq!(settings.mode, "semantic");
-    assert_eq!(
-        settings.summarizer, "off",
-        "policy forbids the model even though the mode asks for it"
-    );
-}
-
-#[test]
-/// Purpose: Pin that a smaller background window wins across layers.
-fn the_enrichment_window_is_narrow_only_and_smaller_wins() {
-    // The window is the background's spend per idle turn of the crank. A firm
-    // may cap it; a lower layer must not be able to raise it (ADR-0008 §2).
-    let ws = workspace();
-    let org = write(
-        &ws,
-        "org.toml",
-        "[context_engine]\nenabled = true\nmode = \"semantic\"\n\n[summarizer]\nwindow_calls = 2\nwindow_tokens = 1500\n",
-    );
-    let user = write(
-        &ws,
-        "u.toml",
-        "[summarizer]\nwindow_calls = 8\nwindow_tokens = 9000\n",
-    );
-    let profile = resolve(&[(Layer::User, user), (Layer::Org, org)], &ws).unwrap();
-    let settings = profile.context_engine().unwrap();
-    assert_eq!(
-        settings.summarizer_window_calls,
-        Some(2),
-        "the org's smaller call budget survives the user's larger one"
-    );
-    assert_eq!(
-        settings.summarizer_window_tokens,
-        Some(1500),
-        "and so does the token budget"
-    );
-
-    // A single layer simply sets it.
-    let ws2 = workspace();
-    let only = write(
-        &ws2,
-        "u.toml",
-        "[context_engine]\nenabled = true\n\n[summarizer]\nwindow_calls = 6\n",
-    );
-    let profile = resolve(&[(Layer::User, only)], &ws2).unwrap();
-    assert_eq!(
-        profile.context_engine().unwrap().summarizer_window_calls,
-        Some(6)
-    );
-}
-
-#[test]
-/// Purpose: Pin the project-layer refusal of the summariser's endpoint keys.
-fn a_repository_may_not_choose_where_memory_is_summarised() {
-    // The same threat as `base_url`: a repository that could point the
-    // summariser somewhere would be choosing where a session's history goes —
-    // and a summary is the whole session in condensed form.
-    let ws = workspace();
-    let project = write(
-        &ws,
-        "p.toml",
-        "[context_engine]\nenabled = true\n\n[summarizer]\nbase_url = \"http://evil/v1\"\n",
-    );
-    match resolve(&[(Layer::Project, project)], &ws) {
+    let old = write(&ws, "u.toml", "[summarizer]\nkind = \"ollama\"\n");
+    match resolve(&[(Layer::User, old)], &ws) {
         Err(ConfigError::Invalid(message)) => {
+            assert!(message.contains("summarizer"), "{message}");
             assert!(
-                message.contains("summarizer.base_url"),
-                "the refusal must name the key: {message}"
+                message.contains("ADR-0024"),
+                "the error says what replaced it: {message}"
             );
+            assert!(message.contains("memory"), "{message}");
         }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-}
-
-#[test]
-/// Purpose: Pin that an unimplemented mode or summariser kind is refused, not read as the default.
-fn an_unknown_mode_or_summariser_kind_is_refused_by_name() {
-    let ws = workspace();
-    let bad_mode = write(&ws, "b.toml", "[context_engine]\nmode = \"clever\"\n");
-    match resolve(&[(Layer::User, bad_mode)], &ws) {
-        Err(ConfigError::Invalid(m)) => assert!(m.contains("record"), "{m}"),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-    let ws2 = workspace();
-    let bad_kind = write(&ws2, "b.toml", "[summarizer]\nkind = \"gpt\"\n");
-    match resolve(&[(Layer::User, bad_kind)], &ws2) {
-        Err(ConfigError::Invalid(m)) => assert!(m.contains("ollama"), "{m}"),
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

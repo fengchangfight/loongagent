@@ -1,9 +1,9 @@
-//! Purpose: Two writers on one sidecar: the foreground and the enrichment worker must queue, not fail.
+//! Purpose: Two writers on one sidecar must queue, not fail — the kernel's kernel and a second handle like `loong context rebuild`.
 //!
-//! Serves: the design's two-connection arrangement, with a control showing that the waiting property is the crate's guarantee rather than a driver default.
+//! Serves: the busy-timeout guarantee, with a control showing that the waiting property is the crate's promise rather than a driver default.
 //!
 //! # Contract
-//! - **Design:** `docs/context/status.md` §11.1; `docs/context/pipeline.md` §6.6.
+//! - **Design:** `docs/context/data-model.md` §5.2; `docs/context/status.md` §11.1.
 //! - **Upstream:** `loong_context::Store` and a raw `rusqlite::Connection` in the control test.
 //! - **Downstream:** `Store::put_summary`, the busy-timeout pragma and SQLite's short write transactions.
 //! - **Verify:** `cargo test -p loong-context --test two_writers`.

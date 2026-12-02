@@ -131,8 +131,7 @@ request before it is sent.
 - The protocol is additive: older `cost.recorded` events lack the new fields and
   are read as `cache_reported = false`, `price_basis = "unknown"` — their token
   counts still add up, and no old log is rewritten.
-- `/cost` covers the **turn loop's** model calls. The optional context summariser
-  calls a local Ollama model from its own background worker; those tokens are not
-  `cost.recorded` events, because they are not part of the conversation's prompt
-  and no vendor bills them. Its calls are still visible in the context panel's
-  worker counters.
+- `/cost` covers **every** model call, and since ADR-0024 the memory makes none of its
+  own: the turn's summary is written by the same model in the same call, as a `<memory>`
+  block at the end of the reply. There is no second endpoint to bill and no background
+  worker to hide calls in.

@@ -344,26 +344,20 @@ fn merge(layers: &[LayerValues]) -> Result<Profile, ConfigError> {
             ("context_engine.enabled", Value::Number(n)) => {
                 profile.context_engine_enabled = Some(*n != 0)
             }
-            ("context_engine.mode", Value::Text(v)) => {
-                profile.context_engine_mode = Some(v.clone())
+            ("context_engine.restructure_at_percent", Value::Number(n)) => {
+                profile.context_engine_restructure_at_percent = Some(*n)
+            }
+            ("context_engine.restructure_target_percent", Value::Number(n)) => {
+                profile.context_engine_restructure_target_percent = Some(*n)
+            }
+            ("context_engine.keep_verbatim_turns", Value::Number(n)) => {
+                profile.context_engine_keep_verbatim_turns = Some(*n as usize)
             }
             ("context_engine.episode_events", Value::Number(n)) => {
                 profile.context_engine_episode_events = Some(*n as usize)
             }
             ("context_engine.l4_max_tokens", Value::Number(n)) => {
                 profile.context_engine_l4_tokens = Some(*n)
-            }
-            ("summarizer.enabled", Value::Number(n)) => profile.summarizer_enabled = Some(*n != 0),
-            ("summarizer.kind", Value::Text(v)) => profile.summarizer_kind = Some(v.clone()),
-            ("summarizer.base_url", Value::Text(v)) => {
-                profile.summarizer_base_url = Some(v.clone())
-            }
-            ("summarizer.model", Value::Text(v)) => profile.summarizer_model = Some(v.clone()),
-            ("summarizer.window_calls", Value::Number(n)) => {
-                profile.summarizer_window_calls = Some(*n as usize)
-            }
-            ("summarizer.window_tokens", Value::Number(n)) => {
-                profile.summarizer_window_tokens = Some(*n)
             }
             // Models are collected after this loop, in declaration order — see below.
             (key, Value::Model(_)) if key.starts_with("models.") => {}

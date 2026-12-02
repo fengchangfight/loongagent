@@ -79,7 +79,7 @@ mod context_command_tests {
         Args::parse(&["--session".to_string(), session.display().to_string()]).expect("args parse")
     }
 
-    /// Purpose: A missing store is reported as the engine being off, not as an empty memory.
+    /// Purpose: A missing store is reported as "not built yet", never as an empty memory.
     #[test]
     fn status_names_the_store_and_says_the_memory_is_off_rather_than_empty() {
         // The distinction that matters most: "the engine is off" and "the memory is
@@ -92,8 +92,12 @@ mod context_command_tests {
         let message = missing.unwrap_err();
         assert!(message.contains("no context store"), "{message}");
         assert!(
-            message.contains("off unless a profile turns it on"),
+            message.contains("on by default"),
             "the message must say *why* it is missing, not just that it is: {message}"
+        );
+        assert!(
+            message.contains("enabled = false"),
+            "and name the one way an install ends up without one: {message}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -156,8 +160,9 @@ fn open_context_store(session: &Path, create: bool) -> Result<loong_context::Sto
     if !create && !store_path.exists() {
         return Err(format!(
             "no context store for this session yet ({} is absent).\n\
-             The layered memory is off unless a profile turns it on, and the store is \
-             built the first time a session runs with it enabled.\n\
+             The layered memory is on by default and the store is built the first time a \
+             session runs; if `[context_engine] enabled = false` somewhere, no store is \
+             ever built.\n\
              `loongagent context rebuild` builds it from the log now.",
             store_path.display()
         ));
@@ -171,7 +176,7 @@ fn open_context_store(session: &Path, create: bool) -> Result<loong_context::Sto
 /// Serves: `loongagent context status`, the diagnostic that must not diagnose by rebuilding.
 /// Design: `docs/context/data-model.md` §5.2 (the tables this report reads).
 /// Up: `main.rs`'s `context` → `status` arm; no other caller.
-/// Down: `open_context_store` and `Store::{verify, summary_count, global_map, summaries_at, pending_synthesis}`.
+/// Down: `open_context_store` and `Store::{verify, summary_count, global_map, turn_summaries_in}`.
 /// Verify: `cargo test -p loongagent`.
 /// What the layered memory currently holds, and what it has spent getting there.
 pub(crate) fn context_status(args: Args) -> Result<(), String> {
@@ -207,29 +212,20 @@ pub(crate) fn context_status(args: Args) -> Result<(), String> {
         _ => "0".to_string(),
     };
     println!("{:<10} {l4}", "L4 map");
+    // The ridge: how many finished turns it holds, and who wrote each line. With no
+    // summariser left (ADR-0024) a line is either the session's own model's account of
+    // the turn or the skeleton the kernel writes when the model wrote none — and a
+    // person reading this needs to know when the second outnumbers the first.
+    let ridges = store
+        .turn_summaries_in(0, u64::MAX)
+        .map_err(|e| e.to_string())?;
+    let skeleton = ridges.iter().filter(|(line, _)| line.degraded).count();
+    println!("{:<10} {} 行", "L1 ridge", ridges.len());
     println!(
-        "enrich     {} pending, {} degraded",
-        store.pending_synthesis().map_err(|e| e.to_string())?,
-        store.degraded_synthesis().map_err(|e| e.to_string())?,
+        "producers  {} 模型写的, {} 骨架",
+        ridges.len() - skeleton,
+        skeleton
     );
-    // Which model wrote which part, so "the memory is thin" can be told apart from
-    // "the memory was never enriched". A failure also starts with `digest+model:` —
-    // counting it as "enriched" made one degraded episode print as both enriched and
-    // failed, which is exactly the kind of number a person would read the wrong way.
-    let summaries = store.summaries_at(2, 10_000).map_err(|e| e.to_string())?;
-    let deterministic = summaries
-        .iter()
-        .filter(|s| s.producer == "deterministic")
-        .count();
-    let failed = summaries
-        .iter()
-        .filter(|s| s.producer.contains("(failed:"))
-        .count();
-    let enriched = summaries
-        .iter()
-        .filter(|s| s.producer.starts_with("digest+model:") && !s.producer.contains("(failed:"))
-        .count();
-    println!("producers  {deterministic} deterministic, {enriched} enriched, {failed} failed");
     if !report.is_healthy() {
         println!(
             "\n⚠ derived state is not healthy: {} missing atom(s), {} orphan link(s). \

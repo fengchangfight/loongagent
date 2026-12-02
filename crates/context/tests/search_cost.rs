@@ -255,9 +255,9 @@ fn console_session(path: &PathBuf, tasks: usize) {
 }
 
 /// Purpose: Measure that staying current costs what was appended, not the length of the log.
-/// The claim the resident worker rests on: staying current costs a function of
+/// The claim the step-boundary sync rests on: staying current costs a function of
 /// what was *appended*, not of how long the session has been running. If this
-/// regresses, a worker on a long session becomes a worker that re-reads it, which
+/// regresses, a long session becomes one that re-reads itself, which
 /// is the thing `tail.rs` exists to prevent.
 ///
 /// Run with `cargo test -p loong-context --test search_cost -- --ignored --nocapture`.

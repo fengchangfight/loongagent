@@ -45,9 +45,9 @@ stale local org file.
 | `User` | `~/.loongagent/profile.toml` | the person |
 | `Session` | `--profile FILE`, plus this run's facts | this invocation |
 
-Local is the default. `local_layer_paths` returns project, `local.toml` and session — **no
-org file, no pack**. `--centered` selects managed; `--local` states the default and conflicts
-with it. Both lists live in `crates/config/src/paths.rs`; `Args::layers` is where they diverge.
+Local is the default: `local_layer_paths` returns project, `local.toml` and session — **no org
+file, no pack**. `--centered` selects managed; `--local` states the default and conflicts with
+it. Both lists live in `crates/config/src/paths.rs`.
 
 ## 2. Precedence is a property of the key
 
@@ -57,22 +57,21 @@ follows the kind, never the value's shape:
 
 | Kind | Keys | Rule |
 |---|---|---|
-| **free-override** | `model`, `base_url`, `profile`, `models`, `router.default`, `router.rules`, `mode`, `context_engine.mode`, `control.profile` | the most local layer that sets it wins |
-| **narrow-only** | `budget_tokens`, `keep_newest_tokens`, `max_steps`, `compact_at_percent`, `max_context_size`, `reserved_context_size`, `context_engine.enabled`, `summarizer.enabled`, `context_engine.episode_events`, `context_engine.l4_max_tokens`, `summarizer.window_calls`, `summarizer.window_tokens`, `permissions` | strictest wins, whatever the layer order |
-| **add-only** | `skill_dirs`, `disable_skills` | union across layers; a lower layer may switch off an entry by identity |
-| **reference** | `api_key` | merged by precedence like free-override, but the value must be a reference (`env:NAME`, `file:PATH#KEY`, `keychain:…`, `gateway:…`); a literal is refused |
+| **free-override** | `model`, `base_url`, `profile`, `models`, `router.default`, `router.rules`, `context_engine`, `control.profile` | most local wins |
+| **narrow-only** | `budget_tokens`, `keep_newest_tokens`, `max_steps`, `compact_at_percent`, `max_context_size`, `reserved_context_size`, every `context_engine.*`, `permissions` | strictest wins, whatever the order |
+| **add-only** | `skill_dirs`, `disable_skills` | union; a lower layer may switch an entry off by identity |
+| **reference** | `api_key` | like free-override, but the value must be a reference (`env:NAME`, `file:PATH#KEY`, `keychain:…`, `gateway:…`); a literal is refused |
 
 For narrow-only, numbers are strictest when **smallest** — a smaller budget, fewer steps —
-with one deliberate exception: `reserved_context_size` is strictest when **largest**,
-because reserving more room for the answer is the conservative choice. Verdicts rank `allow <
-ask < deny`; the higher rank is stricter. The two `enabled` switches travel as 0/1 numbers, so
-`0` (off) is the stricter value and a firm can force a facility off. `models.*` is
-free-override, but its `budget_tokens` and `max_context_size` are merged by minimum, so a
-local redefinition cannot lose or widen what an organisation declared.
+except `reserved_context_size`, where **largest** is stricter because more room for the answer
+is the conservative choice. Verdicts rank `allow < ask < deny`. The `enabled` switches travel
+as 0/1 numbers, so `0` (off) is stricter and a firm can force a facility off. `models.*` is
+free-override, but its `budget_tokens` and `max_context_size` merge by minimum, so a local
+redefinition cannot widen what an organisation declared.
 
-A key set by the `control` layer is **locked** against every lower layer. A lower layer that
-tries to change a free-override or reference key is an error naming the pack; a narrow-only
-key may still be narrowed and an add-only key may still be added to. That is what makes
+A key set by the `control` layer is **locked** against every lower layer: changing a
+free-override or reference key is an error naming the pack, while a narrow-only key may still
+be narrowed and an add-only one added to. That is what makes
 "engineers pick a profile, not a vendor" a property rather than advice.
 
 Every resolved key carries provenance: the winning layer, the artifact (`<defaults>`, a file
@@ -84,24 +83,27 @@ profile struct is `deny_unknown_fields`.
 ## 3. The project layer and the mode guard
 
 The project layer is the one a repository controls, so it may not set `model`, `base_url`,
-`api_key`, `mode` or `summarizer.base_url` / `summarizer.model`, and may not define
-`[[models]]` — a repository must not choose where prompts go, where a session is summarised,
+`api_key`, and may not define `[[models]]` — a repository must not choose where prompts go
 or whether an install is managed. Its `skill_dirs` must resolve inside the workspace.
 
+The memory's own section needs no endpoint rule any more: there is no summariser model to
+point anywhere (ADR-0024). `[context_engine]` carries the master switch and the three ladder
+numbers, all narrow-only — a repository can neither turn an install's off switch back on nor
+loosen a firm's water level.
+
 `mode` remains accepted only in `local.toml` or a session file (`mode_is_legitimate`) and is
-refused elsewhere. It no longer selects the stack — the flag/default does — so a repository
-still cannot switch an install out of its firm's policy.
+refused elsewhere; it no longer selects the stack, so a repository cannot switch an install
+out of its firm's policy.
 
 ## 4. Profiles and the signed pack
 
-A **profile** is a named bundle (`NamedProfile`): a name, a description the user is shown
-instead of a model list, the models it offers, and the `Router` between them. A pack
-(`ProfilePack`) carries several profiles plus `default_profile` and `warnings`. The payload is
-TOML, parsed by `profiles_from_payload`; it must define at least one profile and every
-profile at least one model; the only adapter kind is `openai-compat`; and every model the
-router names must be one the profile defines. `ProfilePack::pick` takes the user's chosen
-name, else the pack's default, else the first profile — and refuses an unknown chosen name
-instead of silently running something else.
+A **profile** is a named bundle (`NamedProfile`): a name, a description shown instead of a
+model list, the models it offers, and the `Router` between them. A pack (`ProfilePack`) carries
+several profiles plus `default_profile` and `warnings`. The payload is TOML, parsed by
+`profiles_from_payload`: at least one profile, each with at least one model, `openai-compat`
+the only adapter kind, and every router-named model one the profile defines.
+`ProfilePack::pick` takes the user's chosen name, else the pack's default, else the first
+profile — and refuses an unknown name instead of silently running something else.
 
 The pack travels in the envelope from `crates/pack`: `artifact`, `payload_schema`, `version`,
 `issuer`, `scope`, `issued_at_ms`, `key_id`, `payload`, `signature`. The signature is Ed25519
@@ -113,11 +115,11 @@ that does not verify. The control plane additionally refuses to publish an envel
 artifact is not `loongagent.profiles`.
 
 The private key lives at the control plane. The client pins the public key in `control.toml`;
-when a machine file and a user file both exist, the machine file wins for address and key and
-the user file may supply only the token reference (on an unmanaged install the user file is the
-whole configuration). A fetched pack is cached only after verification, and an unreachable
-control plane falls back to that last verified cache (`from_cache` in `control.synced`). A pack
-carries no expiry, so a machine that never reconnects keeps the last pack it verified.
+when a machine file and a user file both exist, the machine one wins for address and key and
+the user one may supply only the token reference. A fetched pack is cached only after
+verification, and an unreachable control plane falls back to that last verified cache
+(`from_cache` in `control.synced`). A pack carries no expiry, so a machine that never
+reconnects keeps the last pack it verified.
 
 `pack_layer` turns the chosen profile into `models`, `router.default` and `router.rules` for
 the `control` layer. It deliberately does **not** set `control.profile`: which profile to run
@@ -201,50 +203,48 @@ and `context_window` to `None`.
 (`probe_models`, or `probe_models_url` for a native path), and keeps a refused key distinct
 from an unreachable vendor.
 
-`CompletionRequest` is `{messages, tools}`; `CompletionResponse` is `{text, tool_calls, usage}`;
+`CompletionRequest` is `{messages, tools}`; `CompletionResponse` is `{text, tool_calls, usage}`.
 `ChatMessage` is tagged `system` / `user` / `assistant` / `tool`, with calls on the assistant
-message and `call_id` + `output` on the tool one. `ModelError` has `Transport`/`Protocol`; it ends the turn.
+message and `call_id` + `output` on the tool one. `ModelError` has `Transport`/`Protocol`.
 
 `OpenAiCompat` is the only real adapter (`ADAPTER_KINDS` is `["openai-compat"]`). It speaks the
 Chat Completions protocol over HTTP/HTTPS through `loong-http`: `stream: false` for `complete`,
-and `stream: true` with `stream_options.include_usage` for `complete_streaming`. The streamed
-path reassembles text fragments and fragmented tool calls into exactly the response the plain
-path would have produced; a server that ignores `stream` and sends a whole `message` counts as
-one large fragment. `context_window` reports the built window, or `None` when nobody said.
+`stream: true` with `stream_options.include_usage` for `complete_streaming`. The streamed path
+reassembles text fragments and fragmented tool calls into exactly the response the plain path
+would have produced; a server that ignores `stream` and sends a whole `message` counts as one
+large fragment. `context_window` reports the built window, or `None` when nobody said.
 
-Streaming is a **preview, never the record**. Deltas reach `on_delta` and become transient
-`model.delta` notifications; the returned `CompletionResponse` is what the kernel consumes, and
-the final `message.appended` is what the log keeps. `ScriptedModel` is the deterministic test
-double, and `provider = "vendor/model"` is expanded by `crates/config/src/catalog.rs` into an
-endpoint, a model id and a key reference — explicit `base_url`, `model` or key still wins.
+Streaming is a **preview, never the record**: deltas reach `on_delta` and become transient
+`model.delta` notifications, while the returned `CompletionResponse` is what the kernel
+consumes and the final `message.appended` is what the log keeps. `ScriptedModel` is the
+deterministic test double; `provider = "vendor/model"` expands (`crates/config/src/catalog.rs`)
+into an endpoint, a model id and a key reference — an explicit key still wins.
 
 ## 9. Known gaps
 
-- **The gateway is not built.** The router in this document is local and profile-driven;
-  gateway mode's server-side routing policy and intent schema are still deferred by ADR-0005.
-- **The local org file is unsigned by design.** Do not read the `control` layer's guarantee
-  into it; only the verified pack is signed.
-- **The client verifier checks schema, key id and signature, not `artifact` or `scope`.**
-  The control plane refuses to publish the wrong artifact, but `Envelope::verify` alone would
-  accept another artifact id carrying the profiles schema.
+- **The gateway is not built.** The router here is local and profile-driven; gateway mode's
+  server-side routing policy and intent schema are still deferred by ADR-0005.
+- **The local org file is unsigned by design.** Do not read the `control` guarantee into it.
+- **The client verifier checks schema, key id and signature, not `artifact` or `scope`.** The
+  control plane refuses the wrong artifact, but `Envelope::verify` alone would accept another.
 - **MCP trust covers the manifest only.** A server's command and arguments in `mcp.toml` are
-  hashed as part of that file, but a referenced script or binary is not, unlike a hook's
-  shell script.
+  hashed with it, but a referenced script or binary is not, unlike a hook's shell script.
 - **No task class, cost or capability facts.** A rule can read only `context_tokens` and
-  `step`; the intent-based gateway routing ADR-0005 describes is not expressible here.
-- **`model.selected.rule` differs from its schema comment.** The schema says the field is
-  empty when the default applied; the kernel writes `"the router's default"`.
+  `step`; the intent routing ADR-0005 describes is not expressible here.
+- **`model.selected.rule` differs from its schema comment.** The schema says empty when the
+  default applied; the kernel writes `"the router's default"`.
 - **A pack may still carry a literal secret.** `check_pack_secret` accepts it with a warning
-  (ADR-0008's amendment); local configuration files refuse a literal outright.
+  (ADR-0008's amendment); local files refuse a literal outright.
 
 ## 10. Where to read next
 
-- [ADR-0005](../decisions/0005-routing-philosophy.md) — routing follows the keys; why local
-  mode is a picker and gateway mode routes server-side.
+- [ADR-0005](../decisions/0005-routing-philosophy.md) — routing follows the keys; local mode
+  is a picker, gateway mode routes server-side.
 - [ADR-0008](../decisions/0008-configuration-layering.md) — the layers, the four merge kinds,
-  `config explain`, and secrets as references.
-- [ADR-0016](../decisions/0016-pack-distribution.md) — the envelope, Ed25519, the pinned key,
+  `config explain`, secrets as references.
+- [ADR-0016](../decisions/0016-pack-distribution.md) — the envelope, Ed25519, the pinned key
   and the locked `control` layer.
 - [tools-permissions.md](tools-permissions.md) §3 — where the resolved permission ladder
   becomes the PDP's rule string.
-- `crates/config/src/tests.rs` — the layer, merge and mode-guard behaviour pinned by tests. The install sequence is [pack-install.md](flows/pack-install.md).
+- `crates/config/src/tests.rs` — the layer, merge and mode-guard behaviour pinned by tests;
+  the install sequence is [pack-install.md](flows/pack-install.md).

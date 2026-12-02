@@ -1965,9 +1965,7 @@ fn the_first_run_form_collects_three_fields_and_refuses_an_incomplete_one() {
 /// Down: the generated schema types.
 /// Verify: `cargo test -p loong-tui-app`.
 fn explained() -> Box<loong_schema::generated::ContextExplain> {
-    use loong_schema::generated::{
-        ContextCategory, ContextEntry, ContextExplain, ContextLayer, ContextWorker,
-    };
+    use loong_schema::generated::{ContextCategory, ContextEntry, ContextExplain, ContextLayer};
     Box::new(ContextExplain {
         context_tokens: 1700,
         budget_tokens: 128000,
@@ -2004,8 +2002,6 @@ fn explained() -> Box<loong_schema::generated::ContextExplain> {
                 tokens: 400,
             },
         ],
-        memory_mode: "semantic".to_string(),
-        memory_summarizer: "ollama:qwen2.5:7b-instruct".to_string(),
         memory_degraded: String::new(),
         memory_layers: vec![
             ContextLayer {
@@ -2033,27 +2029,21 @@ fn explained() -> Box<loong_schema::generated::ContextExplain> {
                 tokens: 200,
             },
         ],
-        memory_worker: ContextWorker {
-            state: "idle".to_string(),
-            windows: 5,
-            model_calls: 9,
-            enriched: 8,
-            failed: 0,
-            pending: 1,
-            deferrals: 3,
-            last_error: String::new(),
-        },
+        memory_restructure_at_percent: 95,
+        memory_restructure_target_percent: 10,
+        memory_ridge_lines: 8,
+        memory_verbatim_turns: 3,
     })
 }
 
-/// Purpose: A semantic engine that has not produced an L4 map yet: the state that must not be drawn as off.
+/// Purpose: An engine that has not produced an L4 map yet: the state that must not be drawn as off.
 /// Serves: the test that separates an off engine from one that has produced nothing yet.
 /// Design: `docs/design/surfaces.md` §3; `docs/context/status.md` §11.1.
 /// Up: `an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing`.
 /// Down: `explained`.
 /// Verify: `cargo test -p loong-tui-app`.
-/// A semantic engine that has not produced a map yet — the state that must not
-/// be drawn as "关".
+/// An engine that has produced no map yet — the state that must not be drawn as
+/// "关".
 fn explained_fresh() -> Box<loong_schema::generated::ContextExplain> {
     let mut explained = explained();
     explained.memory_layers.iter_mut().for_each(|layer| {
@@ -2062,34 +2052,24 @@ fn explained_fresh() -> Box<loong_schema::generated::ContextExplain> {
             layer.tokens = 0;
         }
     });
-    explained.memory_worker.pending = 1;
-    explained.memory_worker.enriched = 0;
-    explained.memory_worker.model_calls = 0;
+    explained.memory_ridge_lines = 0;
     explained
 }
 
-/// Purpose: An engine that is off: an empty `memory_mode`, whatever the ledger holds.
+/// Purpose: An engine that is off: a zero restructure trigger, whatever the ledger holds.
 /// Serves: the off-versus-fresh panel test.
 /// Design: `docs/design/surfaces.md` §3; `docs/context/status.md` §11.1.
 /// Up: `an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing`.
 /// Down: `explained`.
 /// Verify: `cargo test -p loong-tui-app`.
-/// An engine that is off: `memory_mode` empty, whatever the ledger holds.
+/// An engine that is off: a zero trigger and no layers, whatever the ledger holds.
 fn explained_off() -> Box<loong_schema::generated::ContextExplain> {
     let mut explained = explained();
-    explained.memory_mode = String::new();
-    explained.memory_summarizer = String::new();
+    explained.memory_restructure_at_percent = 0;
+    explained.memory_restructure_target_percent = 0;
+    explained.memory_ridge_lines = 0;
+    explained.memory_verbatim_turns = 0;
     explained.memory_layers.clear();
-    explained.memory_worker = loong_schema::generated::ContextWorker {
-        state: "关".to_string(),
-        windows: 0,
-        model_calls: 0,
-        enriched: 0,
-        failed: 0,
-        pending: 0,
-        deferrals: 0,
-        last_error: String::new(),
-    };
     explained
 }
 
@@ -2206,26 +2186,20 @@ fn panel(context: Box<loong_schema::generated::ContextExplain>) -> String {
     draw(&mut app, 200, 40)
 }
 
-/// Purpose: The panel names the memory mode, summarizer, L1-L4 counts and worker totals.
+/// Purpose: The panel names the memory's state, the ladder's posture, the ridge and the L1-L4 counts.
 #[test]
-fn the_panel_shows_the_layers_the_worker_and_the_mode() {
+fn the_panel_shows_the_layers_and_the_ladder() {
     let screen = panel(explained());
     assert!(shows(&screen, "记忆"), "{screen}");
-    assert!(screen.contains("semantic"), "the mode: {screen}");
-    assert!(
-        shows(&screen, "摘要器 ollama:qwen2.5:7b-instruct"),
-        "which model: {screen}"
-    );
+    assert!(shows(&screen, "开"), "on, and it says so: {screen}");
+    assert!(shows(&screen, "重组 95% → 10%"), "the ladder: {screen}");
+    assert!(shows(&screen, "逐字 3 轮"), "the verbatim window: {screen}");
+    assert!(shows(&screen, "山脊 8 行"), "the ridge's length: {screen}");
     // Layer counts, which is what the design asks the panel to expose.
     assert!(screen.contains("L1 120"), "{screen}");
     assert!(screen.contains("L2 8"), "{screen}");
     assert!(screen.contains("L3 2"), "{screen}");
     assert!(screen.contains("L4 1"), "{screen}");
-    // And what the background has cost.
-    assert!(shows(&screen, "后台 idle"), "{screen}");
-    assert!(shows(&screen, "9 次调用"), "{screen}");
-    assert!(shows(&screen, "8 条已整理"), "{screen}");
-    assert!(shows(&screen, "3 条延后"), "{screen}");
 }
 
 /// Purpose: The panel's share never reads over 100% — a full window is 100%, not 110%.
@@ -2248,30 +2222,26 @@ fn the_panel_never_shows_over_a_full_window() {
 #[test]
 fn a_degraded_memory_says_why_in_the_panel_and_on_the_bar() {
     let mut context = explained();
-    context.memory_degraded =
-        "3 episode(s) fell back to the digest: connection refused".to_string();
-    context.memory_worker.failed = 3;
-    context.memory_worker.last_error = "connection refused".to_string();
+    context.memory_degraded = "sidecar 的结构版本变了，已按日志重建".to_string();
     let screen = panel(context);
     assert!(shows(&screen, "降级："), "{screen}");
     assert!(
-        screen.contains("fell back to the digest"),
+        shows(&screen, "已按日志重建"),
         "the reason, not just the fact: {screen}"
     );
-    assert!(screen.contains("connection refused"), "{screen}");
 
     // The bar carries the warning too, so a silent fallback is impossible even
     // with the panel closed — and it carries the reason, not just the fact.
     let (to_app, from_worker) = channel::<FromWorker>();
     let mut app = App::new("s", "v");
     let mut context = explained();
-    context.memory_degraded = "the summariser is unreachable".to_string();
+    context.memory_degraded = "sidecar 打不开".to_string();
     to_app.send(FromWorker::Context(context)).unwrap();
     app.drain(&from_worker);
     let screen = draw(&mut app, 200, 24);
     assert!(shows(&screen, "记忆 ⚠ 降级"), "{screen}");
     assert!(
-        shows(&screen, "降级：the summariser is unreachable"),
+        shows(&screen, "降级：sidecar 打不开"),
         "the reason on the bar itself, not only in the panel: {screen}"
     );
 }
@@ -2279,7 +2249,7 @@ fn a_degraded_memory_says_why_in_the_panel_and_on_the_bar() {
 /// Purpose: An engine that is off and one that has produced nothing yet are drawn differently.
 #[test]
 fn an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing() {
-    // The whole reason `memory_mode` exists. "Off" and "on, but the first turns
+    // The whole reason the trigger is reported. "Off" and "on, but the first turns
     // have not produced an L4 map yet" both have no `cognitive_map` entry; they
     // must not render the same.
     let off = panel(explained_off());
@@ -2287,10 +2257,10 @@ fn an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing() {
     assert!(shows(&off, "记忆"), "{off}");
     assert!(shows(&off, "关"), "{off}");
     assert!(
-        !off.contains("semantic") && !shows(&off, "还没有 L4 图谱"),
-        "an engine that is off must not claim a mode or a pending map: {off}"
+        !shows(&off, "重组") && !shows(&off, "还没有 L4 图谱"),
+        "an engine that is off must not claim a ladder or a pending map: {off}"
     );
-    assert!(fresh.contains("semantic"), "{fresh}");
+    assert!(shows(&fresh, "重组 95% → 10%"), "{fresh}");
     assert!(
         shows(&fresh, "还没有 L4 图谱"),
         "an engine that is on and has produced nothing says exactly that: {fresh}"
@@ -2301,26 +2271,15 @@ fn an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing() {
     );
 }
 
-/// Purpose: Record mode says it has no summarizer model.
+/// Purpose: The bar says the memory is on while the panel is closed, and stays silent when it is off.
 #[test]
-fn record_mode_says_it_has_no_model() {
-    let mut context = explained();
-    context.memory_mode = "record".to_string();
-    context.memory_summarizer = String::new();
-    let screen = panel(context);
-    assert!(screen.contains("record"), "{screen}");
-    assert!(shows(&screen, "无（记录模式）"), "{screen}");
-}
-
-/// Purpose: The bar names the memory mode with the panel closed and stays silent when the engine is off.
-#[test]
-fn the_bar_names_the_mode_while_the_panel_is_closed() {
+fn the_bar_says_the_memory_is_on_while_the_panel_is_closed() {
     let (to_app, from_worker) = channel::<FromWorker>();
     let mut app = App::new("s", "v");
     to_app.send(FromWorker::Context(explained())).unwrap();
     app.drain(&from_worker);
     let screen = draw(&mut app, 200, 24);
-    assert!(shows(&screen, "记忆 semantic"), "{screen}");
+    assert!(shows(&screen, "记忆 开"), "{screen}");
     // With the engine off there is nothing to say, and saying it anyway would be
     // noise on every screen.
     let (to_app, from_worker) = channel::<FromWorker>();

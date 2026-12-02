@@ -197,10 +197,9 @@ test("an approval request carries its request id, class and reason", () => {
 function explain(overrides: Partial<ContextExplain> = {}): ContextExplain {
   return {
     context_tokens: 1200, budget_tokens: 8000, messages: 4, tools: 9, compactions: 0,
-    entries: [], categories: [], memory_mode: "", memory_summarizer: "", memory_degraded: "",
-    memory_layers: [],
-    memory_worker: { state: "off", windows: 0, model_calls: 0, enriched: 0,
-      failed: 0, pending: 0, deferrals: 0, last_error: "" },
+    entries: [], categories: [], memory_degraded: "", memory_layers: [],
+    memory_restructure_at_percent: 0, memory_restructure_target_percent: 0,
+    memory_ridge_lines: 0, memory_verbatim_turns: 0,
     ...overrides,
   };
 }

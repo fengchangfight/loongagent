@@ -106,57 +106,39 @@ impl Kernel {
         // Largest first: the panel's job is to show where the budget went.
         categories.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.category.cmp(&b.category)));
         // The memory's own state, reported rather than inferred. With no engine the
-        // mode is empty and the worker state is `off` — the surface must never have
-        // to guess "off" from "the ledger happens to hold no cognitive map yet",
-        // because a semantic session's first turns look exactly like that.
-        let (memory_mode, memory_summarizer, memory_degraded, memory_layers, memory_worker) =
-            match self.context_engine.as_ref() {
-                None => (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    Vec::new(),
-                    gen::ContextWorker {
-                        state: "off".to_string(),
-                        windows: 0,
-                        model_calls: 0,
-                        enriched: 0,
-                        failed: 0,
-                        pending: 0,
-                        deferrals: 0,
-                        last_error: String::new(),
-                    },
-                ),
-                Some(engine) => {
-                    let status = engine.memory_status();
-                    let worker = status.worker;
-                    (
-                        status.mode,
-                        status.summarizer,
-                        status.degraded,
-                        status
-                            .layers
-                            .into_iter()
-                            .map(|layer| gen::ContextLayer {
-                                level: layer.level,
-                                scope: layer.scope.to_string(),
-                                count: layer.count,
-                                tokens: layer.tokens,
-                            })
-                            .collect(),
-                        gen::ContextWorker {
-                            state: worker.state.to_string(),
-                            windows: worker.windows,
-                            model_calls: worker.model_calls,
-                            enriched: worker.enriched,
-                            failed: worker.failed,
-                            pending: worker.pending,
-                            deferrals: worker.deferrals,
-                            last_error: worker.last_error,
-                        },
-                    )
-                }
-            };
+        // trigger is 0 and every count is 0 — the surface must never have to guess
+        // "off" from "the ledger happens to hold no cognitive map yet", because a new
+        // session's first turns look exactly like that.
+        let (
+            memory_degraded,
+            memory_layers,
+            memory_restructure_at_percent,
+            memory_restructure_target_percent,
+            memory_ridge_lines,
+            memory_verbatim_turns,
+        ) = match self.context_engine.as_ref() {
+            None => (String::new(), Vec::new(), 0, 0, 0, 0),
+            Some(engine) => {
+                let status = engine.memory_status();
+                (
+                    status.degraded,
+                    status
+                        .layers
+                        .into_iter()
+                        .map(|layer| gen::ContextLayer {
+                            level: layer.level,
+                            scope: layer.scope.to_string(),
+                            count: layer.count,
+                            tokens: layer.tokens,
+                        })
+                        .collect(),
+                    status.restructure_at_percent,
+                    status.restructure_target_percent,
+                    status.ridge_lines,
+                    status.verbatim_turns,
+                )
+            }
+        };
         gen::ContextExplain {
             context_tokens: self.ledger.total_tokens(),
             budget_tokens: self.effective_budget().unwrap_or(0),
@@ -194,11 +176,12 @@ impl Kernel {
                 })
                 .collect(),
             categories,
-            memory_mode,
-            memory_summarizer,
             memory_degraded,
             memory_layers,
-            memory_worker,
+            memory_restructure_at_percent,
+            memory_restructure_target_percent,
+            memory_ridge_lines,
+            memory_verbatim_turns,
         }
     }
 
@@ -538,14 +521,10 @@ impl Kernel {
     /// the window and staying there for its whole life.
     /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §13.
     /// Up: `restructure`.
-    /// Down: `space`, `ContextEngineConfig.restructure_trigger_percent`.
+    /// Down: `space`, `ContextEngineConfig.restructure_at_percent`.
     /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
     fn restructure_trigger(&self) -> Option<u64> {
-        let percent = self
-            .context_engine
-            .as_ref()?
-            .config
-            .restructure_trigger_percent;
+        let percent = self.context_engine.as_ref()?.config.restructure_at_percent;
         self.space()
             .map(|space| space.saturating_mul(percent) / 100)
     }

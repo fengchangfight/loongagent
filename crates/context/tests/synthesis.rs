@@ -313,7 +313,7 @@ fn the_global_map_exists_before_any_domain_does() {
 /// Purpose: Pin the steady state: an unchanged session is not re-derived at L2 or L3.
 #[test]
 fn an_idle_synthesis_pass_writes_nothing() {
-    // The steady-state rule, one level up: a worker looking at an unchanged
+    // The steady-state rule, one level up: a step boundary looking at an unchanged
     // session must not rewrite the maps, or it can never idle.
     let tmp = TempLog::new();
     session(
@@ -330,14 +330,14 @@ fn an_idle_synthesis_pass_writes_nothing() {
 
 /// Purpose: Pin that incremental sync and digest keep L2/L3/L4 current as tasks are appended.
 #[test]
-fn the_worker_keeps_the_maps_current_as_the_session_grows() {
+fn the_maps_stay_current_as_the_session_grows() {
     let tmp = TempLog::new();
     session(tmp.path(), &["src/kernel/a.rs"]);
     let mut store = Store::in_memory().unwrap();
     store.rebuild(tmp.path()).unwrap();
     store.digest().unwrap();
 
-    // Three more tasks in the same domain, a few at a time, as a worker would.
+    // Three more tasks in the same domain, a few at a time, as a session does.
     for index in 1..4 {
         append_task(tmp.path(), index, "src/kernel/b.rs");
         assert!(matches!(

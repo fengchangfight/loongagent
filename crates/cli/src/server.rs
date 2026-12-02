@@ -271,54 +271,32 @@ fn kernel_config(args: &Args, settings: &loong_config::Profile, log: &Path) -> K
     config
 }
 
-/// Purpose: Build the layered-memory configuration when the profile asks for it, and `None` otherwise.
-/// Serves: `kernel_config`; the default is the rollback path with no key set.
-/// Design: `docs/design/context-ledger.md` §4 and §7.
+/// Purpose: Build the layered-memory configuration from the resolved profile; `None` only when compliance turned it off.
+/// Serves: `kernel_config`; memory is on unless a deployment switched it off.
+/// Design: `docs/design/context-ledger.md` §4 and §7; ADR-0024 §4.
 /// Up: `kernel_config`; no other caller.
-/// Down: `Profile::context_engine`, `ContextEngineConfig::new` and the summariser defaults.
+/// Down: `Profile::context_engine` and `ContextEngineConfig::new`.
 /// Verify: `cargo test -p loongagent`.
-/// The layered memory, when the resolved configuration asks for it (ADR-0017).
 ///
-/// `None` is the default and the rollback path: no key was set, so the session
-/// behaves exactly as it did before the feature existed. The sidecar database lives
-/// next to the session's own log, so deleting a session deletes its derived memory
-/// with it and nothing else has to be cleaned up.
+/// Memory ships on: there is no key to set, so `None` is now the compliance
+/// deployment that must not keep derived state, not the default. The sidecar database
+/// lives next to the session's own log, so deleting a session deletes its derived
+/// memory with it and nothing else has to be cleaned up.
 fn context_engine_config(
     settings: &loong_config::Profile,
     log: &Path,
 ) -> Option<loong_kernel::ContextEngineConfig> {
-    let engine = settings.context_engine()?;
+    let engine = settings.context_engine();
+    if !engine.enabled {
+        return None;
+    }
     let mut config =
         loong_kernel::ContextEngineConfig::new(log.with_extension("context.db"), log.to_path_buf());
-    config.worker.max_events = 256;
-    // `record` mode is deterministic-only: a complete memory with no model and no
-    // network. `semantic` adds the local summariser if policy allowed one.
-    if engine.mode == "semantic" && engine.summarizer != "off" {
-        let base_url = engine
-            .summarizer_base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SUMMARIZER_URL.to_string());
-        let model = engine
-            .summarizer_model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SUMMARIZER_MODEL.to_string());
-        config.summarizer = Some(loong_kernel::context_engine::SummarizerChoice {
-            kind: engine.summarizer.clone(),
-            base_url,
-            model,
-            // The idle window's budget (ADR-0017 §4.6). This used to be the number
-            // of calls a step boundary made, which put the model on the foreground's
-            // critical path; now it is what one background window may spend before
-            // sleeping. The resolved configuration wins, and its default is the
-            // design note's.
-            window_calls: engine
-                .summarizer_window_calls
-                .unwrap_or(loong_kernel::context_engine::DEFAULT_WINDOW_CALLS),
-            window_tokens: engine
-                .summarizer_window_tokens
-                .unwrap_or(loong_kernel::context_engine::DEFAULT_WINDOW_TOKENS),
-        });
-    }
+    // The water level and the verbatim window are policy: config decides them, the
+    // kernel only enforces them.
+    config.restructure_at_percent = engine.restructure_at_percent;
+    config.restructure_target_percent = engine.restructure_target_percent;
+    config.keep_verbatim_turns = engine.keep_verbatim_turns;
     Some(config)
 }
 
@@ -353,23 +331,6 @@ fn endpoint_authenticates(base_url: &str) -> bool {
     // `host.docker.internal` and friends are remote from the agent's point of view,
     // so only genuine loopback is exempt.
 }
-
-/// Where the local summariser lives when nothing says otherwise. The owner's
-/// machine runs Ollama here.
-pub(crate) const DEFAULT_SUMMARIZER_URL: &str = "http://127.0.0.1:11434";
-
-/// The model the acceptance gate picked.
-///
-/// Measured on 2026-10-14 (`cargo test -p loong-context --test faithfulness --
-/// --ignored`), on the ten-case gate: `qwen2.5:7b-instruct` explained the adopted
-/// approach correctly on 7/7 cases with a cause, invented nothing and missed
-/// nothing. `qwen2.5:3b` invented rejected approaches; `qwen3:0.6b` invented
-/// nothing but could not explain either.
-///
-/// `rejected` is *not* part of what this model is asked for — it is computed from
-/// the attempt sequence (`Store::digest`), because asking a model to copy a list it
-/// can read was measured to fail both ways.
-pub(crate) const DEFAULT_SUMMARIZER_MODEL: &str = "qwen2.5:7b-instruct";
 
 /// Purpose: Refuse anything that is not a session id before it can be read as a path.
 ///

@@ -74,6 +74,16 @@ pub struct ContextEngineConfig {
     /// true in practice; here so the behaviour is visible rather than assumed.
     pub clear_tool_outputs: bool,
     pub worker: WorkerConfig,
+    /// Where a restructure pass starts: the share of the context space at which the
+    /// ladder runs. 95% is the owner's number — a session should use the room it has,
+    /// not keep a quarter of it in reserve.
+    pub restructure_trigger_percent: u64,
+    /// Where it restructures down to: 10% of the space, so the pass buys a long run of
+    /// turns rather than firing again on the next request.
+    pub restructure_target_percent: u64,
+    /// How many newest completed turns stay verbatim after a restructure. The turn in
+    /// flight is never counted here and never lifted.
+    pub keep_verbatim_turns: usize,
     /// The local model that fills in the semantic fields, or `None` for the
     /// deterministic-only R mode. `Some` here does not promise the model is
     /// reachable — that is discovered at the call, and a failure degrades one
@@ -148,6 +158,9 @@ impl ContextEngineConfig {
             log_path: PathBuf::new(),
             clear_tool_outputs: true,
             worker: WorkerConfig::default(),
+            restructure_trigger_percent: 95,
+            restructure_target_percent: 10,
+            keep_verbatim_turns: 3,
             summarizer: None,
         }
     }
@@ -166,6 +179,9 @@ impl ContextEngineConfig {
             log_path: log_path.into(),
             clear_tool_outputs: true,
             worker: WorkerConfig::default(),
+            restructure_trigger_percent: 95,
+            restructure_target_percent: 10,
+            keep_verbatim_turns: 3,
             summarizer: None,
         }
     }

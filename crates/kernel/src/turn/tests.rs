@@ -12,7 +12,7 @@
 //!   the scripted helpers below.
 //! - **Verify:** `cargo test -p loong-kernel turn::tests`.
 
-use super::compaction::{format_ridge, format_ridge_placeholder};
+use super::compaction::format_ridge;
 use super::memory_block::split_memory_block;
 use super::nudge::{leaked_tool_call, looks_like_pasted_file};
 use super::recall::RECALL_MAX_CHARS;
@@ -5818,10 +5818,14 @@ fn a_nudge_before_a_stubbing_pass_keeps_the_ledger_in_step() {
     let mut config = KernelConfig::new(&t.dir);
     config.budget_tokens = Some(1_200);
     config.keep_newest_tokens = 200;
-    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+    // Three turns against the default three-verbatim window would lift nothing; this
+    // test is about what a pass does, so it asks the pass to happen.
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
         t.dir.join("session.context.db"),
         t.log.clone(),
-    ));
+    );
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("修一下 a.txt {filler}")).unwrap();
     // The correction is the only message with no ledger entry — and it still has a
@@ -6062,10 +6066,14 @@ fn old_exchanges_become_stubs_with_an_address() {
     let mut config = KernelConfig::new(&t.dir);
     config.budget_tokens = Some(1_200);
     config.keep_newest_tokens = 200;
-    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+    // Three turns against the default three-verbatim window would lift nothing; this
+    // test is about what a pass does, so it asks the pass to happen.
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
         t.dir.join("session.context.db"),
         t.log.clone(),
-    ));
+    );
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("修一下 a.txt 的读取 {filler}")).unwrap();
     k.submit(&format!("第二个任务 {filler}")).unwrap();
@@ -6165,10 +6173,14 @@ fn a_merged_stub_keeps_one_line_and_one_address() {
     let mut config = KernelConfig::new(&t.dir);
     config.budget_tokens = Some(1_200);
     config.keep_newest_tokens = 200;
-    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+    // Three turns against the default three-verbatim window would lift nothing; this
+    // test is about what a pass does, so it asks the pass to happen.
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
         t.dir.join("session.context.db"),
         t.log.clone(),
-    ));
+    );
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     for turn in 0..12 {
         k.submit(&format!("任务 {turn} 处理一下 {filler}")).unwrap();
@@ -6256,10 +6268,14 @@ fn a_rejected_plan_survives_as_a_stub() {
     let mut config = KernelConfig::new(&t.dir);
     config.budget_tokens = Some(1_200);
     config.keep_newest_tokens = 200;
-    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+    // Three turns against the default three-verbatim window would lift nothing; this
+    // test is about what a pass does, so it asks the pass to happen.
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
         t.dir.join("session.context.db"),
         t.log.clone(),
-    ));
+    );
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("不要用方案 A 深拷贝，太重了 {filler}"))
         .unwrap();
@@ -7099,15 +7115,6 @@ fn a_ridge_line_is_one_line_with_its_address() {
     assert!(line.contains("recall seq 118-140"), "{line}");
 }
 
-/// Purpose: 摘要缺失时留显式占位，不静默截断成半句话。
-#[test]
-fn a_missing_summary_leaves_an_explicit_placeholder() {
-    let line = format_ridge_placeholder(118, 140);
-    assert!(line.contains("摘要没有落库"), "{line}");
-    assert!(line.contains("recall seq 118-140"), "{line}");
-    assert!(!line.ends_with('…'), "不做静默截断：{line}");
-}
-
 /// Purpose: 抬级把最老那一轮换成脊线，原文还在日志里。
 #[test]
 fn lifting_replaces_a_turn_with_the_line_it_wrote() {
@@ -7174,4 +7181,108 @@ fn context_text(k: &Kernel) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Purpose: A restructure pass starts at the trigger, walks its rungs in order, and reports both in one event.
+#[test]
+fn a_restructure_reports_where_it_started_and_which_rungs_ran() {
+    let t = Temp::new();
+    let filler = "x".repeat(800);
+    let script: Vec<_> = (0..12)
+        .map(|n| response(vec![], Some(&format!("done {n}"))))
+        .collect();
+    let model = ScriptedModel::new(script);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(2_000);
+    config.keep_newest_tokens = 800;
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..12 {
+        k.submit(&format!("任务 {turn} 处理一下 {filler}")).unwrap();
+    }
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == ev::MEMORY_RESTRUCTURED)
+        .collect();
+    assert!(
+        !reports.is_empty(),
+        "a pass over the trigger leaves a report: {:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let report = reports.last().unwrap();
+    assert!(
+        report.data["from_percent"].as_u64().unwrap() >= 95,
+        "it started where the trigger is: {}",
+        report.data
+    );
+    assert!(
+        report.data["to_percent"].as_u64().unwrap() < report.data["from_percent"].as_u64().unwrap(),
+        "and left the context smaller: {}",
+        report.data
+    );
+    let rungs = report.data["rungs"].as_str().unwrap_or_default();
+    assert_eq!(
+        rungs, "lift,merge",
+        "no tool output to clear, so the ladder starts at the lift; merging comes last"
+    );
+    assert_eq!(
+        report.data["forgotten"].as_u64().unwrap_or(1),
+        0,
+        "no rung deletes an original"
+    );
+}
+
+/// Purpose: The turn being answered is never lifted, however far the pass has to go.
+#[test]
+fn the_turn_in_flight_survives_a_restructure() {
+    let t = Temp::new();
+    let filler = "x".repeat(800);
+    let last = format!("最后这段还在回答里 {filler}");
+    let (model, seen) = RecordingModel::new(vec![
+        response(vec![], Some("done 0")),
+        response(vec![], Some("done 1")),
+        response(vec![], Some("done 2")),
+        response(vec![], Some("done 3")),
+        response(vec![], Some("done 4")),
+        response(vec![], Some("done 5")),
+        response(vec![], Some("done 6")),
+        response(vec![], Some("done 7")),
+        response(vec![], Some("最后一段答完")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(2_000);
+    config.keep_newest_tokens = 800;
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    );
+    // Below the trigger the pass cannot lift at all: whatever is lifted, the open turn
+    // is never a candidate, and the run is proof the guard holds under pressure.
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..8 {
+        k.submit(&format!("任务 {turn} 处理一下 {filler}")).unwrap();
+    }
+    k.submit(&last).unwrap();
+    let seen = seen.lock().unwrap();
+    let request = seen.last().unwrap();
+    assert!(
+        request.iter().any(|m| matches!(
+            m,
+            ChatMessage::User { text } if text.contains("最后这段还在回答里")
+        )),
+        "the open turn is still verbatim in its own request: {request:?}"
+    );
+    assert!(
+        request.iter().any(|m| matches!(
+            m,
+            ChatMessage::System { text } if text.contains("recall seq ")
+        )),
+        "and the older turns are addresses, not verbatim text: {request:?}"
+    );
 }

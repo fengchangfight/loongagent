@@ -13,12 +13,15 @@ and the layered store by `crates/context/src/`.
 ## 1. Trigger
 
 At every step boundary, after `refresh_memory` and `age_tool_outputs`, `compact_if_needed` compares
-`ledger.total_tokens()` with `Kernel::restructure_trigger()`: the model's window minus
-`reserved_context_size` (a reserve larger than half a window is capped at half),
-times `restructure_at_percent` (default 95), tightened by an org `budget_tokens`
-when one is set. The target it drives to is `restructure_target()` — the same
-window times `restructure_target_percent` (default 10). `compact_at_percent` (80)
-now belongs to the engine-off path only.
+`ledger.total_tokens()` with `Kernel::restructure_trigger()`. Both endpoints are
+percentages of the *space*: `Kernel::space()` is the model window and an org
+`budget_tokens` taken one against the other, whichever is smaller (a window minus
+`reserved_context_size`, where a reserve larger than half a window is capped at
+half). The trigger is `space × restructure_trigger_percent` (default 95) and the
+target it drives to is `space × restructure_target_percent` (default 10). Taking the
+smaller of window and budget at both ends is what keeps a 3,000-token budget from
+being restructured to 10% of a 128,000-token window. `compact_at_percent` (80) now
+belongs to the engine-off path only.
 At or under the ceiling it returns without an event. Otherwise the newest window
 kept verbatim is `keep = keep_newest_tokens.min(ceiling / 2).min(room / 2)`
 (20,000 tokens by default), where `room = ceiling − (total − tool_output_tokens())`
@@ -134,8 +137,9 @@ rule is [context-ledger.md](../context-ledger.md) §4; the L4 map is §6.
 `Kernel::append` writes `compaction.applied` only when a body was cleared, a
 message was lifted, or one was dropped. It carries `tokens_before`,
 `tokens_after`, `kept_tokens`, `cleared_tool_outputs`, `dropped_messages` and
-`summary`; the stub count lives in `summary` (`stubbed N message(s)`) because a
-lift is not a drop and `dropped_messages` must keep meaning "lost". A restructure
+`summary`; the ladder's work lives there too (`restructured 2900 -> 780 tokens
+towards 200: cleared 3 tool output(s), lifted 5 turn(s), merged 1 stub pair(s)`),
+because a lift is not a drop and `dropped_messages` must keep meaning "lost". A restructure
 that reaches its target additionally writes `memory.restructured` with
 `from_percent`, `to_percent`, which rungs ran, and how many turns were lifted,
 segments merged and segments forgotten. A single long turn with nothing stale can

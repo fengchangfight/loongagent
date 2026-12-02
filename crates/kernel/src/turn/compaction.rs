@@ -430,6 +430,12 @@ impl Kernel {
         // Every pass indexes messages and ledger entries together; a mismatch here
         // means some writer forgot its slot, and the slices below would be wrong or
         // out of range rather than merely imprecise.
+        // Two ways to free context, and which one runs is the engine switch, not a
+        // preference: with layered memory on, the ladder in `restructure` owns the pass,
+        // because a rung that lifts a turn has to run before anything is dropped.
+        if self.context_engine.is_some() {
+            return self.restructure(events, forced_ceiling);
+        }
         debug_assert_eq!(self.messages.len(), self.entry_of.len());
         let ceiling = match forced_ceiling {
             Some(ceiling) => ceiling,
@@ -465,34 +471,11 @@ impl Kernel {
             None => crate::ledger::ClearReport::default(),
         };
 
-        // Phase 1.5: with the layered engine on, old exchanges do not stay in the
-        // foreground and are not dropped either — each becomes a stub with an address,
-        // which is what stops the prompt from growing monotonically. This is the rung
-        // that the `compaction thrash` stop was really asking for: without it, clearing
-        // tool output is all a long session can do, and once every output is a marker,
-        // every further pass frees nothing.
-        let mut stubbed_messages = 0usize;
-        if self.context_engine.is_some() {
-            while self.ledger.total_tokens() > ceiling {
-                let keep = self.rounds_that_fit(self.config.keep_newest_tokens);
-                let moved = self.stub_old_exchanges(keep);
-                if moved == 0 {
-                    break;
-                }
-                stubbed_messages += moved;
-            }
-            if stubbed_messages > 0 {
-                self.merge_adjacent_stubs();
-            }
-        }
-
-        // Phase 2: only if still over, drop the oldest whole exchanges — unless the
-        // layered engine is on, in which case the exchange must survive: the whole
-        // claim of ADR-0017 is that the original stays reachable, and a dropped
-        // message is exactly the lossy step it exists to remove. Stale tool output
-        // was already cleared above, which is where the bulk of the saving is.
+        // Phase 2: only if still over, drop the oldest whole exchanges. The engine-on
+        // path never reaches here: `restructure` lifts instead of dropping, because the
+        // whole claim of ADR-0017 is that the original stays reachable.
         let mut dropped_messages = 0;
-        let may_drop = self.context_engine.is_none();
+        let may_drop = true;
         while may_drop && self.ledger.total_tokens() > ceiling {
             let removed = self.drop_oldest_exchange();
             if removed == 0 {
@@ -503,7 +486,7 @@ impl Kernel {
 
         // A compaction that could not free anything (a single long turn, nothing
         // stale) is not an event: `compaction.applied` means the context changed.
-        if cleared.cleared.is_empty() && dropped_messages == 0 && stubbed_messages == 0 {
+        if cleared.cleared.is_empty() && dropped_messages == 0 {
             return Ok(None);
         }
 
@@ -511,18 +494,13 @@ impl Kernel {
         // A pass that cleared nothing records the whole context as its window, so a
         // replay clears nothing either.
         let kept_tokens = keep.unwrap_or(before);
-        let stubbed = if stubbed_messages > 0 {
-            format!(", stubbed {stubbed_messages} message(s) into the stub layer")
-        } else {
-            String::new()
-        };
         let summary = match keep {
             Some(keep) => format!(
-                "cleared {} tool output(s) older than the newest {keep} tokens and dropped {dropped_messages} oldest message(s){stubbed}: {before} -> {after} tokens",
+                "cleared {} tool output(s) older than the newest {keep} tokens and dropped {dropped_messages} oldest message(s): {before} -> {after} tokens",
                 cleared.cleared.len()
             ),
             None => format!(
-                "cleared no tool output: the history alone fills the ceiling, so all {before} tokens were kept and {dropped_messages} oldest message(s) dropped{stubbed}: {before} -> {after} tokens"
+                "cleared no tool output: the history alone fills the ceiling, so all {before} tokens were kept and {dropped_messages} oldest message(s) dropped: {before} -> {after} tokens"
             ),
         };
         events.push(self.append(
@@ -534,6 +512,187 @@ impl Kernel {
                 cleared_tool_outputs: cleared.cleared.len() as u64,
                 dropped_messages: dropped_messages as u64,
                 summary,
+            },
+        )?);
+        Ok(Some((before, after)))
+    }
+
+    /// Purpose: How much context a restructure pass measures itself against: the stricter of window and budget.
+    ///
+    /// Serves: the percentages a `memory.restructured` event reports, and the trigger
+    /// and target derived from them.
+    /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §13.
+    /// Up: `restructure`.
+    /// Down: `current_window`, `effective_budget`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
+    fn space(&self) -> Option<u64> {
+        match (self.current_window(), self.effective_budget()) {
+            (Some(window), Some(budget)) => Some(window.min(budget)),
+            (window, budget) => window.or(budget),
+        }
+    }
+
+    /// Purpose: Where a restructure pass starts, as a share of [`Kernel::space`].
+    ///
+    /// Serves: a session using the room it has, instead of compacting at a quarter of
+    /// the window and staying there for its whole life.
+    /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §13.
+    /// Up: `restructure`.
+    /// Down: `space`, `ContextEngineConfig.restructure_trigger_percent`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
+    fn restructure_trigger(&self) -> Option<u64> {
+        let percent = self
+            .context_engine
+            .as_ref()?
+            .config
+            .restructure_trigger_percent;
+        self.space()
+            .map(|space| space.saturating_mul(percent) / 100)
+    }
+
+    /// Purpose: Where a restructure pass drives the context down to, as a share of [`Kernel::space`].
+    ///
+    /// Serves: one pass buying a long run of turns instead of firing again on the next request.
+    /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §13.
+    /// Up: `restructure`.
+    /// Down: `space`, `ContextEngineConfig.restructure_target_percent`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
+    fn restructure_target(&self) -> Option<u64> {
+        let percent = self
+            .context_engine
+            .as_ref()?
+            .config
+            .restructure_target_percent;
+        self.space()
+            .map(|space| space.saturating_mul(percent) / 100)
+    }
+
+    /// Purpose: Drive the context from the trigger down to the target with one ordered ladder, cheapest rung first.
+    ///
+    /// Serves: the pass that makes a long session stay usable — the context shrinks, but
+    /// nothing is lost, because every rung writes an address that `recall` can expand.
+    /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §11.
+    /// Up: `Kernel::compact_if_needed` with the layered engine on.
+    /// Down: `restructure_trigger`, `restructure_target`, `Ledger::clear_tool_outputs`,
+    ///   `lift_oldest_turn`, `merge_adjacent_stubs`, and `Kernel::append`
+    ///   (`compaction.applied`, `memory.restructured`).
+    /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
+    ///
+    /// The order is the point. Clearing stale tool output is nearly free and frees the
+    /// most; lifting a turn to the line it already wrote keeps its meaning; merging two
+    /// adjacent stubs costs a little readability; nothing here drops an original, so the
+    /// ladder has no lossy rung to fall back to. When no rung can move, the pass stops
+    /// short of the target and says so (`exhausted`), which is a fact about the context,
+    /// not a failure.
+    ///
+    /// A pass that changed nothing returns `None`: `memory.restructured` means the
+    /// context is different now.
+    pub(super) fn restructure(
+        &mut self,
+        events: &mut Vec<u64>,
+        forced_ceiling: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, KernelError> {
+        debug_assert_eq!(self.messages.len(), self.entry_of.len());
+        let ceiling = match forced_ceiling.or_else(|| self.restructure_trigger()) {
+            Some(ceiling) => ceiling,
+            None => return Ok(None),
+        };
+        let before = self.ledger.total_tokens();
+        if before <= ceiling {
+            return Ok(None);
+        }
+        let target = self.restructure_target().unwrap_or(ceiling).min(ceiling);
+        let verbatim = self
+            .context_engine
+            .as_ref()
+            .map(|engine| engine.config.keep_verbatim_turns)
+            .unwrap_or(3);
+
+        // R0: stale tool output, oldest first, outside the keep window. It is the only
+        // rung that rewrites what a message says, so it goes first: after a lift, a tool
+        // message belongs to a stub and the ledger no longer offers it.
+        let keep = keep_window(
+            self.config.keep_newest_tokens,
+            ceiling,
+            before,
+            self.ledger.tool_output_tokens(),
+        );
+        let cleared = match keep {
+            Some(keep) => {
+                let cleared = self
+                    .ledger
+                    .clear_tool_outputs(keep, marker_for_cleared_output);
+                self.splice_cleared(&cleared);
+                cleared
+            }
+            None => crate::ledger::ClearReport::default(),
+        };
+
+        let mut rungs: Vec<&'static str> = Vec::new();
+        if !cleared.cleared.is_empty() {
+            rungs.push("clear");
+        }
+        let (mut lifted, mut merged) = (0usize, 0usize);
+        // One rung per iteration, in order of what it costs the reader. `lift` first
+        // because it keeps a turn's own words; `merge` only when there is no turn left
+        // that may be lifted.
+        while self.ledger.total_tokens() > target {
+            if self.lift_oldest_turn(verbatim) > 0 {
+                lifted += 1;
+                if !rungs.contains(&"lift") {
+                    rungs.push("lift");
+                }
+                continue;
+            }
+            if self.merge_adjacent_stubs() > 0 {
+                merged += 1;
+                if !rungs.contains(&"merge") {
+                    rungs.push("merge");
+                }
+                continue;
+            }
+            break;
+        }
+        let after = self.ledger.total_tokens();
+        let exhausted = after > target;
+        if cleared.cleared.is_empty() && lifted == 0 && merged == 0 {
+            return Ok(None);
+        }
+
+        // `compaction.applied` stays the record of what happened to *messages* (the
+        // cleared tool outputs a replay re-marks); `memory.restructured` is the record of
+        // which rungs ran. Two events because they answer different questions.
+        let kept_tokens = keep.unwrap_or(before);
+        let ladder = if exhausted {
+            "; the ladder ran out of rungs"
+        } else {
+            ""
+        };
+        events.push(self.append(
+            gen::event::COMPACTION_APPLIED,
+            &gen::CompactionApplied {
+                tokens_before: before,
+                tokens_after: after,
+                kept_tokens,
+                cleared_tool_outputs: cleared.cleared.len() as u64,
+                dropped_messages: 0,
+                summary: format!(
+                    "restructured {before} -> {after} tokens towards {target}: cleared {} tool output(s), lifted {lifted} turn(s), merged {merged} stub pair(s){ladder}",
+                    cleared.cleared.len()
+                ),
+            },
+        )?);
+        let space = self.space().unwrap_or_else(|| before.max(1));
+        events.push(self.append(
+            gen::event::MEMORY_RESTRUCTURED,
+            &gen::MemoryRestructured {
+                from_percent: before.saturating_mul(100) / space,
+                to_percent: after.saturating_mul(100) / space,
+                rungs: rungs.join(","),
+                lifted: lifted as u64,
+                merged: merged as u64,
+                forgotten: 0,
+                exhausted,
             },
         )?);
         Ok(Some((before, after)))
@@ -651,12 +810,14 @@ impl Kernel {
         }
 
         let span = self.span_of(oldest, cut);
-        let text = match span.and_then(|(from, to)| self.ridge_line(from, to)) {
-            Some(line) => line,
-            None => {
-                let (from, to) = span.unwrap_or((0, 0));
-                format_ridge_placeholder(from, to)
-            }
+        // A turn with a summary is lifted into the line it already wrote. A turn
+        // without one — written before the summary layer existed, or a correction the
+        // log never saw — keeps the mechanical stub instead, because that stub carries
+        // the clues: the files it touched, the commands it ran, and the veto the person
+        // gave. An address with no clues would hand back the events and lose the reason.
+        let (text, clues) = match span.and_then(|(from, to)| self.ridge_line(from, to)) {
+            Some(line) => (line, Vec::new()),
+            None => stub_text(&self.messages[oldest..cut], span),
         };
         let ids: Vec<u64> = self.entry_of[oldest..cut]
             .iter()
@@ -670,7 +831,7 @@ impl Kernel {
         if let Some((from, to)) = span {
             self.ledger.locate(entry, from, to);
         }
-        self.ledger.set_clues(entry, Vec::new());
+        self.ledger.set_clues(entry, clues);
         self.messages
             .splice(oldest..cut, [ChatMessage::System { text }]);
         self.entry_of.splice(oldest..cut, [Some(entry)]);
@@ -694,6 +855,7 @@ impl Kernel {
             .turn_summaries_in(from, to)
             .into_iter()
             .find(|(row, _)| row.seq_from >= from && row.seq_to <= to)
+            .filter(|(row, _)| !row.degraded)
             .map(|(row, _)| format_ridge(&row))
     }
 
@@ -803,56 +965,6 @@ impl Kernel {
             .iter()
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.seq)
-    }
-
-    /// Purpose: How many of the newest exchanges fit in the verbatim window.
-    ///
-    /// Serves: `stub_old_exchanges` choosing what to keep instead of a fixed count.
-    /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §4.
-    /// Up: `Kernel::compact_if_needed`.
-    /// Down: `Kernel::entry_of` and the ledger's token counts.
-    /// Verify: `cargo test -p loong-kernel turn::tests::old_exchanges_become_stubs_with_an_address`.
-    ///
-    /// At least one exchange is always kept: the newest one is the turn being answered,
-    /// and stubbing it would answer a question with a note about itself.
-    pub(super) fn rounds_that_fit(&self, budget: u64) -> usize {
-        let start = self
-            .messages
-            .iter()
-            .take_while(|m| matches!(m, ChatMessage::System { .. }))
-            .count();
-        let rounds: Vec<usize> = (start..self.messages.len())
-            .filter(|index| matches!(self.messages[*index], ChatMessage::User { .. }))
-            .collect();
-        // One pass over the ledger, then a map: a linear scan per message would be
-        // quadratic on exactly the long sessions this rule exists for.
-        let cost_of: std::collections::BTreeMap<u64, u64> = self
-            .ledger
-            .entries()
-            .iter()
-            .map(|entry| (entry.id, entry.tokens))
-            .collect();
-        let tokens = |from: usize, to: usize| -> u64 {
-            (from..to)
-                .filter_map(|index| self.entry_of.get(index).copied().flatten())
-                .filter_map(|id| cost_of.get(&id).copied())
-                .sum()
-        };
-        let mut seen = 0u64;
-        let mut keep = 0usize;
-        for (position, begin) in rounds.iter().enumerate().rev() {
-            let end = rounds
-                .get(position + 1)
-                .copied()
-                .unwrap_or(self.messages.len());
-            let cost = tokens(*begin, end);
-            if seen + cost > budget {
-                break;
-            }
-            seen += cost;
-            keep += 1;
-        }
-        keep.max(1).min(rounds.len())
     }
 
     /// Purpose: The `seq` interval the messages in one range were recorded from.
@@ -1141,21 +1253,6 @@ pub(super) fn format_ridge(summary: &loong_context::TurnSummary) -> String {
     } else {
         format!("{head} — {gist}; {address}")
     }
-}
-
-/// Purpose: The line a lift leaves when the turn's summary is not in the sidecar.
-///
-/// Serves: honesty — a placeholder that says what happened beats a title that pretends to
-/// be a summary, and beats silence, which would look like the turn never existed.
-/// Design: `docs/design/flows/context-compaction.md` §2.
-/// Up: `Kernel::lift_oldest_turn`.
-/// Down: the `Category::Stub` entry's text.
-/// Verify: `cargo test -p loong-kernel turn::tests::a_missing_summary_leaves_an_explicit_placeholder`.
-///
-/// Contract: one line, naming the interval both as a `[sN]` marker and as a `recall`
-/// address — never a truncated title and never an ellipsis.
-pub(super) fn format_ridge_placeholder(from: u64, to: u64) -> String {
-    format!("[s{from}] （这一轮的摘要没有落库）; recall seq {from}-{to}")
 }
 
 /// Purpose: How much of a summary's prose a ridge line carries.

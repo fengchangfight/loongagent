@@ -305,7 +305,7 @@ mod tests {
         )
         .expect("write");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         let store = SessionStore::new(&root).expect("store");
         (root, index, store)
     }

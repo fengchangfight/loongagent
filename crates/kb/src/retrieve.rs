@@ -414,7 +414,7 @@ mod tests {
             fs::write(root.join(rel), body).expect("write");
         }
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         (root, index)
     }
 
@@ -473,7 +473,7 @@ mod tests {
         }
         fs::write(root.join("big.md"), body).expect("write");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         let out = retrieve(&index, None, "ownership", &[]).expect("retrieve");
         let from_big = out.hits.iter().filter(|h| h.path == "big.md").count();
         assert!(from_big <= 3, "per-document cap: {from_big}");

@@ -68,11 +68,42 @@ impl From<rusqlite::Error> for KbError {
 pub struct ScanReport {
     /// Files seen for the first time.
     pub added: usize,
-    /// Files whose mtime+size changed since indexing.
+    /// Files whose content hash changed since indexing.
     pub updated: usize,
+    /// Files whose mtime+size moved but whose content hash did not (a `touch`):
+    /// the stored mtime/size is refreshed, but the chunks are not rebuilt.
+    pub touched: usize,
     /// Indexed files that no longer exist.
     pub removed: usize,
     /// Files skipped: non-UTF8, excluded directories, oversized.
+    pub skipped: usize,
+}
+
+/// Purpose: One row of the scan-history board: when a scan ran and how much it moved.
+///
+/// # Contract
+/// - **Serves:** `GET /api/scan_log`, so the page can show recent reindex activity.
+/// - **Design:** `docs/superpowers/specs/2026-05-24-kb-scan-log.md`.
+/// - **Up:** `Index::scan_log`.
+/// - **Down:** no calls; it is data.
+/// - **Verify:** `cargo test -p loong-kb index`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanLogEntry {
+    /// Row id; higher is newer.
+    pub id: i64,
+    /// Unix seconds when the scan finished.
+    pub ts: i64,
+    /// What ran the scan: `startup`, `periodic`, `manual`, or `reindex`.
+    pub trigger: String,
+    /// Files seen for the first time.
+    pub added: usize,
+    /// Files whose content changed.
+    pub updated: usize,
+    /// Files whose mtime moved but whose content did not (a touch).
+    pub touched: usize,
+    /// Indexed files that no longer exist.
+    pub removed: usize,
+    /// Files that could not be indexed.
     pub skipped: usize,
 }
 
@@ -128,6 +159,10 @@ pub struct Completeness {
 impl Completeness {
     /// Purpose: True when every file on disk is indexed or honestly skipped.
     ///
+    /// A skipped file is a known, benign, un-indexable state (non-UTF8 etc.), not
+    /// work still to do, so it does not hold completeness below 100% (spec §8,
+    /// Status). Drift — pending or orphaned files — does.
+    ///
     /// # Contract
     /// - **Serves:** the page's status line and its "sync now" button.
     /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8 (Status).
@@ -135,7 +170,7 @@ impl Completeness {
     /// - **Down:** its own fields.
     /// - **Verify:** `cargo test -p loong-kb index`.
     pub fn complete(&self) -> bool {
-        self.pending == 0 && self.skipped == 0 && self.orphaned == 0
+        self.pending == 0 && self.orphaned == 0
     }
 }
 
@@ -255,6 +290,7 @@ impl Index {
                 path TEXT PRIMARY KEY,
                 mtime INTEGER NOT NULL,
                 size INTEGER NOT NULL,
+                content_hash TEXT,
                 title TEXT NOT NULL,
                 tags TEXT NOT NULL DEFAULT '',
                 indexed_at INTEGER NOT NULL
@@ -278,8 +314,29 @@ impl Index {
                 text_trigram, text_stem, title, tags,
                 content='',
                 tokenize='trigram'
+            );
+            CREATE TABLE IF NOT EXISTS scan_log(
+                id INTEGER PRIMARY KEY,
+                ts INTEGER NOT NULL,
+                trigger TEXT NOT NULL,
+                added INTEGER NOT NULL,
+                updated INTEGER NOT NULL,
+                removed INTEGER NOT NULL,
+                skipped INTEGER NOT NULL,
+                touched INTEGER NOT NULL
             );",
         )?;
+        // Databases written before content_hash existed lack the column; add it
+        // idempotently. `ALTER TABLE ... ADD COLUMN` errors when the column is
+        // already there, so guard on PRAGMA table_info instead of the error.
+        let has_column = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('documents') WHERE name = 'content_hash'")?
+            .exists([])?;
+        if !has_column {
+            self.conn
+                .execute_batch("ALTER TABLE documents ADD COLUMN content_hash TEXT")?;
+        }
         Ok(())
     }
 
@@ -299,15 +356,16 @@ impl Index {
         Ok(())
     }
 
-    /// Purpose: Bring the index in line with the files on disk.
+    /// Purpose: Bring the index in line with the files on disk, logging what it did.
     ///
     /// # Contract
-    /// - **Serves:** server startup (spec §5: mtime+size consistency check).
-    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5.
-    /// - **Up:** `crate::web::serve`.
-    /// - **Down:** `walk_markdown`, `index_file`, `remove_file`.
+    /// - **Serves:** server startup, the periodic timer, the manual sync (spec §5).
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5;
+    ///   the trigger and the scan_log row: `docs/superpowers/specs/2026-05-24-kb-scan-log.md`.
+    /// - **Up:** `crate::web`, `crate::lib::serve`.
+    /// - **Down:** `walk_markdown`, `index_file`, `remove_file`, `log_scan`.
     /// - **Verify:** `cargo test -p loong-kb index`.
-    pub fn sync_scan(&mut self, root: &Path) -> Result<ScanReport, KbError> {
+    pub fn sync_scan(&mut self, root: &Path, trigger: &str) -> Result<ScanReport, KbError> {
         let mut report = ScanReport::default();
         let on_disk = walk_markdown(root)?;
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -323,17 +381,33 @@ impl Index {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let size = meta.len() as i64;
-            let known: Option<(i64, i64)> = self
+            let known: Option<(i64, i64, Option<String>)> = self
                 .conn
                 .query_row(
-                    "SELECT mtime, size FROM documents WHERE path = ?1",
+                    "SELECT mtime, size, content_hash FROM documents WHERE path = ?1",
                     params![rel],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .ok();
             match known {
-                Some((m, s)) if m == mtime && s == size => {}
-                Some(_) => match self.index_file(root, &rel) {
+                // Cheap check wins for a hash-carrying row: mtime+size unchanged
+                // means content unchanged. A legacy row (NULL hash) falls through
+                // to be re-indexed once so it picks up a hash.
+                Some((m, s, Some(_))) if m == mtime && s == size => {}
+                // mtime or size moved: only the content hash tells a touch from a
+                // real change. A matching hash refreshes mtime/size and moves on.
+                Some((_, _, Some(hash))) => match content_hash(&abs) {
+                    Ok(h) if h == hash => {
+                        self.refresh_fingerprint(&rel, mtime, size)?;
+                        report.touched += 1;
+                    }
+                    _ => match self.index_file(root, &rel) {
+                        Ok(()) => report.updated += 1,
+                        Err(_) => report.skipped += 1,
+                    },
+                },
+                // A legacy row without a hash is re-indexed once to backfill it.
+                Some((_, _, None)) => match self.index_file(root, &rel) {
                     Ok(()) => report.updated += 1,
                     Err(_) => report.skipped += 1,
                 },
@@ -355,7 +429,70 @@ impl Index {
                 report.removed += 1;
             }
         }
+        self.log_scan(trigger, &report)?;
         Ok(report)
+    }
+
+    /// Purpose: Append one row to the scan-history board.
+    ///
+    /// # Contract
+    /// - **Serves:** `sync_scan` (every scan) and the `--reindex` caller (a rebuild
+    ///   has no report of its own, so its caller records one).
+    /// - **Design:** `docs/superpowers/specs/2026-05-24-kb-scan-log.md`.
+    /// - **Up:** `sync_scan`, `crate::web::serve`.
+    /// - **Down:** rusqlite insert into `scan_log`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn log_scan(&mut self, trigger: &str, report: &ScanReport) -> Result<(), KbError> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO scan_log(ts, trigger, added, updated, removed, skipped, touched)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                ts,
+                trigger,
+                report.added as i64,
+                report.updated as i64,
+                report.removed as i64,
+                report.skipped as i64,
+                report.touched as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Purpose: Read the scan-history board, newest first, capped at `limit`.
+    ///
+    /// # Contract
+    /// - **Serves:** `GET /api/scan_log`, so the page can show recent reindex activity.
+    /// - **Design:** `docs/superpowers/specs/2026-05-24-kb-scan-log.md`.
+    /// - **Up:** `crate::web::scan_log`.
+    /// - **Down:** rusqlite query on `scan_log`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn scan_log(&self, limit: usize) -> Vec<ScanLogEntry> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, ts, trigger, added, updated, removed, skipped, touched
+             FROM scan_log ORDER BY id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |row| {
+            Ok(ScanLogEntry {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                trigger: row.get(2)?,
+                added: row.get::<_, i64>(3)? as usize,
+                updated: row.get::<_, i64>(4)? as usize,
+                removed: row.get::<_, i64>(5)? as usize,
+                skipped: row.get::<_, i64>(6)? as usize,
+                touched: row.get::<_, i64>(7)? as usize,
+            })
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
     }
 
     /// Purpose: Index every markdown file under one directory, relative to the KB root.
@@ -426,6 +563,7 @@ impl Index {
         let size = meta.len() as i64;
         // Non-UTF8 markdown is skipped, never fatal (spec §11).
         let content = fs::read_to_string(&abs).map_err(|e| KbError(format!("{rel}: {e}")))?;
+        let hash = content_hash(&abs)?;
         let (doc_meta, chunks) = chunk::split(rel, &content);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -449,15 +587,16 @@ impl Index {
             )?;
         }
         tx.execute(
-            "INSERT INTO documents(path, mtime, size, title, tags, indexed_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO documents(path, mtime, size, content_hash, title, tags, indexed_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
-               mtime=excluded.mtime, size=excluded.size, title=excluded.title,
-               tags=excluded.tags, indexed_at=excluded.indexed_at",
+               mtime=excluded.mtime, size=excluded.size, content_hash=excluded.content_hash,
+               title=excluded.title, tags=excluded.tags, indexed_at=excluded.indexed_at",
             params![
                 rel,
                 mtime,
                 size,
+                hash,
                 doc_meta.title,
                 doc_meta.tags.join(" "),
                 now
@@ -553,6 +692,25 @@ impl Index {
     fn clear_skip(&self, rel: &str) -> Result<(), KbError> {
         self.conn
             .execute("DELETE FROM skipped WHERE path = ?1", params![rel])?;
+        Ok(())
+    }
+
+    /// Purpose: Update only mtime+size for a touched-but-unchanged file.
+    ///
+    /// The content hash already matches, so the chunks are correct; only the
+    /// fingerprint columns move so the next scan sees the file as in sync.
+    ///
+    /// # Contract
+    /// - **Serves:** `sync_scan`'s touch branch.
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 (Consistency).
+    /// - **Up:** `sync_scan`.
+    /// - **Down:** rusqlite update.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    fn refresh_fingerprint(&self, rel: &str, mtime: i64, size: i64) -> Result<(), KbError> {
+        self.conn.execute(
+            "UPDATE documents SET mtime = ?2, size = ?3 WHERE path = ?1",
+            params![rel, mtime, size],
+        )?;
         Ok(())
     }
 
@@ -823,6 +981,25 @@ fn stat_or_zero(root: &Path, rel: &str) -> (i64, i64) {
     stat_or_zero_checked(root, Path::new(rel)).unwrap_or((0, 0))
 }
 
+/// Purpose: The SHA-256 of one file's bytes, hex-encoded — the exact "did the content change" signal.
+///
+/// mtime+size is the cheap first check; this is the strict one. It is only read
+/// when mtime or size moved, so a steady index never pays the I/O. SHA-256 over
+/// xxh3 because `sha2` is already a workspace dependency and this environment
+/// cannot download new crates; any content hash would serve the same purpose.
+///
+/// # Contract
+/// - **Serves:** `sync_scan` (touch detection) and `index_file_inner` (storage).
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §5 (Consistency).
+/// - **Up:** `Index::sync_scan`, `Index::index_file_inner`.
+/// - **Down:** `std::fs::read`, `sha2::Sha256`.
+/// - **Verify:** `cargo test -p loong-kb index`.
+fn content_hash(abs: &Path) -> Result<String, KbError> {
+    use sha2::Digest;
+    let bytes = fs::read(abs)?;
+    Ok(format!("{:x}", sha2::Sha256::digest(&bytes)))
+}
+
 /// Purpose: List every indexable markdown path under root, relative, skipping
 /// excluded directories (`.git`, `.loongagent-kb`, `node_modules`, `target`).
 ///
@@ -906,7 +1083,7 @@ mod tests {
         write(&root, "sub/b.md", "# B\n\nbeta body text here\n");
         write(&root, "c.md", "# C\n\ngamma body text here\n");
         let mut index = Index::open(&root).expect("open");
-        let report = index.sync_scan(&root).expect("scan");
+        let report = index.sync_scan(&root, "test").expect("scan");
         assert_eq!(report.added, 3, "{report:?}");
         assert_eq!(index.stats().files, 3);
         assert!(index.stats().chunks >= 3);
@@ -918,14 +1095,14 @@ mod tests {
         let root = root();
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         let mut index = Index::open(&root).expect("open");
-        let report = index.sync_scan(&root).expect("scan");
+        let report = index.sync_scan(&root, "test").expect("scan");
         assert_eq!(report.added, 1);
         // Unchanged: nothing to do.
-        let report = index.sync_scan(&root).expect("rescan");
+        let report = index.sync_scan(&root, "test").expect("rescan");
         assert_eq!(report, ScanReport::default(), "{report:?}");
         // Changed content (different size): re-indexed.
         write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
-        let report = index.sync_scan(&root).expect("third scan");
+        let report = index.sync_scan(&root, "test").expect("third scan");
         assert_eq!(report.updated, 1, "{report:?}");
         assert_eq!(index.stats().files, 1);
     }
@@ -937,9 +1114,9 @@ mod tests {
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         write(&root, "b.md", "# B\n\nbeta body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         fs::remove_file(root.join("b.md")).expect("remove");
-        let report = index.sync_scan(&root).expect("rescan");
+        let report = index.sync_scan(&root, "test").expect("rescan");
         assert_eq!(report.removed, 1, "{report:?}");
         assert_eq!(index.stats().files, 1);
     }
@@ -955,7 +1132,7 @@ mod tests {
             ".loongagent-kb/note.md",
             "# Fake\n\nmust not be indexed\n",
         );
-        let report = index.sync_scan(&root).expect("scan");
+        let report = index.sync_scan(&root, "test").expect("scan");
         assert_eq!(report.added, 1, "{report:?}");
         assert_eq!(index.stats().files, 1);
     }
@@ -967,7 +1144,7 @@ mod tests {
         write(&root, "ok.md", "# Ok\n\nfine body text here\n");
         fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
         let mut index = Index::open(&root).expect("open");
-        let report = index.sync_scan(&root).expect("scan");
+        let report = index.sync_scan(&root, "test").expect("scan");
         assert_eq!(report.added, 1, "{report:?}");
         assert_eq!(report.skipped, 1, "{report:?}");
     }
@@ -978,7 +1155,7 @@ mod tests {
         let root = root();
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         assert_eq!(index.stats().files, 1);
         index.rebuild().expect("rebuild");
         assert_eq!(index.stats(), IndexStats::default());
@@ -994,7 +1171,7 @@ mod tests {
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         write(&root, "sub/b.md", "# B\n\nbeta body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         let c = index.completeness(&root).expect("completeness");
         assert_eq!(c.on_disk, 2, "{c:?}");
         assert_eq!(c.in_sync, 2, "{c:?}");
@@ -1013,7 +1190,7 @@ mod tests {
         let root = root();
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         // Written behind the index's back, as a missed watcher event would.
         write(&root, "b.md", "# B\n\nbeta body text here\n");
         let c = index.completeness(&root).expect("completeness");
@@ -1030,37 +1207,12 @@ mod tests {
         let root = root();
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
         let c = index.completeness(&root).expect("completeness");
         assert_eq!(c.on_disk, 1, "{c:?}");
         assert_eq!(c.in_sync, 0, "{c:?}");
         assert_eq!(c.pending_paths, vec!["a.md".to_string()], "{c:?}");
-    }
-
-    /// Purpose: A file that cannot be indexed is `skipped` with a reason, not `pending`.
-    ///
-    /// The distinction is the whole point: a non-UTF8 file will never be indexed,
-    /// so counting it as pending would warn about a problem that cannot be fixed
-    /// and would keep the status line permanently incomplete.
-    #[test]
-    fn completeness_counts_a_non_utf8_file_as_skipped_not_pending() {
-        let root = root();
-        write(&root, "ok.md", "# Ok\n\nfine body text here\n");
-        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
-        let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
-        let c = index.completeness(&root).expect("completeness");
-        assert_eq!(c.on_disk, 2, "{c:?}");
-        assert_eq!(c.in_sync, 1, "{c:?}");
-        assert_eq!(c.pending, 0, "a skipped file is not pending: {c:?}");
-        assert_eq!(c.skipped, 1, "{c:?}");
-        assert_eq!(c.skipped_files[0].path, "bad.md", "{c:?}");
-        assert!(
-            !c.skipped_files[0].reason.is_empty(),
-            "the reason is what makes it actionable: {c:?}"
-        );
-        assert!(!c.complete(), "{c:?}");
     }
 
     /// Purpose: A skipped file that becomes readable leaves the skipped list.
@@ -1071,10 +1223,10 @@ mod tests {
         let root = root();
         fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         assert_eq!(index.completeness(&root).expect("first").skipped, 1);
         write(&root, "bad.md", "# Fixed\n\nnow readable text\n");
-        index.sync_scan(&root).expect("rescan");
+        index.sync_scan(&root, "test").expect("rescan");
         let c = index.completeness(&root).expect("completeness");
         assert_eq!(c.skipped, 0, "{c:?}");
         assert_eq!(c.in_sync, 1, "{c:?}");
@@ -1088,7 +1240,7 @@ mod tests {
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         write(&root, "b.md", "# B\n\nbeta body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         fs::remove_file(root.join("b.md")).expect("remove");
         let c = index.completeness(&root).expect("completeness");
         assert_eq!(c.on_disk, 1, "{c:?}");
@@ -1107,12 +1259,12 @@ mod tests {
         write(&root, "a.md", "# A\n\nalpha body text here\n");
         write(&root, "b.md", "# B\n\nbeta body text here\n");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         write(&root, "c.md", "# C\n\ngamma body text here\n");
         write(&root, "a.md", "# A\n\nalpha body text here, now longer\n");
         fs::remove_file(root.join("b.md")).expect("remove");
         assert!(!index.completeness(&root).expect("drifted").complete());
-        index.sync_scan(&root).expect("repair");
+        index.sync_scan(&root, "test").expect("repair");
         let c = index.completeness(&root).expect("completeness");
         assert!(c.complete(), "{c:?}");
         assert_eq!(c.on_disk, 2, "{c:?}");
@@ -1128,7 +1280,181 @@ mod tests {
         write(&root, "node_modules/x.md", "# Nm\n\nno\n");
         write(&root, "target/y.md", "# T\n\nno\n");
         let mut index = Index::open(&root).expect("open");
-        let report = index.sync_scan(&root).expect("scan");
+        let report = index.sync_scan(&root, "test").expect("scan");
         assert_eq!(report.added, 1, "{report:?}");
+    }
+
+    /// Purpose: A file re-touched without a content change is not re-indexed.
+    ///
+    /// The content hash is what tells a real change from a `touch`: the mtime
+    /// moves, the bytes do not, so the scan refreshes the mtime/size and counts
+    /// it as `touched`, never as `updated` (spec §5).
+    #[test]
+    fn a_touch_without_a_content_change_is_not_reindexed() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "test").expect("scan");
+        // Force a new mtime while keeping the bytes identical. mtime is stored
+        // at one-second resolution, so wait for the clock to move.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let report = index.sync_scan(&root, "test").expect("rescan");
+        assert_eq!(report.touched, 1, "{report:?}");
+        assert_eq!(report.updated, 0, "{report:?}");
+        assert_eq!(report.added, 0, "{report:?}");
+        assert!(
+            index.completeness(&root).expect("c").complete(),
+            "touched is in sync"
+        );
+    }
+
+    /// Purpose: A same-length edit is still a change, caught by the content hash.
+    ///
+    /// mtime+size alone would miss this only if the clock did not move; the hash
+    /// is what makes the detection exact (spec §5).
+    #[test]
+    fn a_same_length_edit_is_detected_by_the_hash() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "test").expect("scan");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Same byte length, different content: the hash differs.
+        write(&root, "a.md", "# A\n\nbeta_ body text here\n");
+        let report = index.sync_scan(&root, "test").expect("rescan");
+        assert_eq!(report.updated, 1, "{report:?}");
+        assert_eq!(report.touched, 0, "{report:?}");
+    }
+
+    /// Purpose: A legacy row without a hash is re-indexed once to backfill it.
+    ///
+    /// Databases written before the content_hash column existed have NULL there;
+    /// the first scan after the upgrade re-indexes them so every row carries a
+    /// hash from then on (spec §5, migration).
+    #[test]
+    fn a_row_without_a_hash_is_reindexed_once_to_backfill() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "test").expect("scan");
+        // Simulate the pre-migration state: NULL out the hash.
+        index
+            .conn
+            .execute("UPDATE documents SET content_hash = NULL", [])
+            .expect("null out hash");
+        let report = index.sync_scan(&root, "test").expect("backfill scan");
+        assert_eq!(report.updated, 1, "{report:?}");
+        assert_eq!(report.touched, 0, "{report:?}");
+        // After the backfill the row carries a hash, so a no-change rescan is quiet.
+        let report = index.sync_scan(&root, "test").expect("quiet rescan");
+        assert_eq!(report, ScanReport::default(), "{report:?}");
+    }
+
+    /// Purpose: Every scan logs one row with its trigger and counts.
+    ///
+    /// The board answers "when did a scan run and how much did it move", so each
+    /// `sync_scan` writes one `scan_log` row naming its trigger (spec: scan-log).
+    #[test]
+    fn a_scan_logs_its_trigger_and_counts() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        let report = index.sync_scan(&root, "startup").expect("scan");
+        assert_eq!(report.added, 1, "{report:?}");
+        let log = index.scan_log(20);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].trigger, "startup", "{log:?}");
+        assert_eq!(log[0].added, 1, "{log:?}");
+        assert_eq!(log[0].updated, 0, "{log:?}");
+        assert!(log[0].ts > 0, "a timestamp is recorded: {log:?}");
+    }
+
+    /// Purpose: A no-change scan still logs, with all-zero counts.
+    ///
+    /// The periodic timer scans even when nothing moved; the board should show
+    /// that scan ran, not silently omit it (spec: scan-log).
+    #[test]
+    fn a_quiet_scan_still_logs() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "startup").expect("scan");
+        index.sync_scan(&root, "periodic").expect("quiet scan");
+        let log = index.scan_log(20);
+        assert_eq!(log.len(), 2, "{log:?}");
+        // Newest first.
+        assert_eq!(log[0].trigger, "periodic", "{log:?}");
+        assert_eq!(log[0].added, 0, "{log:?}");
+        assert_eq!(log[1].trigger, "startup", "{log:?}");
+    }
+
+    /// Purpose: The board reads newest-first and honours the limit.
+    ///
+    /// The UI shows the most recent scans, so the log comes back newest-first
+    /// and caps at the requested count (spec: scan-log).
+    #[test]
+    fn the_log_is_newest_first_and_capped() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        for _ in 0..25 {
+            index.sync_scan(&root, "periodic").expect("scan");
+        }
+        let log = index.scan_log(20);
+        assert_eq!(log.len(), 20, "capped at the limit: {log:?}");
+        // Newest first: each row's id is >= the next row's id.
+        for pair in log.windows(2) {
+            assert!(pair[0].id >= pair[1].id, "newest first: {log:?}");
+        }
+    }
+
+    /// Purpose: A full rebuild is logged as a `reindex` row by its caller.
+    ///
+    /// `rebuild()` only empties the tables (it does not walk files), so it cannot
+    /// count what it removed — the caller records the row with the rebuild's
+    /// report, naming the trigger `reindex` (spec: scan-log).
+    #[test]
+    fn a_rebuild_logs_a_reindex_row() {
+        let root = root();
+        write(&root, "a.md", "# A\n\nalpha body text here\n");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "startup").expect("scan");
+        index.rebuild().expect("rebuild");
+        // The caller records the rebuild with the report it re-scans afterwards.
+        let report = index.sync_scan(&root, "startup").expect("rescan");
+        index.log_scan("reindex", &report).expect("log");
+        let log = index.scan_log(20);
+        assert!(
+            log.iter().any(|e| e.trigger == "reindex"),
+            "a rebuild is logged: {log:?}"
+        );
+    }
+
+    /// Purpose: A skipped file is reported but does not hold completeness below 100%.
+    ///
+    /// A non-UTF8 file will never be indexed; that is a known, benign state, not
+    /// work still to do. complete() therefore ignores it (spec §8, Status).
+    #[test]
+    fn completeness_counts_a_non_utf8_file_as_skipped_not_pending() {
+        let root = root();
+        write(&root, "ok.md", "# Ok\n\nfine body text here\n");
+        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00, 0x01]).expect("write bad");
+        let mut index = Index::open(&root).expect("open");
+        index.sync_scan(&root, "test").expect("scan");
+        let c = index.completeness(&root).expect("completeness");
+        assert_eq!(c.on_disk, 2, "{c:?}");
+        assert_eq!(c.in_sync, 1, "{c:?}");
+        assert_eq!(c.pending, 0, "a skipped file is not pending: {c:?}");
+        assert_eq!(c.skipped, 1, "{c:?}");
+        assert_eq!(c.skipped_files[0].path, "bad.md", "{c:?}");
+        assert!(
+            !c.skipped_files[0].reason.is_empty(),
+            "the reason is what makes it actionable: {c:?}"
+        );
+        assert!(
+            c.complete(),
+            "a skipped file is a known benign state, not drift: {c:?}"
+        );
     }
 }

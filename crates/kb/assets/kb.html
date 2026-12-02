@@ -17,7 +17,13 @@
   #root { color:var(--dim); font-size:12px; font-family:ui-monospace,"SF Mono",Menlo,monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; min-width:0; }
   #root:hover { color:var(--text); }
   #root.copied { color:var(--accent); }
-  #status { color:var(--dim); font-size:12px; margin-left:auto; white-space:nowrap; }
+  #status { color:var(--dim); font-size:12px; margin-left:auto; white-space:nowrap; display:flex; align-items:center; gap:8px; }
+  /* The label names the bare numbers, so 183/183 reads as a completeness figure. */
+  #status .statuslabel { color:var(--dim); }
+  /* The manual rescan is always one click away, even at 100% (spec §5, triggers). */
+  #topsync { background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:12px; padding:2px 10px; font-size:12px; cursor:pointer; font-family:inherit; }
+  #topsync:hover { color:var(--text); border-color:var(--accent); }
+  #topsync:disabled { opacity:.6; cursor:default; }
   /* Not complete is a fact about the index, so it is clickable (spec §8, Status). */
   #status .warn { background:none; border:0; color:#e0a030; font:inherit; cursor:pointer; padding:0; }
   #status .warn:hover { text-decoration:underline; }
@@ -25,6 +31,14 @@
   #preview .row { font-family:ui-monospace,Menlo,monospace; font-size:12px; color:var(--text); padding:2px 0; word-break:break-all; }
   #preview .sync { margin-top:16px; background:var(--accent); color:#fff; border:0; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
   #preview .sync:disabled { opacity:.6; cursor:default; }
+  /* The scan-history board: a compact table of the most recent scans (spec: scan-log). */
+  #preview .board { width:100%; border-collapse:collapse; font-size:12px; margin-top:4px; }
+  #preview .board th, #preview .board td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--line); color:var(--dim); }
+  #preview .board th { color:var(--text); font-weight:600; }
+  #preview .board td.trig { color:var(--text); }
+  /* The history button sits in the status bar beside Sync. */
+  #status button.hist { background:none; border:0; color:var(--dim); font:inherit; cursor:pointer; padding:0; font-size:12px; text-decoration:underline; }
+  #status button.hist:hover { color:var(--text); }
   #new { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; white-space:nowrap; }
   #models { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   #models .label { color:var(--dim); font-size:12px; margin-right:2px; }
@@ -133,11 +147,19 @@ async function loadStatus() {
 
 // "How many documents are indexed?" only has an answer compared with the files
 // that exist, so the line reads `128/130 files` and never just a total
-// (spec §8, Status). Anything not in sync becomes a button: which files, and a
-// way to fix it.
+// (spec §8, Status). The label names what the pair is — index completeness —
+// because bare numbers say nothing. Anything not in sync becomes a button
+// (which files, and a way to fix it); the sync button stays visible always so
+// a manual rescan is possible even at 100% (waiting half an hour or restarting
+// is not a manual trigger).
 function renderStatus(s) {
   const el = $("#status");
   el.innerHTML = "";
+  const label = document.createElement("span");
+  label.className = "statuslabel";
+  label.textContent = "index completeness ";
+  label.title = "how much of the directory's markdown is reflected in the index";
+  el.appendChild(label);
   el.appendChild(document.createTextNode(`${s.in_sync}/${s.on_disk} files · ${s.chunks} chunks`));
   const problems = [];
   if (s.pending) problems.push(`${s.pending} pending`);
@@ -151,6 +173,21 @@ function renderStatus(s) {
     b.onclick = () => showSyncPanel(s);
     el.appendChild(b);
   }
+  // Always visible: a manual incremental rescan should be one click away even
+  // when the index reads 100% (e.g. right after editing a file on disk).
+  const sync = document.createElement("button");
+  sync.id = "topsync";
+  sync.textContent = "Sync";
+  sync.title = "re-scan the directory and index what changed";
+  sync.onclick = runSync;
+  el.appendChild(sync);
+  // The history board: when did a scan run and how much did it move (spec: scan-log).
+  const hist = document.createElement("button");
+  hist.className = "hist";
+  hist.textContent = "history";
+  hist.title = "recent index scans: when they ran and how many files changed";
+  hist.onclick = showBoard;
+  el.appendChild(hist);
   if (!s.model_configured) {
     el.appendChild(document.createTextNode(" · no model (search only)"));
   }
@@ -158,6 +195,69 @@ function renderStatus(s) {
   // on an open local KB would be a button that does nothing.
   const out = $("#logout");
   if (out) out.style.display = s.guarded ? "" : "none";
+}
+
+// One incremental rescan, shared by the top "Sync" button and the panel's
+// "Sync now": POST /api/sync, then re-read the status so the line (and the
+// panel, if it is open) shows the fresh counts.
+async function runSync() {
+  const sync = $("#topsync");
+  if (sync) { sync.disabled = true; sync.textContent = "Syncing…"; }
+  await api("POST", "/api/sync");
+  await loadStatus();
+  const p = $("#preview");
+  if (p.classList.contains("open") && p.querySelector(".sync")) {
+    const fresh = await api("GET", "/api/status");
+    showSyncPanel(fresh);
+  }
+}
+
+// The scan-history board: when each scan ran and how many files it touched, so
+// "did the index just update?" has an answer without guessing (spec: scan-log).
+// It loads the most recent scans newest-first; the timestamps render in local time.
+async function showBoard() {
+  const d = await api("GET", "/api/scan_log");
+  const entries = d.entries || [];
+  const p = $("#preview");
+  p.innerHTML = "";
+  p.classList.add("open");
+  const h = document.createElement("div");
+  h.className = "src";
+  h.textContent = "index history";
+  p.appendChild(h);
+  if (!entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "row";
+    empty.textContent = "no scans recorded yet";
+    p.appendChild(empty);
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "board";
+  const head = document.createElement("tr");
+  for (const t of ["time", "trigger", "+", "~", "−", "skip"]) head.appendChild(cell(t, true));
+  table.appendChild(head);
+  const fmt = (ts) => {
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  for (const e of entries) {
+    const row = document.createElement("tr");
+    row.appendChild(cell(fmt(e.ts), false));
+    const trig = cell(e.trigger, false); trig.className = "trig"; row.appendChild(trig);
+    row.appendChild(cell(e.added, false));
+    row.appendChild(cell(e.updated + e.touched, false));
+    row.appendChild(cell(e.removed, false));
+    row.appendChild(cell(e.skipped, false));
+    table.appendChild(row);
+  }
+  p.appendChild(table);
+  function cell(text, isHead) {
+    const c = document.createElement(isHead ? "th" : "td");
+    c.textContent = text;
+    return c;
+  }
 }
 
 // The list behind the warning. Each row says why the file is not in, so a

@@ -143,8 +143,9 @@ not indexed as content.
 ### Consistency and watching
 
 - **Startup scan**: walk `*.md` (excluding `.loongagent-kb/` and common
-  non-content dirs like `.git`, `node_modules`), compare mtime+size against
-  `documents`, and re-index new/changed/deleted files. At ≤10k files this is
+  non-content dirs like `.git`, `node_modules`), compare the fingerprint
+  (mtime+size, refined by the content hash below) against `documents`, and
+  re-index new/changed/deleted files. At ≤10k files this is
   a few seconds of stat calls plus parsing only what changed.
 - **Watcher**: `notify` watches the root shallowly and every content directory
   below it recursively, using the same exclusions as the scan (`.git`,
@@ -156,9 +157,22 @@ not indexed as content.
   batches cap at one re-index transaction per second. If the OS still refuses a
   watch, the server warns and keeps serving: the startup scan is correct, and
   edits are picked up on restart.
+- **Periodic backstop**: a wedged or event-dropping watcher is silent, so every
+  30 minutes the server runs a full `sync_scan` regardless, under the same
+  index mutex. It is what catches the failure the watcher cannot report. A
+  watcher that already kept up makes the periodic scan a cheap all-in-sync
+  no-op, so the two do not fight; a failed periodic scan logs and retries on
+  the next tick.
 - **Full rebuild**: `loongagent kb --reindex` drops and rebuilds the index.
   Since the index is derived, corruption is recoverable by deleting
   `.loongagent-kb/index.db`.
+
+**Fingerprint**: a file is identified by its relative path; whether it changed
+is decided by a hybrid check. The scan first compares mtime+size (cheap
+`stat`); only when either moved does it read the file and compare its SHA-256
+against the stored `content_hash`. A matching hash is a `touch` — mtime/size
+are refreshed and the chunks are left alone; a differing hash re-indexes. This
+makes change detection exact without paying full I/O on every scan.
 
 Indexing is atomic per file: parse → chunk → replace the file's rows in one
 transaction. A crash mid-file leaves the previous version indexed, never a
@@ -392,8 +406,11 @@ compares mtime+size against what `documents` recorded:
 - `orphaned` — documents in the index whose file is gone; the next scan removes
   them. `orphaned_paths` names up to 20.
 
-`complete` is true when `pending`, `skipped` and `orphaned` are all zero. The
-page renders `128/130 files` and, when that is not complete, appends
+`complete` is true when `pending` and `orphaned` are both zero. `skipped` is
+deliberately excluded: a skipped file is a known, benign, un-indexable state
+(non-UTF8 etc.), not work still to do, so it must not hold completeness below
+100% forever. The skipped files still appear on the page with their reasons.
+The page renders `128/130 files` and, when that is not complete, appends
 `· 2 pending` (`· 1 skipped`, `· 1 orphaned`) as a button: clicking it opens
 the list of paths with their reasons, and offers **sync now**
 (`POST /api/sync`, which runs one scan and answers with the fresh numbers).
@@ -479,7 +496,12 @@ silently ignoring it.
   chunks each to keep index size sane; noted in status.
 - **Binary / non-UTF8** — skipped, never crashes; the reason is kept in the
   `skipped` table and shown in status (§8), so it is never mistaken for a file
-  that is merely waiting to be indexed.
+  that is merely waiting to be indexed. Being a known benign state, it does not
+  hold completeness below 100%.
+- **Wedged or event-dropping watcher** — the watcher cannot report its own
+  failure, so the periodic 30-minute scan (§5) is the backstop that reconciles
+  the index with the disk. The next tick re-indexes whatever the watcher
+  missed; a failed periodic scan logs and retries.
 
 ## 12. Scale assumptions
 

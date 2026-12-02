@@ -227,7 +227,7 @@ mod tests {
         fs::write(root.join("a.md"), &long).expect("write a");
         fs::write(root.join("b.md"), "# B\n\nbeta body text here\n").expect("write b");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         assert_eq!(index.stats().files, 2);
         let index = Arc::new(Mutex::new(index));
 
@@ -263,7 +263,7 @@ mod tests {
         fs::write(root.join("a.md"), "# A\n\nalpha body text here\n").expect("write a");
         fs::create_dir_all(root.join("target").join("debug")).expect("mkdir target");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         let index = Arc::new(Mutex::new(index));
         let handle = spawn_with_debounce(root.clone(), index.clone(), Duration::from_millis(100))
             .expect("spawn");
@@ -299,7 +299,7 @@ mod tests {
         let root = root();
         fs::write(root.join("a.md"), "# A\n\nalpha body text here\n").expect("write a");
         let mut index = Index::open(&root).expect("open");
-        index.sync_scan(&root).expect("scan");
+        index.sync_scan(&root, "test").expect("scan");
         let index = Arc::new(Mutex::new(index));
         let handle = spawn_with_debounce(root.clone(), index.clone(), Duration::from_millis(100))
             .expect("spawn");

@@ -76,10 +76,13 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
     let root: PathBuf = root.to_path_buf();
     // Index first: `--reindex` clears, then a scan brings it current.
     let mut index = index::Index::open(&root).map_err(|e| e.to_string())?;
+    // A rebuild empties the tables and the scan re-indexes everything; name that
+    // scan `reindex` on the board so the user can tell it from a routine startup.
+    let trigger = if opts.reindex { "reindex" } else { "startup" };
     if opts.reindex {
         index.rebuild().map_err(|e| e.to_string())?;
     }
-    index.sync_scan(&root).map_err(|e| e.to_string())?;
+    index.sync_scan(&root, trigger).map_err(|e| e.to_string())?;
     let index = std::sync::Arc::new(std::sync::Mutex::new(index));
 
     // The watcher keeps the index in step while the server runs. If the OS
@@ -92,6 +95,28 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
             None
         }
     };
+
+    // The periodic backstop: a wedged or event-dropping watcher is silent, so
+    // every 30 minutes a full sync_scan reconciles the index with the disk
+    // regardless. It shares the index mutex with the watcher and the web
+    // handlers, so it never interleaves with a blocking turn. A failure is
+    // logged and the next tick still runs.
+    {
+        let index = index.clone();
+        let root = root.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+            let mut index = index.lock().expect("index mutex");
+            match index.sync_scan(&root, "periodic") {
+                Ok(report) => {
+                    if report != index::ScanReport::default() {
+                        eprintln!("loongagent kb: periodic scan applied {report:?}");
+                    }
+                }
+                Err(e) => eprintln!("loongagent kb: periodic scan failed ({e}); will retry"),
+            }
+        });
+    }
 
     // No model configured is fine: the KB still serves search without synthesis.
     let model_set = models::ModelSet::new(opts.models, opts.selected.as_deref());

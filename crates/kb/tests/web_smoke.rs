@@ -957,6 +957,32 @@ fn history_keeps_the_file_a_citation_points_at() {
     );
 }
 
+/// Purpose: `/api/scan_log` returns the scan history, newest first, for the board.
+///
+/// The server runs a startup scan on spawn, so the board has at least one row;
+/// a manual sync adds another named `manual`.
+#[test]
+fn scan_log_reports_recent_scans() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, body) = http_get(port, "/api/scan_log");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let entries = v["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty(), "the startup scan is logged: {body}");
+    assert_eq!(entries[0]["trigger"].as_str(), Some("startup"), "{body}");
+    assert!(entries[0]["ts"].as_i64().unwrap_or(0) > 0, "{body}");
+
+    // A manual sync appends a `manual` row, newest first.
+    let (status, _body) = http_post(port, "/api/sync");
+    assert_eq!(status, 200);
+    let (_s, body) = http_get(port, "/api/scan_log");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let entries = v["entries"].as_array().expect("entries array");
+    assert_eq!(entries[0]["trigger"].as_str(), Some("manual"), "{body}");
+    assert!(entries.len() >= 2, "startup + manual: {body}");
+}
+
 /// Purpose: Status counts the files on disk, so the page can say how complete the index is.
 ///
 /// Reporting `files` alone answers "how many are indexed" but not "how many

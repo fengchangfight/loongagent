@@ -85,6 +85,7 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/api/status", get(status))
         .route("/api/sync", axum::routing::post(sync))
+        .route("/api/scan_log", get(scan_log))
         .route("/api/models", get(list_models))
         .route("/api/models/select", axum::routing::post(select_model))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -417,7 +418,7 @@ pub fn spawn_guarded(
 ) -> Result<u16, KbError> {
     check_exposure(host, credentials.clone()).map_err(KbError)?;
     let mut index = Index::open(root)?;
-    index.sync_scan(root)?;
+    index.sync_scan(root, "startup")?;
     let sessions = SessionStore::new(root)?;
     let state = AppState {
         root: Arc::new(root.to_path_buf()),
@@ -576,7 +577,7 @@ async fn sync(State(state): State<AppState>) -> Json<serde_json::Value> {
     // would stall every other request, including a streaming answer.
     let body = tokio::task::spawn_blocking(move || {
         let mut index = state.index.lock().expect("index");
-        let report = match index.sync_scan(&state.root) {
+        let report = match index.sync_scan(&state.root, "manual") {
             Ok(r) => r,
             Err(e) => return serde_json::json!({ "error": e.to_string() }),
         };
@@ -597,6 +598,38 @@ async fn sync(State(state): State<AppState>) -> Json<serde_json::Value> {
     })
     .await;
     Json(body.unwrap_or_else(|_| serde_json::json!({ "error": "sync task failed" })))
+}
+
+/// Purpose: The scan-history board's data: the most recent scans, newest first.
+///
+/// # Contract
+/// - **Serves:** the page's "Index history" panel (`GET /api/scan_log`).
+/// - **Design:** `docs/superpowers/specs/2026-05-24-kb-scan-log.md`.
+/// - **Up:** the browser.
+/// - **Down:** `Index::scan_log`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn scan_log(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let entries = tokio::task::spawn_blocking(move || {
+        let index = state.index.lock().expect("index");
+        index
+            .scan_log(20)
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "ts": e.ts,
+                    "trigger": e.trigger,
+                    "added": e.added,
+                    "updated": e.updated,
+                    "removed": e.removed,
+                    "skipped": e.skipped,
+                    "touched": e.touched,
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    Json(serde_json::json!({ "entries": entries }))
 }
 
 /// Purpose: The model bar's data: every profile model and the one selected.
@@ -802,7 +835,7 @@ async fn sse_events(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> axum::response::Response {
-    let mut rx = state.sse_tx.subscribe();
+    let rx = state.sse_tx.subscribe();
     let session_id = id.clone();
 
     // Create a stream from the broadcast receiver, filtering for this session.

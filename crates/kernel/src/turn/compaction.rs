@@ -632,7 +632,7 @@ impl Kernel {
         if !cleared.cleared.is_empty() {
             rungs.push("clear");
         }
-        let (mut lifted, mut merged) = (0usize, 0usize);
+        let (mut lifted, mut merged, mut forgotten) = (0usize, 0usize, 0usize);
         // One rung per iteration, in order of what it costs the reader. `lift` first
         // because it keeps a turn's own words; `merge` only when there is no turn left
         // that may be lifted.
@@ -651,11 +651,25 @@ impl Kernel {
                 }
                 continue;
             }
+            // R3 is the only rung that takes something out of the foreground, so it
+            // goes last: everything above it keeps the words in view. It runs only when
+            // the stubs together can actually close the gap — shredding the address
+            // layer to save 40 tokens still leaves the context over target, and the
+            // design's answer for "over target with nothing left" is a minimal request
+            // and a `memory.degraded`, not a silent loss of every pointer.
+            let overshoot = self.ledger.total_tokens().saturating_sub(target);
+            if self.stub_tokens() >= overshoot && self.forget_coldest_ridge(events) {
+                forgotten += 1;
+                if !rungs.contains(&"forget") {
+                    rungs.push("forget");
+                }
+                continue;
+            }
             break;
         }
         let after = self.ledger.total_tokens();
         let exhausted = after > target;
-        if cleared.cleared.is_empty() && lifted == 0 && merged == 0 {
+        if cleared.cleared.is_empty() && lifted == 0 && merged == 0 && forgotten == 0 {
             return Ok(None);
         }
 
@@ -677,7 +691,7 @@ impl Kernel {
                 cleared_tool_outputs: cleared.cleared.len() as u64,
                 dropped_messages: 0,
                 summary: format!(
-                    "restructured {before} -> {after} tokens towards {target}: cleared {} tool output(s), lifted {lifted} turn(s), merged {merged} stub pair(s){ladder}",
+                    "restructured {before} -> {after} tokens towards {target}: cleared {} tool output(s), lifted {lifted} turn(s), merged {merged} stub pair(s), forgot {forgotten}{ladder}",
                     cleared.cleared.len()
                 ),
             },
@@ -691,7 +705,7 @@ impl Kernel {
                 rungs: rungs.join(","),
                 lifted: lifted as u64,
                 merged: merged as u64,
-                forgotten: 0,
+                forgotten: forgotten as u64,
                 exhausted,
             },
         )?);
@@ -938,6 +952,99 @@ impl Kernel {
             return true;
         }
         false
+    }
+
+    /// Purpose: Drop the oldest stub nobody has recalled, and record the deletion.
+    ///
+    /// Serves: R3 — the last rung, the only one that takes words out of the foreground.
+    /// It runs only when clearing, lifting and merging cannot reach the target, and it
+    /// takes the *coldest* segment first so the parts a person actually returned to stay.
+    /// Design: `docs/design/flows/context-compaction.md` §2;
+    /// `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §11.
+    /// Up: `Kernel::restructure`.
+    /// Down: `ContextEngine::{heat_of, turn_summaries_in}`, `Ledger::forget` and the
+    ///   `messages`/`entry_of` removal; `Kernel::append` (`memory.forgotten`).
+    /// Verify: `cargo test -p loong-kernel turn::tests::the_oldest_cold_stub_leaves_before_the_hot_one`.
+    ///
+    /// Constraints, in order: a stub with heat above zero is never a candidate while any
+    /// cold one is left, so "was this used?" decides before "is this old?"; the coldest
+    /// candidate is forgotten one per call, which is what lets the ladder stop as soon
+    /// as it is under target. The log keeps every original, so this is a presentation
+    /// decision — the address stays in the event, and `recall` still reads it.
+    pub(super) fn forget_coldest_ridge(&mut self, events: &mut Vec<u64>) -> bool {
+        let Some(engine) = self.context_engine.as_ref() else {
+            return false;
+        };
+        let mut coldest: Option<(usize, u64, u64, u64, u64)> = None;
+        for index in 0..self.messages.len() {
+            let Some(id) = self.stub_entry(index) else {
+                continue;
+            };
+            let Some((from, to)) = self.entry_seq(id) else {
+                continue;
+            };
+            let heat = engine.heat_of(from, to);
+            if heat > 0 {
+                continue;
+            }
+            coldest = Some((index, id, from, to, heat));
+            break;
+        }
+        let Some((index, id, from, to, heat)) = coldest else {
+            return false;
+        };
+        let tokens = self
+            .ledger
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.tokens)
+            .unwrap_or(0);
+        // The address in the event is the segment, so a reader can still get the words
+        // back: `summary_id` names the turn summary when one covers the interval, and a
+        // stub that never got one is named by its ledger id instead of a fiction.
+        let summary_id = engine
+            .turn_summaries_in(from, to)
+            .first()
+            .map(|(row, _)| row.id().to_string())
+            .unwrap_or_else(|| format!("stub-{id}"));
+        self.messages.remove(index);
+        self.entry_of.remove(index);
+        self.ledger.forget(&[id]);
+        let event = self.append(
+            gen::event::MEMORY_FORGOTTEN,
+            &gen::MemoryForgotten {
+                summary_id,
+                seq_from: from,
+                seq_to: to,
+                tokens,
+            },
+        );
+        match event {
+            Ok(event) => {
+                events.push(event);
+                let _ = heat;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Purpose: What the whole stub layer costs, which is the most R3 can ever free.
+    ///
+    /// Serves: the guard that stops R3 from shredding the address layer when doing so
+    /// cannot bring the context under target.
+    /// Design: `docs/design/flows/context-compaction.md` §2.
+    /// Up: `Kernel::restructure`.
+    /// Down: `Ledger::entries` and `Category::Stub`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::the_oldest_cold_stub_leaves_before_the_hot_one`.
+    fn stub_tokens(&self) -> u64 {
+        self.ledger
+            .entries()
+            .iter()
+            .filter(|entry| entry.category == Category::Stub)
+            .map(|entry| entry.tokens)
+            .sum()
     }
 
     /// Purpose: Whether the message at one index is a stub, judged by its ledger entry.

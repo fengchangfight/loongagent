@@ -63,11 +63,13 @@ lever there is raising `keep_newest_tokens`, not clearing the newest output.
 
 ## 2. The ladder: clear, lift, merge, and drop only without the engine
 
-Trigger and target are the model window's percentages, not a quarter of it: the
-restructure fires at `(window − reserved) × restructure_at_percent` (default 95)
-and drives the context to `(window − reserved) × restructure_target_percent`
-(default 10). An org `budget_tokens` still caps the trigger from above. The rungs
-are named R0–R3 so they are not mistaken for the memory layers L1–L4.
+Trigger and target are percentages of the *space*, not a quarter of the window: the
+restructure fires at `space × restructure_trigger_percent` (default 95) and drives
+the context to `space × restructure_target_percent` (default 10), where
+`Kernel::space()` is the window and an org `budget_tokens` taken one against the
+other, whichever is smaller. Taking the smaller at *both* ends is what stops a
+3,000-token budget from being restructured to 10% of a 128,000-token window. The
+rungs are named R0–R3 so they are not mistaken for the memory layers L1–L4.
 
 **R0 — clear.** `Ledger::clear_tool_outputs(keep, marker)` replaces stale tool
 bodies with the re-run marker (the criteria and `Entry.cleared` are
@@ -95,6 +97,11 @@ rule (ADR-0017 §2) still holds.
 **R3 — forget, engine on.** `forget_coldest_ridge` removes the oldest segment
 whose `heat` is 0, records `memory.forgotten` with its span, and leaves the
 sidecar and the log untouched — the original is still one `recall seq a-b` away.
+It is the only rung that takes words out of the foreground, so it also waits for
+the stubs' total to cover the remaining overshoot: shredding the address layer to
+save 40 tokens still leaves the context over target, and the honest answer for
+"over target with nothing left" is a minimal request plus `memory.degraded`, not a
+silent loss of every pointer.
 `heat` counts recalls per restructure cycle and decides **deletion order only**:
 a hot segment survives longer, it is never moved. Moving a line would invalidate
 every prefix behind it.
@@ -135,7 +142,7 @@ rule is [context-ledger.md](../context-ledger.md) §4; the L4 map is §6.
 ## 4. The event, or no event
 
 `Kernel::append` writes `compaction.applied` only when a body was cleared, a
-message was lifted, or one was dropped. It carries `tokens_before`,
+message was lifted, merged or forgotten, or one was dropped. It carries `tokens_before`,
 `tokens_after`, `kept_tokens`, `cleared_tool_outputs`, `dropped_messages` and
 `summary`; the ladder's work lives there too (`restructured 2900 -> 780 tokens
 towards 200: cleared 3 tool output(s), lifted 5 turn(s), merged 1 stub pair(s)`),
@@ -179,7 +186,7 @@ flowchart TD
     R1 -- no --> R2{"two adjacent segments?"}
     R2 -- yes --> MERGE["R2 merge_oldest_pair: one pair, no model"]
     MERGE --> L
-    R2 -- no --> R3{"a segment with heat == 0?"}
+    R2 -- no --> R3{"a segment with heat == 0,<br/>and the stubs cover the overshoot?"}
     R3 -- yes --> FORGET["R3 forget_coldest_ridge: memory.forgotten, log untouched"]
     FORGET --> L
     R3 -- no --> EXH["rung: exhausted — memory.degraded says why"]

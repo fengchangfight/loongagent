@@ -5825,6 +5825,10 @@ fn a_nudge_before_a_stubbing_pass_keeps_the_ledger_in_step() {
         t.log.clone(),
     );
     engine.keep_verbatim_turns = 1;
+    // These tests are about what a stub *is*, not about how far a pass drives the
+    // context down: ask for a target one lift can meet, so R3 does not forget the stub
+    // the assertions are looking for.
+    engine.restructure_target_percent = 95;
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("修一下 a.txt {filler}")).unwrap();
@@ -6073,6 +6077,10 @@ fn old_exchanges_become_stubs_with_an_address() {
         t.log.clone(),
     );
     engine.keep_verbatim_turns = 1;
+    // These tests are about what a stub *is*, not about how far a pass drives the
+    // context down: ask for a target one lift can meet, so R3 does not forget the stub
+    // the assertions are looking for.
+    engine.restructure_target_percent = 95;
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("修一下 a.txt 的读取 {filler}")).unwrap();
@@ -6180,6 +6188,10 @@ fn a_merged_stub_keeps_one_line_and_one_address() {
         t.log.clone(),
     );
     engine.keep_verbatim_turns = 1;
+    // These tests are about what a stub *is*, not about how far a pass drives the
+    // context down: ask for a target one lift can meet, so R3 does not forget the stub
+    // the assertions are looking for.
+    engine.restructure_target_percent = 95;
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     for turn in 0..12 {
@@ -6275,6 +6287,10 @@ fn a_rejected_plan_survives_as_a_stub() {
         t.log.clone(),
     );
     engine.keep_verbatim_turns = 1;
+    // These tests are about what a stub *is*, not about how far a pass drives the
+    // context down: ask for a target one lift can meet, so R3 does not forget the stub
+    // the assertions are looking for.
+    engine.restructure_target_percent = 95;
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("不要用方案 A 深拷贝，太重了 {filler}"))
@@ -7263,6 +7279,10 @@ fn the_turn_in_flight_survives_a_restructure() {
     // Below the trigger the pass cannot lift at all: whatever is lifted, the open turn
     // is never a candidate, and the run is proof the guard holds under pressure.
     engine.keep_verbatim_turns = 1;
+    // These tests are about what a stub *is*, not about how far a pass drives the
+    // context down: ask for a target one lift can meet, so R3 does not forget the stub
+    // the assertions are looking for.
+    engine.restructure_target_percent = 95;
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     for turn in 0..8 {
@@ -7327,7 +7347,7 @@ fn merging_takes_one_pair_at_a_time() {
         .messages()
         .iter()
         .filter_map(|m| match m {
-            ChatMessage::System { text } if text.starts_with("[stub ") => Some(text.clone()),
+            ChatMessage::System { text } if parse_stub_range(text).is_some() => Some(text.clone()),
             _ => None,
         })
         .next()
@@ -7345,13 +7365,37 @@ fn merging_takes_one_pair_at_a_time() {
     );
 }
 
-/// Purpose: 从一行存根里读出它的 seq 区间。
+/// Purpose: 从一行存根或脊线里读出它的 seq 区间。
 ///
-/// Contract: `[stub a-b] ...` → `(a, b)`；不是存根或解析不出就 `None`。
+/// Serves: `stub_ranges`, so a test can count addresses and see what a merge or a
+/// forget covered.
+/// Design: the address format is `docs/design/context-ledger.md` §4.
+/// Up: `stub_ranges`.
+/// Down: 无 —— 只解析，不读状态。
+/// Verify: `cargo test -p loong-kernel turn::tests::merging_takes_one_pair_at_a_time`.
+/// Contract: `[stub a-b] …` 与 `[sN] …` 都认；不是这两形或解析不出就 `None`。
 fn parse_stub_range(text: &str) -> Option<(u64, u64)> {
-    let rest = text.strip_prefix("[stub ")?.split(']').next()?;
-    let (from, to) = rest.split_once('-')?;
-    Some((from.parse().ok()?, to.parse().ok()?))
+    // A ridge line names its whole interval in `recall seq a-b`; a mechanical stub
+    // names it in its own `[stub a-b]` head. Prefer the explicit interval.
+    let tail = text
+        .split("recall seq ")
+        .nth(1)
+        .map(|rest| rest.split([' ', '\n', ']']).next().unwrap_or(rest))
+        .or_else(|| {
+            Some(
+                text.strip_prefix("[stub ")
+                    .or_else(|| text.strip_prefix("[s"))?
+                    .split(']')
+                    .next()?,
+            )
+        })?;
+    match tail.split_once('-') {
+        Some((from, to)) => Some((from.parse().ok()?, to.parse().ok()?)),
+        None => {
+            let single = tail.parse().ok()?;
+            Some((single, single))
+        }
+    }
 }
 
 /// Purpose: 读出当前上下文里所有存根的 seq 区间，用来数存根、看并段后的覆盖范围。
@@ -7365,4 +7409,188 @@ fn stub_ranges(k: &Kernel) -> Vec<(u64, u64)> {
             _ => None,
         })
         .collect()
+}
+
+/// Purpose: R3 先忘没人回看的最老那一段，被 recall 读过的一段排在它后面。
+#[test]
+fn the_oldest_cold_stub_leaves_before_the_hot_one() {
+    let t = Temp::new();
+    let script: Vec<_> = (0..5)
+        .map(|n| {
+            response(
+                vec![],
+                Some(&format!(
+                    "答 {n}\n<memory>\ntitle: 第 {n} 轮\ndid: 做了第 {n} 件事\nconclusion: 第 {n} 轮有结论\n</memory>"
+                )),
+            )
+        })
+        .collect();
+    let model = ScriptedModel::new(script);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(40_000);
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    );
+    engine.keep_verbatim_turns = 1;
+    config.context_engine = Some(engine);
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..5 {
+        k.submit(&format!("第 {turn} 轮任务")).unwrap();
+    }
+    while k.lift_oldest_turn(1) > 0 {}
+    let stubs = stub_ranges(&k);
+    assert_eq!(stubs.len(), 4, "four turns became addresses: {stubs:?}");
+
+    // Somebody went back to the *oldest* segment: it is the one use should protect,
+    // so the deletion order has to skip it and take the cold one behind it.
+    let (from, to) = stubs[0];
+    let engine = k.context_engine.as_ref().unwrap();
+    let warm = engine
+        .turn_summaries_in(from, to)
+        .into_iter()
+        .next()
+        .expect("the oldest segment has a summary row")
+        .0;
+    engine.store().note_summary_access(&warm.id()).unwrap();
+    assert!(
+        engine.heat_of(from, to) > 0,
+        "the read counts as heat before the pass runs"
+    );
+
+    let mut events = Vec::new();
+    assert!(
+        k.forget_coldest_ridge(&mut events),
+        "a cold segment exists, so R3 can act"
+    );
+    let forgotten = events
+        .iter()
+        .map(|seq| loong_eventlog::replay(&t.log).unwrap().events)
+        .next()
+        .and_then(|events| {
+            events
+                .into_iter()
+                .find(|event| event.kind == ev::MEMORY_FORGOTTEN)
+        })
+        .expect("the deletion is in the log");
+    assert_eq!(
+        (
+            forgotten.data["seq_from"].as_u64().unwrap(),
+            forgotten.data["seq_to"].as_u64().unwrap()
+        ),
+        stubs[1],
+        "the second segment went: older, and nobody had asked for it"
+    );
+    assert_eq!(
+        stub_ranges(&k),
+        vec![stubs[0], stubs[2], stubs[3]],
+        "and the segment somebody read is still in the foreground"
+    );
+}
+
+/// Purpose: 读一次 recall 就留一次记录：日志里有 memory.recalled，sidecar 里的 heat 加一。
+#[test]
+fn what_a_recall_reads_stays_warm() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![
+        response(
+            vec![],
+            Some("写完了\n<memory>\ntitle: 写配置\ndid: 改了 config.toml\nconclusion: 端口是 8080\n</memory>"),
+        ),
+        response(
+            vec![call(
+                "c1",
+                "recall",
+                json!({"query": "端口", "limit": 3}),
+            )],
+            None,
+        ),
+        response(vec![], Some("端口是 8080")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(40_000);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("改一下 config.toml 的端口").unwrap();
+    let engine = k.context_engine.as_ref().unwrap();
+    let (row, heat) = engine
+        .turn_summaries_in(0, i64::MAX as u64)
+        .into_iter()
+        .next()
+        .expect("第一轮有一行摘要");
+    assert_eq!(heat, 0, "还没人读过它");
+
+    k.submit("刚才端口是多少").unwrap();
+
+    let engine = k.context_engine.as_ref().unwrap();
+    let after = engine.heat_of(0, i64::MAX as u64);
+    assert!(after > 0, "读过就有热度：{after}");
+    let recalled: Vec<_> = loong_eventlog::replay(&t.log)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| event.kind == ev::MEMORY_RECALLED)
+        .collect();
+    // One event per summary the answer drew on: the turn row, and whatever digest
+    // row the search also matched. Every one of them is a use.
+    assert!(!recalled.is_empty(), "一次读就要有记录");
+    assert!(
+        recalled
+            .iter()
+            .any(|event| event.data["summary_id"].as_str() == Some(row.id().as_str())),
+        "被读的那一行在记录里：{:?}",
+        recalled.iter().map(|e| &e.data).collect::<Vec<_>>()
+    );
+    for event in &recalled {
+        assert!(
+            event.data["heat"].as_u64().unwrap() >= 1,
+            "记录里的热度是读之后的值：{}",
+            event.data
+        );
+        assert!(
+            event.data["tokens"].as_u64().unwrap() > 0,
+            "并记下这次答案吃掉多少上下文：{}",
+            event.data
+        );
+    }
+}
+
+/// Purpose: recall 的答案按展开预算截断，并且明说被截断，而不是静静变短。
+#[test]
+fn a_recall_answer_is_cut_at_the_expand_budget_and_says_so() {
+    let t = Temp::new();
+    // 2000 tokens of workspace: the expand budget is 5% of that, 100 tokens.
+    let filler = "长".repeat(8_000);
+    let model = ScriptedModel::new(vec![
+        response(
+            vec![call("c1", "shell", json!({"command": "cat big.txt"}))],
+            None,
+        ),
+        response(vec![], Some("读完了")),
+    ]);
+    std::fs::write(t.dir.join("big.txt"), &filler).unwrap();
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(2_000);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("读 big.txt").unwrap();
+
+    let answer = k.recall_answer(&json!({"seq_from": 0, "seq_to": 100, "limit": 32}));
+    assert!(answer.ok, "{}", answer.output);
+    assert!(
+        answer.output.contains("truncated at"),
+        "被截断就要说: {}",
+        &answer.output[..answer.output.len().min(200)]
+    );
+    assert!(
+        crate::ledger::estimate_tokens(&answer.output) <= 200,
+        "留在预算内（截断标记本身也占几个 token）: {}",
+        crate::ledger::estimate_tokens(&answer.output)
+    );
 }

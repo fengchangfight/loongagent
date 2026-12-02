@@ -228,6 +228,27 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Purpose: One segment's heat, read back right after a use so the log records the new value.
+    ///
+    /// Serves: `memory.recalled` carrying the heat the read produced — an event that
+    /// reported the value from before the bump would say every read was the first.
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `loong_kernel`'s `turn/recall.rs` after `note_summary_access`.
+    /// Down: `heat` on one `summary` row.
+    /// Verify: `cargo test -p loong-kernel turn::tests::what_a_recall_reads_stays_warm`.
+    /// A row that no longer exists reads as zero: the summary may have been dropped by a
+    /// rebuild between the read and the count, and that is not an error worth a turn.
+    pub fn summary_heat(&self, id: &str) -> u64 {
+        self.conn_ref()
+            .query_row(
+                "SELECT COALESCE(heat, 0) FROM summary WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|heat| heat.max(0) as u64)
+            .unwrap_or(0)
+    }
+
     /// Purpose: The total heat over an interval, which is what R3 orders deletions by.
     ///
     /// Serves: `forget_coldest_ridge` deciding that a segment nobody asked about goes first.

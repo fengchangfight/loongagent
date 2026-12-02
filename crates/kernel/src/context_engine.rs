@@ -637,6 +637,20 @@ impl ContextEngine {
             .find(|row| row.turn == turn)
     }
 
+    /// Purpose: How many times the memory under one interval has been used, which is what R3 orders deletions by.
+    ///
+    /// Serves: forgetting the segment nobody asked about first, and never moving a line
+    /// because of heat — use decides order, not content.
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `turn/compaction.rs`'s `forget_coldest_ridge`.
+    /// Down: `Store::heat_in`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::the_oldest_cold_stub_leaves_before_the_hot_one`.
+    /// A store that cannot answer reads as zero heat: a segment with no proof of use is
+    /// the one to forget, and a failed count must not stop the pass that frees space.
+    pub fn heat_of(&self, seq_from: u64, seq_to: u64) -> u64 {
+        self.store.heat_in(seq_from, seq_to).unwrap_or(0)
+    }
+
     /// Purpose: Keep the derived state current with the log: sync, digest episodes, roll domains, then wake the worker.
     ///
     /// Serves: a deterministic map for the current turn with no model call inside a step.

@@ -19,6 +19,7 @@ use super::*;
 use super::hooks::tighten;
 use super::nudge::{leaked_tool_call, looks_like_pasted_file};
 use super::recall::RECALL_TOOL;
+use crate::ledger::estimate_tokens;
 use loong_providers::CompletionResponse;
 
 /// Purpose: How many rungs the context ladder may descend before the turn gives up in words.
@@ -1133,8 +1134,21 @@ impl Kernel {
                     action_class: ActionClass::Investigate,
                 },
             )?);
-            let (ok, output) = self.recall_tool(&call.args);
-            events.push(self.record_tool_result(&call.call_id, ok, &output)?);
+            let reply = self.recall_answer(&call.args);
+            // A read is a use, and the log is what a replay re-reads: the store already
+            // counted the heat, and `memory.recalled` is how that count survives.
+            let tokens = estimate_tokens(&reply.output);
+            for (summary_id, heat) in reply.recalled.clone() {
+                events.push(self.append(
+                    gen::event::MEMORY_RECALLED,
+                    &gen::MemoryRecalled {
+                        summary_id,
+                        heat,
+                        tokens,
+                    },
+                )?);
+            }
+            events.push(self.record_tool_result(&call.call_id, reply.ok, &reply.output)?);
             return Ok(Dispatch::Done);
         }
         let Some(tool) = self.tools.get(&call.tool) else {

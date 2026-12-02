@@ -12,6 +12,7 @@
 //! - **Verify:** `cargo test -p loong-kernel turn::tests::recall_finds_earlier_work_and_cites_it` · `./scripts/check.sh`.
 
 use super::*;
+use crate::ledger::estimate_tokens;
 
 /// Purpose: The window on a summary's body around a match, with the alias index removed.
 ///
@@ -43,6 +44,37 @@ fn head_of(text: &str, max: usize) -> String {
     out
 }
 
+/// Purpose: What one `recall` call answered, plus the segments it touched.
+///
+/// Serves: the caller that needs the reply *and* the list of summaries to write into
+/// the log as `memory.recalled` — the log is the source of truth for heat, so a read
+/// that only bumped the store would leave the two disagreeing after a replay.
+/// Design: `docs/design/context-ledger.md` §5.
+/// Up: `Kernel::recall_answer`.
+/// Down: `Kernel::dispatch`.
+/// Verify: `cargo test -p loong-kernel turn::tests::what_a_recall_reads_stays_warm`.
+pub(super) struct RecallReply {
+    /// Whether the call succeeded; the same flag the tool result carries.
+    pub ok: bool,
+    /// The text the model sees.
+    pub output: String,
+    /// The summaries the answer came from, each with its heat after the read.
+    pub recalled: Vec<(String, u64)>,
+}
+
+impl RecallReply {
+    /// Purpose: A reply that touches no memory, so the error path does not need a builder.
+    ///
+    /// Contract: `ok` and `output` as given; nothing recalled.
+    fn plain(ok: bool, output: impl Into<String>) -> Self {
+        Self {
+            ok,
+            output: output.into(),
+            recalled: Vec::new(),
+        }
+    }
+}
+
 impl Kernel {
     /// Purpose: Answer a `recall` call: expand one summary, or search the memory and cite the record.
     ///
@@ -59,22 +91,45 @@ impl Kernel {
     /// the answer is a *view* of the session's own record, which the model has
     /// already been given the whole of.
     pub(super) fn recall_tool(&self, args: &Json) -> (bool, String) {
+        let reply = self.recall_answer(args);
+        (reply.ok, reply.output)
+    }
+
+    /// Purpose: Answer a `recall` call and hand back the segments it used, so the caller can log the read.
+    ///
+    /// Serves: heat that survives a replay — the store and the log must tell the same
+    /// story about what was recalled, and only the log is replayed.
+    /// Design: `docs/design/context-ledger.md` §5.
+    /// Up: `Kernel::{recall_tool, dispatch}`.
+    /// Down: `Store::{expand, recall_at, search}`, `render_recall`, `render_expansion`,
+    ///   `cap_tokens`, `cap_chars`, `Store::note_summary_access`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::what_a_recall_reads_stays_warm`.
+    pub(super) fn recall_answer(&self, args: &Json) -> RecallReply {
         let Some(engine) = self.context_engine.as_ref() else {
-            return (
+            return RecallReply::plain(
                 false,
-                "no memory is available in this session (the context engine is off)".to_string(),
+                "no memory is available in this session (the context engine is off)",
             );
         };
+        let budget = self.expand_budget();
         if let Some(id) = args.get("expand").and_then(|v| v.as_str()) {
             // Expansion stands alone: mixing it with a search would make the result
             // shape depend on which keyword happened to be present.
             return match engine.store().expand(id, 24) {
-                Ok(Some(expansion)) => (
-                    true,
-                    cap_chars(&render_expansion(&expansion), RECALL_MAX_CHARS),
-                ),
-                Ok(None) => (false, format!("no summary with id {id:?}")),
-                Err(e) => (false, format!("expanding {id:?} failed: {e}")),
+                Ok(Some(expansion)) => {
+                    let _ = engine.store().note_summary_access(&expansion.summary.id);
+                    let heat = engine.store().summary_heat(&expansion.summary.id);
+                    RecallReply {
+                        ok: true,
+                        output: cap_chars(
+                            &cap_tokens(&render_expansion(&expansion), budget),
+                            RECALL_MAX_CHARS,
+                        ),
+                        recalled: vec![(expansion.summary.id.clone(), heat)],
+                    }
+                }
+                Ok(None) => RecallReply::plain(false, format!("no summary with id {id:?}")),
+                Err(e) => RecallReply::plain(false, format!("expanding {id:?} failed: {e}")),
             };
         }
 
@@ -107,10 +162,9 @@ impl Kernel {
         // A bare `entity` or `tool` with no words is a legitimate way to ask "what
         // touched src/config?" — it is not an error, so it is not reported as one.
         if terms.is_empty() && entity.is_none() && tool.is_none() && seq_from.is_none() {
-            return (
+            return RecallReply::plain(
                 false,
-                "give a `query`, an `entity`, a `tool`, a `seq_from` range, or an `expand` id"
-                    .to_string(),
+                "give a `query`, an `entity`, a `tool`, a `seq_from` range, or an `expand` id",
             );
         }
 
@@ -132,7 +186,9 @@ impl Kernel {
         let summaries = if seq_from.is_none() && seq_to.is_none() {
             match engine.store().recall_at(level, &search) {
                 Ok(found) => found,
-                Err(e) => return (false, format!("searching summaries failed: {e}")),
+                Err(e) => {
+                    return RecallReply::plain(false, format!("searching summaries failed: {e}"))
+                }
             }
         } else {
             Vec::new()
@@ -152,7 +208,9 @@ impl Kernel {
                     }
                     found
                 }
-                Err(e) => return (false, format!("searching events failed: {e}")),
+                Err(e) => {
+                    return RecallReply::plain(false, format!("searching events failed: {e}"))
+                }
             }
         } else {
             Vec::new()
@@ -164,7 +222,7 @@ impl Kernel {
             } else {
                 terms.join(" ")
             };
-            return (
+            return RecallReply::plain(
                 true,
                 format!(
                     "no match for: {asked}. That is a real answer, not an error: do not \
@@ -174,7 +232,38 @@ impl Kernel {
             );
         }
         let rendered = self.render_recall(&summaries, &events, &terms, excerpt_chars);
-        (true, cap_chars(&rendered, RECALL_MAX_CHARS))
+        // A read is a use: bump the heat of every summary it drew on, so R3 forgets the
+        // segments nobody returned to rather than the ones somebody just checked.
+        let mut recalled = Vec::new();
+        for summary in &summaries {
+            let _ = engine.store().note_summary_access(&summary.id);
+            let heat = engine.store().summary_heat(&summary.id);
+            recalled.push((summary.id.clone(), heat));
+        }
+        RecallReply {
+            ok: true,
+            output: cap_chars(&cap_tokens(&rendered, budget), RECALL_MAX_CHARS),
+            recalled,
+        }
+    }
+
+    /// Purpose: The most one recall may append to the context: 5% of the input ceiling.
+    ///
+    /// Serves: retrieval competing for budget like everything else — an expansion is a
+    /// deliberate look into the past, and spending a fifth of the window on it would
+    /// undo the pass that just freed the space.
+    /// Design: `docs/design/context-ledger.md` §5.
+    /// Up: `Kernel::recall_answer`.
+    /// Down: `Kernel::input_ceiling`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_recall_answer_is_cut_at_the_expand_budget_and_says_so`.
+    ///
+    /// Contract: a session with no ceiling (no window and no budget) has no expand
+    /// budget to enforce, so the character cap in [`RECALL_MAX_CHARS`] is the only one.
+    fn expand_budget(&self) -> u64 {
+        match self.input_ceiling() {
+            Some(ceiling) => (ceiling / 20).max(1),
+            None => u64::MAX,
+        }
     }
 
     /// Purpose: The best excerpt for a summary: the newest cited atom that contains a term.
@@ -317,6 +406,34 @@ pub(super) fn split_terms(query: &str) -> Vec<String> {
         .filter(|term| !term.is_empty())
         .map(|term| term.to_string())
         .collect()
+}
+
+/// Purpose: Cut a reply at a token budget and say so, so a truncated answer never reads as the whole truth.
+///
+/// Serves: `Kernel::expand_budget` — the ceiling a recall's answer has to respect.
+/// Design: `docs/design/context-ledger.md` §5.
+/// Up: `Kernel::recall_answer`.
+/// Down: `estimate_tokens`; a binary search over character prefixes.
+/// Verify: `cargo test -p loong-kernel turn::tests::a_recall_answer_is_cut_at_the_expand_budget_and_says_so`.
+pub(super) fn cap_tokens(text: &str, budget: u64) -> String {
+    if estimate_tokens(text) <= budget {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        if estimate_tokens(&prefix) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let kept: String = chars[..lo].iter().collect();
+    format!(
+        "{kept}\n…[truncated at {budget} tokens for this recall — narrow the query for the rest]"
+    )
 }
 
 /// Purpose: Truncate a reply and say so, so a shortened answer never reads as the whole truth.

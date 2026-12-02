@@ -597,6 +597,106 @@ impl Kernel {
         cut - start
     }
 
+    /// Purpose: Replace the oldest completed turn with the summary line it wrote.
+    ///
+    /// Serves: R1 of the restructure ladder — the rung that makes a long session cheap
+    /// without calling a model, inventing a sentence, or losing an original (ADR-0024).
+    /// Design: `docs/design/flows/context-compaction.md` §2;
+    /// `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §11.
+    /// Up: `Kernel::compact_if_needed`.
+    /// Down: `format_ridge`, `ContextEngine`'s `turn_summaries_in`, and the
+    /// `messages`/`entry_of` vectors.
+    /// Verify: `cargo test -p loong-kernel turn::tests::lifting_replaces_a_turn_with_the_line_it_wrote`.
+    ///
+    /// Contract: one turn per call, so the ladder can stop the moment it is under target.
+    /// The newest `keep_verbatim_turns` **completed** turns stay verbatim, and the turn in
+    /// flight is never touched — `verbatim` is floored at 1 so that no setting can squeeze
+    /// the turn being answered, which is what made the old pass spin. A turn whose summary
+    /// is missing becomes an explicit placeholder naming its interval; it never becomes a
+    /// truncated title, because a line that looks like a summary and is not one is worse
+    /// than a line that says so. Returns `1` when a turn was lifted and `0` when nothing
+    /// was safe to lift, so the ladder stops on the first rung that cannot move.
+    pub(super) fn lift_oldest_turn(&mut self, keep_verbatim_turns: usize) -> usize {
+        debug_assert_eq!(self.messages.len(), self.entry_of.len());
+        let start = self
+            .messages
+            .iter()
+            .take_while(|m| matches!(m, ChatMessage::System { .. }))
+            .count();
+        let rounds: Vec<usize> = (start..self.messages.len())
+            .filter(|index| matches!(self.messages[*index], ChatMessage::User { .. }))
+            .collect();
+        // The newest completed turns stay verbatim; the turn in flight is never touched,
+        // because it has no summary yet and lifting it would be the pass retrying
+        // something it cannot do. A round is completed once an assistant reply follows
+        // it, so the last round is the open one only when nothing was answered after it.
+        let verbatim = keep_verbatim_turns.max(1);
+        let completed = match rounds.last() {
+            Some(&last)
+                if !self.messages[last + 1..]
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::Assistant { .. })) =>
+            {
+                rounds.len() - 1
+            }
+            _ => rounds.len(),
+        };
+        if completed <= verbatim {
+            return 0;
+        }
+        let oldest = rounds[0];
+        let cut = rounds[1];
+        if cut <= oldest {
+            return 0;
+        }
+
+        let span = self.span_of(oldest, cut);
+        let text = match span.and_then(|(from, to)| self.ridge_line(from, to)) {
+            Some(line) => line,
+            None => {
+                let (from, to) = span.unwrap_or((0, 0));
+                format_ridge_placeholder(from, to)
+            }
+        };
+        let ids: Vec<u64> = self.entry_of[oldest..cut]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        self.ledger.forget(&ids);
+        let entry = self
+            .ledger
+            .add(Category::Stub, "ridge", &text, Lifetime::Session, false);
+        if let Some((from, to)) = span {
+            self.ledger.locate(entry, from, to);
+        }
+        self.ledger.set_clues(entry, Vec::new());
+        self.messages
+            .splice(oldest..cut, [ChatMessage::System { text }]);
+        self.entry_of.splice(oldest..cut, [Some(entry)]);
+        1
+    }
+
+    /// Purpose: The ridge line for one interval, from the summary that covers it.
+    ///
+    /// Serves: the rung reading a line that already exists rather than writing a new one.
+    /// Design: `docs/design/flows/context-compaction.md` §2.
+    /// Up: `Kernel::lift_oldest_turn`.
+    /// Down: `ContextEngine`'s `turn_summaries_in`, `format_ridge`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::lifting_replaces_a_turn_with_the_line_it_wrote`.
+    ///
+    /// Contract: the summary must sit inside the interval — a row that merely overlaps
+    /// another turn's events would mislabel what is being replaced, and a mislabelled lift
+    /// is worse than a placeholder.
+    fn ridge_line(&self, from: u64, to: u64) -> Option<String> {
+        let engine = self.context_engine.as_ref()?;
+        engine
+            .turn_summaries_in(from, to)
+            .into_iter()
+            .find(|(row, _)| row.seq_from >= from && row.seq_to <= to)
+            .map(|(row, _)| format_ridge(&row))
+    }
+
     /// Purpose: Fold adjacent stubs into one, so the stub layer is bounded as well.
     ///
     /// Serves: the "forgotten content can still be forgotten again" half of the design:
@@ -1016,4 +1116,87 @@ fn push_clue(clues: &mut Vec<String>, clue: String) {
     if !clues.iter().any(|known| known == &clue) {
         clues.push(clue);
     }
+}
+
+/// Purpose: Render one turn's summary as the single line a lift puts in its place.
+///
+/// Serves: "the memory of what was done" being one line a person and a model can both
+/// read, with an address that leads back to the verbatim original.
+/// Design: `docs/design/flows/context-compaction.md` §2.
+/// Up: `Kernel::lift_oldest_turn`.
+/// Down: the `Category::Stub` entry's text.
+/// Verify: `cargo test -p loong-kernel turn::tests::a_ridge_line_is_one_line_with_its_address`.
+///
+/// Contract: `[s<from>] <title> — <gist>; recall seq <from>-<to>`, never more than one line.
+/// The gist is the summary's `conclusion` when it has one and its first `did` line
+/// otherwise; a summary with neither falls back to the title alone. Both are cut at
+/// [`RIDGE_GIST_CHARS`] — the address is not, because an address that does not work is not
+/// an address.
+pub(super) fn format_ridge(summary: &loong_context::TurnSummary) -> String {
+    let head = format!("[s{}] {}", summary.seq_from, summary.title);
+    let gist = gist_of(&summary.body);
+    let address = format!("recall seq {}-{}", summary.seq_from, summary.seq_to);
+    if gist.is_empty() {
+        format!("{head}; {address}")
+    } else {
+        format!("{head} — {gist}; {address}")
+    }
+}
+
+/// Purpose: The line a lift leaves when the turn's summary is not in the sidecar.
+///
+/// Serves: honesty — a placeholder that says what happened beats a title that pretends to
+/// be a summary, and beats silence, which would look like the turn never existed.
+/// Design: `docs/design/flows/context-compaction.md` §2.
+/// Up: `Kernel::lift_oldest_turn`.
+/// Down: the `Category::Stub` entry's text.
+/// Verify: `cargo test -p loong-kernel turn::tests::a_missing_summary_leaves_an_explicit_placeholder`.
+///
+/// Contract: one line, naming the interval both as a `[sN]` marker and as a `recall`
+/// address — never a truncated title and never an ellipsis.
+pub(super) fn format_ridge_placeholder(from: u64, to: u64) -> String {
+    format!("[s{from}] （这一轮的摘要没有落库）; recall seq {from}-{to}")
+}
+
+/// Purpose: How much of a summary's prose a ridge line carries.
+///
+/// Contract: 80 characters, which is a sentence — long enough to be a memory, short enough
+/// that a hundred of them are still cheaper than the turns they replace.
+const RIDGE_GIST_CHARS: usize = 80;
+
+/// Purpose: The one clause a ridge line says about a turn: `conclusion:` if present, else the first `did:` line.
+///
+/// Serves: `format_ridge`, choosing the half of a summary that answers "what came of it".
+/// Design: `docs/design/flows/context-compaction.md` §2.
+/// Up: `format_ridge`.
+/// Down: `cut_to`.
+/// Verify: `cargo test -p loong-kernel turn::tests::a_ridge_line_is_one_line_with_its_address`.
+///
+/// Contract: cut at [`RIDGE_GIST_CHARS`]; empty when the body has neither a `conclusion:`
+/// nor a `did:` line.
+fn gist_of(body: &str) -> String {
+    let mut did = String::new();
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("conclusion: ") {
+            return cut_to(rest, RIDGE_GIST_CHARS);
+        }
+        if did.is_empty() {
+            if let Some(rest) = line.strip_prefix("did: ") {
+                did = rest.to_string();
+            }
+        }
+    }
+    cut_to(&did, RIDGE_GIST_CHARS)
+}
+
+/// Purpose: Cut a string at a character count without splitting a multi-byte character.
+///
+/// Contract: counts `char`s, not bytes; nothing is appended, so the caller decides whether
+/// to mark truncation.
+fn cut_to(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    text.chars().take(limit).collect::<String>()
 }

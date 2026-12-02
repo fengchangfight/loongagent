@@ -12,6 +12,7 @@
 //!   the scripted helpers below.
 //! - **Verify:** `cargo test -p loong-kernel turn::tests`.
 
+use super::compaction::{format_ridge, format_ridge_placeholder};
 use super::memory_block::split_memory_block;
 use super::nudge::{leaked_tool_call, looks_like_pasted_file};
 use super::recall::RECALL_MAX_CHARS;
@@ -7066,4 +7067,111 @@ fn no_engine_means_no_turn_summary() {
         !events.iter().any(|e| e.kind == ev::MEMORY_TURN_SUMMARIZED),
         "引擎关着就不发摘要事件"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 抬级：把一轮逐字历史换成它自己写的那行摘要（ADR-0024 R1）
+// ---------------------------------------------------------------------------
+
+/// Purpose: 脊线行是一行，带区间与标题，末尾给出 recall 地址。
+#[test]
+fn a_ridge_line_is_one_line_with_its_address() {
+    let summary = loong_context::TurnSummary {
+        turn: 3,
+        seq_from: 118,
+        seq_to: 140,
+        title: "修 config 层叠".to_string(),
+        body: "did: 改 merge.rs\nconclusion: 企业层要能收紧".to_string(),
+        clues: vec!["层叠".to_string()],
+        files: vec!["src/merge.rs".to_string()],
+        commands: Vec::new(),
+        tests: Vec::new(),
+        degraded: false,
+    };
+    let line = format_ridge(&summary);
+    assert!(!line.contains('\n'), "脊线必须是单行：{line:?}");
+    assert!(line.starts_with("[s118]"), "{line}");
+    assert!(line.contains("修 config 层叠"), "{line}");
+    assert!(
+        line.contains("企业层要能收紧"),
+        "带结论而不只是标题：{line}"
+    );
+    assert!(line.contains("recall seq 118-140"), "{line}");
+}
+
+/// Purpose: 摘要缺失时留显式占位，不静默截断成半句话。
+#[test]
+fn a_missing_summary_leaves_an_explicit_placeholder() {
+    let line = format_ridge_placeholder(118, 140);
+    assert!(line.contains("摘要没有落库"), "{line}");
+    assert!(line.contains("recall seq 118-140"), "{line}");
+    assert!(!line.ends_with('…'), "不做静默截断：{line}");
+}
+
+/// Purpose: 抬级把最老那一轮换成脊线，原文还在日志里。
+#[test]
+fn lifting_replaces_a_turn_with_the_line_it_wrote() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![
+        response(vec![], Some("答一\n<memory>\ntitle: 第一轮\n</memory>")),
+        response(vec![], Some("答二\n<memory>\ntitle: 第二轮\n</memory>")),
+        response(vec![], Some("答三\n<memory>\ntitle: 第三轮\n</memory>")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..3 {
+        k.submit(&format!("第 {turn} 件事")).unwrap();
+    }
+    let lifted = k.lift_oldest_turn(2);
+    assert_eq!(lifted, 1, "抬走一轮");
+    let text = context_text(&k);
+    assert!(text.contains("[s"), "脊线还在：{text}");
+    assert!(text.contains("第一轮"), "抬上来的是它自己写的行：{text}");
+    assert!(!text.contains("第 0 件事"), "逐字原文已经抬走：{text}");
+
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    assert!(
+        events.iter().any(|e| e.kind == ev::MESSAGE_APPENDED),
+        "原文仍在日志里，可 recall 回来"
+    );
+}
+
+/// Purpose: keep_verbatim_turns 之内的一轮不抬。
+#[test]
+fn the_newest_verbatim_turns_are_never_lifted() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![
+        response(vec![], Some("答一\n<memory>\ntitle: 第一轮\n</memory>")),
+        response(vec![], Some("答二\n<memory>\ntitle: 第二轮\n</memory>")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("甲").unwrap();
+    k.submit("乙").unwrap();
+    assert_eq!(k.lift_oldest_turn(2), 0, "两轮都要逐字保留");
+    assert!(context_text(&k).contains("甲"));
+}
+
+/// Purpose: 把当前上下文渲染成文本，方便断言"某个字还在不在里面"。
+///
+/// Contract: 按消息顺序拼接，system/user/assistant/tool 各自取可见文本。
+fn context_text(k: &Kernel) -> String {
+    k.messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::System { text } => text.clone(),
+            ChatMessage::User { text } => text.clone(),
+            ChatMessage::Assistant { text, .. } => text.clone().unwrap_or_default(),
+            ChatMessage::Tool { output, .. } => output.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

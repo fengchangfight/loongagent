@@ -593,6 +593,17 @@ impl ContextEngine {
         Ok(loong_context::estimate_tokens(&summary.content()) as u64)
     }
 
+    /// Purpose: Every turn summary overlapping an interval, with the heat of each.
+    ///
+    /// Serves: R1 finding the line a turn already wrote, and R3 ordering deletions by use.
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `turn/compaction.rs`'s `ridge_line`, and the recall pass.
+    /// Down: `Store::turn_summaries_in`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::lifting_replaces_a_turn_with_the_line_it_wrote`.
+    pub fn turn_summaries_in(&self, from: u64, to: u64) -> Vec<(TurnSummary, u64)> {
+        self.store.turn_summaries_in(from, to).unwrap_or_default()
+    }
+
     /// Purpose: The summary row written for one turn, if any — what a lift would show.
     ///
     /// Serves: `turn/compaction.rs` rendering R1's line, and the tests pinning that the row

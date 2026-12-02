@@ -954,6 +954,54 @@ impl Kernel {
         false
     }
 
+    /// Purpose: Give every stub whose turn has a summary line the line, in place.
+    ///
+    /// Serves: the mechanical stub that a pass left while the turn had no account of
+    /// itself yet. When the account arrives — the turn ended, or a resumed session
+    /// summed up its past — the address keeps its place and its ledger id and gains
+    /// what the turn actually concluded.
+    /// Design: `docs/design/flows/context-compaction.md` §2.
+    /// Up: `Kernel::run`, once a turn's summary has landed.
+    /// Down: `stub_entry`, `entry_seq`, `ridge_line`, `Ledger::{replace, set_clues}`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_mechanical_stub_gains_its_line_once_the_summary_lands`.
+    ///
+    /// A stub that spans several turns is left alone: one turn's line cannot stand in
+    /// for a segment that stands for more than one, and splitting it would invent a
+    /// boundary the ladder did not draw. The clues are kept — they were read off the
+    /// turn's own events, so they are still true after the text changes. Returns how
+    /// many stubs were upgraded, which is zero on an ordinary turn.
+    pub(super) fn backfill_ridges(&mut self) -> usize {
+        let mut candidates = Vec::new();
+        {
+            let engine = match self.context_engine.as_ref() {
+                Some(engine) => engine,
+                None => return 0,
+            };
+            for index in 0..self.messages.len() {
+                let Some(id) = self.stub_entry(index) else {
+                    continue;
+                };
+                let Some((from, to)) = self.entry_seq(id) else {
+                    continue;
+                };
+                if engine.turn_summaries_in(from, to).is_empty() {
+                    continue;
+                }
+                candidates.push((index, id, from, to));
+            }
+        }
+        let mut upgraded = 0;
+        for (index, id, from, to) in candidates {
+            let Some(line) = self.ridge_line(from, to) else {
+                continue;
+            };
+            self.messages[index] = ChatMessage::System { text: line.clone() };
+            self.ledger.replace(id, &line);
+            upgraded += 1;
+        }
+        upgraded
+    }
+
     /// Purpose: Drop the oldest stub nobody has recalled, and record the deletion.
     ///
     /// Serves: R3 — the last rung, the only one that takes words out of the foreground.

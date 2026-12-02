@@ -82,9 +82,11 @@ recall s118`). The line already exists in the sidecar, so lifting generates
 nothing: it moves a pointer one level up. `keep_verbatim_turns` (default 3) says
 how many completed turns stay verbatim. A turn still in flight is never lifted —
 it has no summary yet, and squeezing it is what produced the 80-compaction thrash
-the design started from. When a turn was lifted mid-flight, `backfill_turn_ridge`
-replaces the mechanical stub with the real line at turn end: same ledger id, same
-position, better text.
+the design started from. A stub that was left while its turn had
+no summary yet (a skeleton summary, or a resumed session summing up its past) is
+upgraded in place by `backfill_ridges` at the next turn end: same ledger id, same
+position, better text. A stub spanning several turns is left alone — one turn's
+line cannot stand for a segment that stands for more than one.
 
 **R2 — merge.** `merge_oldest_pair` folds the two oldest adjacent segments into
 one, re-reading the title off the rendered line first so repeated merges do not

@@ -421,6 +421,10 @@ impl Kernel {
             if let Err(e) = self.finish_turn_memory(seq_to) {
                 self.memory_degraded = Some(format!("轮摘要未能写入日志：{e}"));
             }
+            // The summary that just landed may belong to a turn that a pass had already
+            // reduced to a mechanical stub — on a resumed session it always does. Now
+            // that the turn has an account, the stub becomes the line it wrote.
+            self.backfill_ridges();
         }
         result
     }

@@ -7594,3 +7594,99 @@ fn a_recall_answer_is_cut_at_the_expand_budget_and_says_so() {
         crate::ledger::estimate_tokens(&answer.output)
     );
 }
+
+/// Purpose: 机械存根在摘要落库后原位换成真行——地址、账本 id、位置都不变。
+#[test]
+fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
+    let t = Temp::new();
+    let filler = "x".repeat(2_000);
+    // The first turn writes no `<memory>` block, so it has a skeleton summary: a
+    // mechanical stub is all a pass can lift it into.
+    let model = ScriptedModel::new(vec![
+        response(vec![], Some("第一轮答完")),
+        response(vec![], Some("第二轮答完")),
+        response(vec![], Some("第三轮答完")),
+        response(vec![], Some("第四轮答完")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(1_200);
+    config.keep_newest_tokens = 200;
+    let mut engine = crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    );
+    engine.keep_verbatim_turns = 1;
+    engine.restructure_target_percent = 95;
+    config.context_engine = Some(engine);
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit(&format!("第一件事 {filler}")).unwrap();
+    k.submit(&format!("第二件事 {filler}")).unwrap();
+    k.submit(&format!("第三件事 {filler}")).unwrap();
+
+    let (index, id) = k
+        .messages()
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| match message {
+            ChatMessage::System { text } if text.starts_with("[stub ") => {
+                Some((index, k.entry_of[index].expect("a stub owns an entry")))
+            }
+            _ => None,
+        })
+        .expect("the first turn is a mechanical stub");
+    let message = match &k.messages[index] {
+        ChatMessage::System { text } => text.clone(),
+        other => panic!("a stub is a system message: {other:?}"),
+    };
+    let (from, to) = parse_stub_range(&message).expect("the stub names its span");
+    let entries_before = k.ledger().len();
+
+    // The account arrives late, as it does on a resumed session: the store gains a
+    // real summary for the turn that the stub stands for.
+    let engine = k.context_engine.as_ref().unwrap();
+    engine
+        .store()
+        .insert_turn_summary(&loong_context::TurnSummary {
+            turn: 1,
+            seq_from: from,
+            seq_to: to,
+            title: "第一件事".to_string(),
+            body: "did: 写完了第一件事\nconclusion: 第一件事有结论".to_string(),
+            clues: Vec::new(),
+            files: Vec::new(),
+            commands: Vec::new(),
+            tests: Vec::new(),
+            degraded: false,
+        })
+        .unwrap();
+
+    // The next turn ends, which is when the kernel looks for stubs it can upgrade.
+    k.submit(&format!("第四件事 {filler}")).unwrap();
+
+    let upgraded = match &k.messages[index] {
+        ChatMessage::System { text } => text.clone(),
+        other => panic!("the address stayed in place: {other:?}"),
+    };
+    assert!(
+        upgraded.starts_with("[s"),
+        "the stub became its ridge line: {upgraded}"
+    );
+    assert!(
+        upgraded.contains("第一件事有结论"),
+        "and it says what the turn concluded: {upgraded}"
+    );
+    assert!(
+        upgraded.contains(&format!("recall seq {from}-{to}")),
+        "same address: {upgraded}"
+    );
+    assert_eq!(
+        k.entry_of[index],
+        Some(id),
+        "same ledger id — an upgrade, not a new entry"
+    );
+    assert_eq!(
+        k.ledger().len(),
+        entries_before,
+        "the ledger did not grow: one address replaced one address"
+    );
+}

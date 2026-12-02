@@ -50,7 +50,7 @@ const CLOSE: &str = "</memory>";
 /// Down: the sidecar's `summary` row, and the summary line a lift shows.
 /// Verify: `cargo test -p loong-kernel turn::tests::memory_block_is_stripped_from_the_reply`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct TurnMemory {
+pub(crate) struct TurnMemory {
     /// What this turn was about, in one line — the headline of the summary ridge.
     pub title: String,
     /// What was done: the edits, the commands, the outcome.
@@ -68,12 +68,24 @@ pub(super) struct TurnMemory {
 impl TurnMemory {
     /// Purpose: True when the model wrote enough for the summary to be worth keeping.
     ///
+    /// Serves: `split_memory_block`, which reports a title-less block as a failed attempt.
+    /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §10.
+    /// Up: `split_memory_block`.
+    /// Down: `TurnMemory`, and the `degraded` flag beside it.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_malformed_memory_block_degrades_instead_of_failing`.
+    ///
     /// Contract: a block with no `title` is treated as not written.
     pub(super) fn is_usable(&self) -> bool {
         !self.title.trim().is_empty()
     }
 
     /// Purpose: The body the sidecar stores, in the fixed order the ridge renders.
+    ///
+    /// Serves: `ContextEngine::record_turn_summary`, which puts it in the `level = 1` row.
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `Kernel::take_turn_memory`'s callers.
+    /// Down: `TurnSummary::body`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::memory_block_is_stripped_from_the_reply`.
     ///
     /// Contract: one `field: value` line per non-empty field, and a `clues:` line
     /// joined by spaces; empty fields are left out rather than stored as blanks.
@@ -204,7 +216,7 @@ impl Kernel {
     /// Up: the turn tests, and `finish_turn_memory`.
     /// Down: `TurnMemory`.
     /// Verify: `cargo test -p loong-kernel turn::tests::the_user_never_sees_the_memory_block`.
-    pub fn take_turn_memory(&mut self) -> Option<TurnMemory> {
+    pub(crate) fn take_turn_memory(&mut self) -> Option<TurnMemory> {
         self.turn_memory.take()
     }
 }

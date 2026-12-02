@@ -16,7 +16,19 @@ use std::path::Path;
 /// Bumped whenever the derived schema changes in a way that requires a rebuild
 /// rather than a migration. The database is disposable, so "refuse and rebuild"
 /// is a legitimate answer — and a safer one than guessing.
-pub const SCHEMA_VERSION: u32 = 5;
+/// Purpose: The sidecar's structure version; a store carrying another one is rebuilt.
+///
+/// Serves: adding `heat`, `last_access_seq` and `turn` to `summary` without a migration.
+/// Design: `docs/context/data-model.md` §5.2.
+/// Up: `Store::init`, `Store::rebuild`.
+/// Down: the `meta` row and the mismatch that triggers `Store::open_rebuilding`.
+/// Verify: `cargo test -p loong-context --test schema a_version_mismatch_rebuilds_instead_of_losing_the_session`.
+///
+/// 6 (2026-12-02): `summary` gained `heat`, `last_access_seq` and `turn` for the
+/// turn-ridge (ADR-0024). There is no migration on purpose — every row here is
+/// derived from the log, so migrating would be maintaining a compatibility for data
+/// that can be thrown away.
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// How much of an atom's text a search result carries. The full extract (still
 /// capped at [`crate::materialize::MAX_TEXT_CHARS`]) is one `fetch` away.
@@ -367,6 +379,32 @@ impl Store {
     /// Down: `Store::meta` and `Store::set_meta`; the DDL.
     /// Verify: `cargo test -p loong-context --test two_writers`.
     fn init(&self) -> Result<(), StoreError> {
+        self.apply_pragmas()?;
+        self.create_tables()?;
+        let found: u32 = self
+            .meta("schema_version")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if found == 0 {
+            self.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
+        } else if found != SCHEMA_VERSION {
+            return Err(StoreError::SchemaVersion {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        Ok(())
+    }
+
+    /// Purpose: Set the journal mode, the foreign-key enforcement and the busy timeout.
+    ///
+    /// Serves: separating "how the file behaves" from "what is in it", so a rebuild can
+    /// install the former without tripping the version check.
+    /// Design: `docs/context/data-model.md` §5.2.
+    /// Up: `Store::init` and `Store::open_resetting`.
+    /// Down: `PRAGMA` statements only.
+    /// Verify: `cargo test -p loong-context --test two_writers`.
+    fn apply_pragmas(&self) -> Result<(), StoreError> {
         // One writer per session; WAL keeps the reader (a status panel) from
         // blocking the ingest. Foreign keys are enforced for the atom/entity
         // links, so a half-written ingest cannot leave a dangling reference.
@@ -392,6 +430,17 @@ impl Store {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
         )?;
+        Ok(())
+    }
+
+    /// Purpose: Create the tables and indexes if they are not there yet.
+    ///
+    /// Serves: one DDL in one place; a rebuild reuses it after wiping.
+    /// Design: `docs/context/data-model.md` §5.2.
+    /// Up: `Store::init` and `Store::open_resetting`.
+    /// Down: the `CREATE TABLE`/`CREATE INDEX` statements.
+    /// Verify: `cargo test -p loong-context`.
+    fn create_tables(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (
                  key   TEXT PRIMARY KEY,
@@ -444,9 +493,19 @@ impl Store {
                  superseded_by TEXT,
                  domain        TEXT,
                  tokens        INTEGER NOT NULL,
+                 -- Which turn a level = 1 row belongs to; NULL for L2/L3.
+                 turn          INTEGER,
+                 -- Times a recall has hit this row inside the current restructure
+                 -- cycle. Orders R3's deletions and nothing else: a hot segment
+                 -- survives longer, it is never moved (ADR-0024).
+                 heat          INTEGER NOT NULL DEFAULT 0,
+                 -- The largest seq at the last hit, so heat can be aged per cycle.
+                 last_access_seq INTEGER,
                  created_at    INTEGER NOT NULL,
                  updated_at    INTEGER NOT NULL
              );
+             CREATE UNIQUE INDEX IF NOT EXISTS summary_turn
+                 ON summary(level, turn) WHERE turn IS NOT NULL;
              CREATE INDEX IF NOT EXISTS summary_level ON summary(level, scope);
              CREATE INDEX IF NOT EXISTS summary_range ON summary(seq_from, seq_to);
 
@@ -487,18 +546,6 @@ impl Store {
              -- the scan is the honest engineering choice; the measurement lives in
              -- tests/search_cost.rs so the call can be revisited on evidence.",
         )?;
-        let found: u32 = self
-            .meta("schema_version")?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if found == 0 {
-            self.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
-        } else if found != SCHEMA_VERSION {
-            return Err(StoreError::SchemaVersion {
-                found,
-                expected: SCHEMA_VERSION,
-            });
-        }
         Ok(())
     }
 
@@ -885,14 +932,82 @@ impl Store {
     /// Throw the derived state away and rebuild it from the log. This is the
     /// promise that makes the whole design safe: nothing here is authoritative.
     pub fn rebuild(&mut self, log: impl AsRef<Path>) -> Result<u64, StoreError> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM atom_entity", [])?;
-        tx.execute("DELETE FROM entity", [])?;
-        tx.execute("DELETE FROM atom", [])?;
-        tx.execute("DELETE FROM meta", [])?;
-        tx.commit()?;
-        self.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
+        self.wipe()?;
         self.ingest(log)
+    }
+
+    /// Purpose: Empty every derived table and stamp the current schema version.
+    ///
+    /// Serves: one definition of "throw it all away", shared by a person asking for a
+    /// rebuild and by a schema bump that forces one.
+    /// Design: `docs/context/data-model.md` §5.2.
+    /// Up: `Store::rebuild` and `Store::open_rebuilding`.
+    /// Down: the six derived tables and `Store::set_meta`.
+    /// Verify: `cargo test -p loong-context --test schema`.
+    ///
+    /// Contract: the summary tables go too. They are derived from the log as well —
+    /// leaving them behind would leave rows referring to atoms that no longer exist.
+    fn wipe(&mut self) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for table in [
+            "summary_entity",
+            "citation",
+            "summary_inputs",
+            "summary",
+            "atom_entity",
+            "entity",
+            "atom",
+            "meta",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        self.set_meta("schema_version", &SCHEMA_VERSION.to_string())
+    }
+
+    /// Purpose: Open the sidecar, rebuilding it from the log when it was written by
+    /// another schema instead of refusing to open.
+    ///
+    /// Serves: ADR-0024 §5 — a disposable cache must never be the reason a session loses
+    /// its memory. The old behaviour ("version mismatch = cannot open") turned a
+    /// one-time O(log) cost into permanent forgetting.
+    /// Design: `docs/context/data-model.md` §5.2.
+    /// Up: `ContextEngine::open`, and through it every kernel that opens a session.
+    /// Down: `Store::open`, `Store::wipe`, `Store::ingest`.
+    /// Verify: `cargo test -p loong-context --test schema a_version_mismatch_rebuilds_instead_of_losing_the_session`.
+    ///
+    /// Returns the store and whether it was rebuilt, so the caller can say so in
+    /// `memory.degraded` rather than silently spending the pass.
+    pub fn open_rebuilding(
+        path: impl AsRef<Path>,
+        log: impl AsRef<Path>,
+    ) -> Result<(Self, bool), StoreError> {
+        match Self::open(path.as_ref()) {
+            Ok(store) => Ok((store, false)),
+            Err(StoreError::SchemaVersion { .. }) => {
+                let mut store = Self::open_resetting(path.as_ref())?;
+                store.wipe()?;
+                store.ingest(log.as_ref())?;
+                Ok((store, true))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Purpose: Open the file without running the version check, so `open_rebuilding` can
+    /// clear it.
+    ///
+    /// Serves: a mismatch is an expected state, not an error to hand to the person.
+    /// Design: `docs/context/data-model.md` §5.2.
+    /// Up: `Store::open_rebuilding`.
+    /// Down: `rusqlite::Connection::open`.
+    /// Verify: `cargo test -p loong-context --test schema`.
+    fn open_resetting(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.apply_pragmas()?;
+        store.create_tables()?;
+        Ok(store)
     }
 
     /// Purpose: Search the retrieval layer, ranking records by how many query words they match.

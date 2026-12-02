@@ -6864,6 +6864,11 @@ fn memory_block_is_stripped_from_the_reply() {
     assert_eq!(mem.title, "修层叠");
     assert_eq!(mem.did, "改 merge.rs");
     assert_eq!(mem.conclusion, "全绿");
+    assert_eq!(
+        mem.body(),
+        "did: 改 merge.rs\nconclusion: 全绿",
+        "落库的字段一行一个，空字段不写"
+    );
 }
 
 /// Purpose: 出现多个块时取最后一个，前一个按正文保留。

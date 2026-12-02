@@ -426,7 +426,10 @@ impl ContextEngine {
         config: ContextEngineConfig,
         summarizer: Option<Box<dyn Summarizer>>,
     ) -> Result<Self, String> {
-        let store = Store::open(&config.store_path).map_err(|e| e.to_string())?;
+        // Rebuilding rather than refusing: the store is a cache derived from the log, so
+        // a structure change must cost one pass, not the session's memory (ADR-0024 §5).
+        let (store, rebuilt) = Store::open_rebuilding(&config.store_path, &config.log_path)
+            .map_err(|e| e.to_string())?;
         let mode = if summarizer.is_some() {
             "semantic"
         } else {
@@ -442,7 +445,12 @@ impl ContextEngine {
             busy: Arc::new(AtomicBool::new(false)),
             worker: None,
         };
-        if let Err(e) = engine.store.rebuild(&engine.config.log_path) {
+        if rebuilt {
+            // Already derived by `open_rebuilding`; say so rather than doing it twice.
+            engine
+                .shared
+                .degrade("sidecar 结构变了，已按日志重建".to_string());
+        } else if let Err(e) = engine.store.rebuild(&engine.config.log_path) {
             // A store that cannot rebuild still works for what was already there;
             // the map is stale rather than absent, and the reason is remembered.
             engine

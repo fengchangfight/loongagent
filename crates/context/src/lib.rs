@@ -15,6 +15,7 @@ pub mod summaries;
 pub mod summarizer;
 pub mod synthesis;
 pub mod tail;
+pub mod turn_ridge;
 pub mod worker;
 
 pub use digest::{estimate_tokens, Digest, Segment, TestRecord};
@@ -29,4 +30,5 @@ pub use summarizer::{
     DigestInput, NoSummarizer, OllamaSummarizer, Summarizer, SummarizerError, Synthesis,
 };
 pub use synthesis::{domain_of, DomainMap, GlobalMap, DOMAIN_ROLLUP_EPISODES, L4_MAX_TOKENS};
+pub use turn_ridge::TurnSummary;
 pub use worker::{Budget, Foreground, IdleForeground, Step, WorkerConfig, WorkerStats};

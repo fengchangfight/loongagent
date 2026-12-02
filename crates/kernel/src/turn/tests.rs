@@ -12,6 +12,7 @@
 //!   the scripted helpers below.
 //! - **Verify:** `cargo test -p loong-kernel turn::tests`.
 
+use super::memory_block::split_memory_block;
 use super::nudge::{leaked_tool_call, looks_like_pasted_file};
 use super::recall::RECALL_MAX_CHARS;
 use super::*;
@@ -6845,4 +6846,105 @@ fn the_map_follows_instruction_blocks() {
         &last[2],
         ChatMessage::System { text } if text.starts_with("L4")
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 记忆块：模型在回复末尾顺手写的轮摘要（ADR-0024）
+// ---------------------------------------------------------------------------
+
+/// Purpose: 回复末尾的 `<memory>` 块被剥掉，正文与字段都解析出来。
+#[test]
+fn memory_block_is_stripped_from_the_reply() {
+    let (clean, mem, degraded) = split_memory_block(
+        "改好了。\n<memory>\ntitle: 修层叠\ndid: 改 merge.rs\nconclusion: 全绿\n</memory>",
+    );
+    assert_eq!(clean, "改好了。");
+    assert!(!degraded);
+    let mem = mem.expect("应当解析出摘要");
+    assert_eq!(mem.title, "修层叠");
+    assert_eq!(mem.did, "改 merge.rs");
+    assert_eq!(mem.conclusion, "全绿");
+}
+
+/// Purpose: 出现多个块时取最后一个，前一个按正文保留。
+#[test]
+fn the_last_memory_block_wins() {
+    let (_, mem, _) = split_memory_block(
+        "<memory>\ntitle: 第一个\n</memory>\n正文\n<memory>\ntitle: 第二个\n</memory>",
+    );
+    assert_eq!(mem.unwrap().title, "第二个");
+}
+
+/// Purpose: 块里有内容但一个字段都解析不出来时降级，而不是当成功。
+#[test]
+fn a_malformed_memory_block_degrades_instead_of_failing() {
+    let (clean, mem, degraded) = split_memory_block("正文<memory>\n随便写点什么\n</memory>");
+    assert_eq!(clean, "正文");
+    assert!(mem.is_none());
+    assert!(degraded);
+}
+
+/// Purpose: 没有块的回复原样返回，也不算降级。
+#[test]
+fn a_reply_without_a_memory_block_is_left_alone() {
+    let (clean, mem, degraded) = split_memory_block("就是聊两句");
+    assert_eq!(clean, "就是聊两句");
+    assert!(mem.is_none() && !degraded);
+}
+
+/// Purpose: 用户看不到摘要块，日志里的 assistant 文本也没有它，而摘要被内核收下了。
+#[test]
+fn the_user_never_sees_the_memory_block() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![response(
+        vec![],
+        Some("改好了。\n<memory>\ntitle: 修层叠\ndid: 改 merge.rs\n</memory>"),
+    )]);
+    let mut k = Kernel::create(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    let out = k.submit("改一下").unwrap();
+
+    assert_eq!(out.final_text.as_deref(), Some("改好了。"));
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    let assistant = events
+        .iter()
+        .filter(|e| e.kind == ev::MESSAGE_APPENDED && e.data["role"] == "assistant")
+        .map(|e| e.data["text"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        assistant.iter().all(|text| !text.contains("<memory>")),
+        "日志里不该出现摘要块：{assistant:?}"
+    );
+    assert_eq!(k.take_turn_memory().map(|m| m.title), Some("修层叠".into()));
+}
+
+/// Purpose: 带工具调用的那一步里写的块被丢弃，不产生轮摘要。
+#[test]
+fn a_memory_block_inside_a_tool_step_is_dropped() {
+    let t = Temp::new();
+    std::fs::write(t.dir.join("a.txt"), "x").unwrap();
+    let model = ScriptedModel::new(vec![
+        response(
+            vec![call("c1", "read_file", json!({"path": "a.txt"}))],
+            Some("<memory>\ntitle: 不该算\n</memory>"),
+        ),
+        response(vec![], Some("读完了")),
+    ]);
+    let mut k = Kernel::create(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    k.submit("看看 a.txt").unwrap();
+
+    assert!(
+        k.take_turn_memory().is_none(),
+        "工具步骤里写的块不算这一轮的摘要"
+    );
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.kind == ev::MESSAGE_APPENDED)
+            .all(|e| !e.data["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("<memory>")),
+        "被丢弃的块也不该进日志"
+    );
 }

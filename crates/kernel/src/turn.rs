@@ -63,6 +63,7 @@ mod events;
 mod hooks;
 mod instructions;
 mod r#loop;
+mod memory_block;
 mod model;
 mod nudge;
 mod recall;
@@ -648,6 +649,12 @@ pub struct Kernel {
     /// little (or leave the context over its ceiling) mean the pass cannot keep up; the
     /// last three are all the guard needs.
     compaction_steps: std::collections::VecDeque<(usize, u64, u64)>,
+    /// The summary the model wrote at the end of this turn, once `absorb_memory_block`
+    /// has read it out. Taken by `finish_turn_memory`, so a turn writes one summary.
+    turn_memory: Option<memory_block::TurnMemory>,
+    /// Why this turn's summary is thinner than it should be — the model wrote nothing
+    /// readable, or wrote at all when it should not have. Reported, never fatal.
+    memory_degraded: Option<String>,
 }
 impl Kernel {
     /// Purpose: Fire the hooks registered for an event, record every answer, and report the aggregate verdict.

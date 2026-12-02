@@ -601,7 +601,10 @@ impl Kernel {
                 events.push(self.record_cost(&response.usage)?);
 
                 if response.tool_calls.is_empty() {
-                    let text = response.text.unwrap_or_default();
+                    // The summary the model wrote for itself comes out before either the
+                    // nudge check or the record sees the text: it is the harness's, not
+                    // the person's, and leaving it in would show it and bill it twice.
+                    let text = self.absorb_memory_block(&response.text.unwrap_or_default(), true);
                     // A reply that pastes a file, or prints a tool call, and never *calls* a
                     // tool is not a finished task. Object once, in as many words, and give the
                     // model a turn to act; if it does it again, accept the answer and let the
@@ -668,7 +671,13 @@ impl Kernel {
                 for call in &response.tool_calls {
                     ran.push(call.tool.clone());
                 }
-                events.push(self.record_assistant(response.text.as_deref(), &response.tool_calls)?);
+                // A block written on a step that still calls tools is dropped: the turn
+                // has not ended, so it has no account of itself yet (ADR-0024).
+                let step_text = response
+                    .text
+                    .as_deref()
+                    .map(|text| self.absorb_memory_block(text, false));
+                events.push(self.record_assistant(step_text.as_deref(), &response.tool_calls)?);
                 for (at, call) in response.tool_calls.iter().enumerate() {
                     match self.dispatch(call, &mut events)? {
                         Dispatch::Done => {}

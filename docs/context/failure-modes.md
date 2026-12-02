@@ -4,7 +4,7 @@ Language: zh
 
 - **Up:** [README.md](README.md)
 - **Authority:** [ADR-0006](../decisions/0006-context-engine.md) · [ADR-0017](../decisions/0017-layered-context.md) · [ADR-0024](../decisions/0024-memory-always-on.md)
-- **Code:** `crates/context/src/store.rs`, `crates/context/src/summaries.rs`, `crates/kernel/src/turn.rs`
+- **Code:** `crates/context/src/store.rs`, `crates/context/src/summaries.rs`, `crates/kernel/src/turn/memory_block.rs`
 - **Verify:** `cargo test -p loong-context` · `./scripts/check.sh`
 
 ## 8. 失效模式与对策（本设计的核心风险表）

@@ -563,6 +563,8 @@ impl Kernel {
             scratch_writes: std::collections::HashSet::new(),
             remembered_irreversible: std::collections::HashSet::new(),
             compaction_steps: std::collections::VecDeque::new(),
+            turn_memory: None,
+            memory_degraded: None,
         };
         // The catalogue enters context before any work does.
         kernel.seat_system_prompt()?;

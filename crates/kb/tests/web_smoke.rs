@@ -1135,3 +1135,223 @@ fn page_shows_thinking_before_the_first_token() {
         "the spinner comes off when the turn ends, not when the text pauses"
     );
 }
+
+/// Purpose: A stand-in panel: fixed answers, and a record of what it was asked to adopt.
+///
+/// # Contract
+/// - **Serves:** `the_model_panel_answers_from_the_setup`, `saving_a_model_reloads_the_bar`.
+/// - **Design:** `docs/design/web-surface.md` §6;
+///   `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** the two tests below.
+/// - **Down:** `loong_config::setup::ModelSetup`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+struct StubPanel {
+    /// What `adopt` was asked for: (provider, model names), in call order.
+    adopted: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl loong_config::setup::ModelSetup for StubPanel {
+    /// Purpose: One configured model, so the panel opens with a row it can turn off.
+    /// Contract: `GET /api/model/configured`'s answer (web-surface.md §6).
+    fn configured(&self) -> serde_json::Value {
+        serde_json::json!({"models": [
+            {"name": "k3", "provider": "moonshot", "context_window": 131072}
+        ]})
+    }
+
+    /// Purpose: One provider that wants a key, as the panel's dropdown needs it.
+    /// Contract: `GET /api/model/providers`'s answer (web-surface.md §6).
+    fn providers(&self) -> serde_json::Value {
+        serde_json::json!({"providers": [
+            {"id": "moonshot", "label": "Moonshot", "needs_key": true, "key_env": "MOONSHOT_API_KEY"}
+        ]})
+    }
+
+    /// Purpose: Two offered models, so the panel has unticked rows to tick.
+    /// Contract: `POST /api/model/probe`'s answer; writes nothing (web-surface.md §6).
+    fn probe(&self, provider: &str, _key: &str) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({
+            "provider": provider,
+            "label": "Moonshot",
+            "models": [
+                {"name": "k3", "context_window": 131072},
+                {"name": "k4", "context_window": null}
+            ],
+            "curated": false,
+            "summary": "Moonshot: 2 models"
+        }))
+    }
+
+    /// Purpose: Accept any selection and answer with it; `boom` refuses, as a bad key would.
+    ///
+    /// # Contract
+    /// - **Serves:** `saving_a_model_reloads_the_bar`.
+    /// - **Design:** `docs/design/web-surface.md` §6 (`model.add`: the list given is the list on).
+    /// - **Up:** `/api/model/add`.
+    /// - **Down:** nothing; it records the call for the assertion.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+    fn adopt(
+        &self,
+        provider: &str,
+        _key: &str,
+        models: &[(String, Option<u64>)],
+    ) -> Result<serde_json::Value, String> {
+        if provider == "boom" {
+            return Err("the provider refused the key".to_string());
+        }
+        let names: Vec<String> = models.iter().map(|(name, _)| name.clone()).collect();
+        self.adopted
+            .lock()
+            .expect("adopted")
+            .push((provider.to_string(), names));
+        Ok(serde_json::json!({
+            "provider": provider,
+            "label": "Moonshot",
+            "models": models
+                .iter()
+                .map(|(name, ctx)| serde_json::json!({"name": name, "context_window": ctx}))
+                .collect::<Vec<_>>()
+        }))
+    }
+}
+
+/// Purpose: The panel's three read endpoints answer from the surface it was given, and a
+/// surface without one answers "nothing configured" instead of failing (spec §10).
+#[test]
+fn the_model_panel_answers_from_the_setup() {
+    let root = seeded_root();
+    let panel = std::sync::Arc::new(StubPanel {
+        adopted: std::sync::Mutex::new(Vec::new()),
+    });
+    let port = loong_kb::web::spawn_guarded_with(
+        &root,
+        "127.0.0.1",
+        0,
+        empty_models(),
+        None,
+        loong_kb::Surface {
+            setup: Some(panel.clone()),
+            reload: None,
+        },
+    )
+    .expect("spawn");
+
+    let (status, body) = http_get(port, "/api/model/configured");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["models"][0]["name"].as_str(), Some("k3"), "{body}");
+    assert_eq!(
+        v["models"][0]["provider"].as_str(),
+        Some("moonshot"),
+        "{body}"
+    );
+
+    let (_s, body) = http_get(port, "/api/model/providers");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["providers"][0]["id"].as_str(), Some("moonshot"), "{body}");
+    assert_eq!(
+        v["providers"][0]["needs_key"].as_bool(),
+        Some(true),
+        "{body}"
+    );
+
+    let (_s, body) = http_post_json(
+        port,
+        "/api/model/probe",
+        r#"{"provider":"moonshot","key":"sk-test"}"#,
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["models"].as_array().expect("array").len(), 2, "{body}");
+    assert_eq!(v["models"][1]["name"].as_str(), Some("k4"), "{body}");
+
+    // Nothing was written by a read: probing is a question, not a save.
+    assert!(panel.adopted.lock().expect("adopted").is_empty());
+
+    // The page itself carries the panel and talks to exactly those endpoints: the
+    // button must exist, and it must not reach for a route the server does not have.
+    let (_s, page) = http_get(port, "/");
+    for needed in [
+        // The button is built by the script, so pin the assignment, not an attribute.
+        "add-model",
+        "/api/model/configured",
+        "/api/model/providers",
+        "/api/model/probe",
+        "/api/model/add",
+    ] {
+        assert!(page.contains(needed), "the page is missing {needed}");
+    }
+
+    // No surface: the page gets empty lists, not an error page.
+    let bare = seeded_root();
+    let port = loong_kb::web::spawn_guarded_with(
+        &bare,
+        "127.0.0.1",
+        0,
+        empty_models(),
+        None,
+        loong_kb::Surface::default(),
+    )
+    .expect("spawn");
+    let (status, body) = http_get(port, "/api/model/configured");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["models"].as_array().expect("array").len(), 0, "{body}");
+    let (_s, body) = http_post_json(port, "/api/model/add", r#"{"provider":"x","models":[]}"#);
+    assert!(body.contains("error"), "{body}");
+}
+
+/// Purpose: Saving writes through the surface and reloads this server's own model set, so
+/// the bar and the next turn read what the panel just wrote (spec §10).
+#[test]
+fn saving_a_model_reloads_the_bar() {
+    let root = seeded_root();
+    let panel = std::sync::Arc::new(StubPanel {
+        adopted: std::sync::Mutex::new(Vec::new()),
+    });
+    let port = loong_kb::web::spawn_guarded_with(
+        &root,
+        "127.0.0.1",
+        0,
+        empty_models(),
+        None,
+        loong_kb::Surface {
+            setup: Some(panel.clone()),
+            reload: Some(std::sync::Arc::new(|| {
+                Ok(vec![loong_kb::models::ModelSlot {
+                    name: "k4".to_string(),
+                    model: std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+                        loong_providers::ScriptedModel::saying("ok"),
+                    )
+                        as Box<dyn loong_providers::Model>)),
+                }])
+            })),
+        },
+    )
+    .expect("spawn");
+
+    let (status, body) = http_post_json(
+        port,
+        "/api/model/add",
+        r#"{"provider":"moonshot","key":"sk-test","models":[{"name":"k4","context_window":null}]}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["models"][0].as_str(), Some("k4"), "{body}");
+    assert_eq!(
+        panel.adopted.lock().expect("adopted").as_slice(),
+        &[("moonshot".to_string(), vec!["k4".to_string()])]
+    );
+
+    // Another request — i.e. the bar — reads the reloaded set.
+    let (_s, body) = http_get(port, "/api/models");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["models"][0]["name"].as_str(), Some("k4"), "{body}");
+    assert_eq!(v["selected"].as_str(), Some("k4"), "{body}");
+
+    // A refusal is the surface's error text on a 200, which the page shows as-is.
+    let (_s, body) = http_post_json(port, "/api/model/add", r#"{"provider":"boom","models":[]}"#);
+    assert!(
+        body.contains("the provider refused the key"),
+        "the surface's reason must reach the page: {body}"
+    );
+}

@@ -2,7 +2,7 @@
 
 - **Up:** [design/README.md](README.md) · [design/surfaces.md](surfaces.md)
 - **Authority:** [ADR-0009](../decisions/0009-surfaces.md) · [ADR-0002](../decisions/0002-json-rpc-wire-protocol.md) · [ADR-0022](../decisions/0022-god-mode-refuses-two-shapes.md)
-- **Code:** `crates/web/src/lib.rs`, `crates/web/src/app.rs`, `crates/web/src/sessions.rs`, `crates/web/src/index.html`, `crates/web/src/app.js`, `crates/web/src/style.css`, `crates/cli/src/web.rs`
+- **Code:** `crates/config/src/setup.rs`, `crates/web/src/lib.rs`, `crates/web/src/app.rs`, `crates/web/src/sessions.rs`, `crates/web/src/index.html`, `crates/web/src/app.js`, `crates/web/src/style.css`, `crates/cli/src/web.rs`
 - **Verify:** `cargo test -p loong-web` · `./scripts/check.sh`
 
 The web surface is one thin client more, under ADR-0009: the browser renders and sends

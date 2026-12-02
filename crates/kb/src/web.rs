@@ -52,6 +52,8 @@ pub struct AppState {
     pub models: Arc<Mutex<ModelSet>>,
     /// The login guard; `None` = the open local case (spec §8.1).
     pub auth: Option<Arc<Auth>>,
+    /// The model panel's backend; empty = the page offers no editing (spec §10).
+    pub surface: crate::Surface,
     /// Broadcast channel for SSE events; each session's events are tagged with the session id.
     pub sse_tx: Arc<broadcast::Sender<(String, SseEvent)>>,
 }
@@ -88,6 +90,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/scan_log", get(scan_log))
         .route("/api/models", get(list_models))
         .route("/api/models/select", axum::routing::post(select_model))
+        .route("/api/model/configured", get(model_configured))
+        .route("/api/model/providers", get(model_providers))
+        .route("/api/model/probe", axum::routing::post(model_probe))
+        .route("/api/model/add", axum::routing::post(model_add))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/events", get(sse_events))
@@ -416,6 +422,36 @@ pub fn spawn_guarded(
     models: ModelSet,
     credentials: Option<Credentials>,
 ) -> Result<u16, KbError> {
+    spawn_guarded_with(
+        root,
+        host,
+        port,
+        models,
+        credentials,
+        crate::Surface::default(),
+    )
+}
+
+/// Purpose: Start the server with a model panel wired, or without one.
+///
+/// The panel is the only difference from `spawn_guarded`: the four `/api/model/*`
+/// endpoints answer from `surface`, and a write reloads this server's model set so the
+/// bar and the next turn read the file the panel just wrote (spec §10).
+///
+/// # Contract
+/// - **Serves:** `crate::serve`, which passes the CLI's `LocalModelSetup`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `crate::serve`, `spawn_guarded`.
+/// - **Down:** `app`, `check_exposure`, tokio.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+pub fn spawn_guarded_with(
+    root: &Path,
+    host: &str,
+    port: u16,
+    models: ModelSet,
+    credentials: Option<Credentials>,
+    surface: crate::Surface,
+) -> Result<u16, KbError> {
     check_exposure(host, credentials.clone()).map_err(KbError)?;
     let mut index = Index::open(root)?;
     index.sync_scan(root, "startup")?;
@@ -426,6 +462,7 @@ pub fn spawn_guarded(
         sessions: Arc::new(sessions),
         models: Arc::new(Mutex::new(models)),
         auth: credentials.map(|c| Arc::new(Auth::new(c))),
+        surface,
         sse_tx: Arc::new(broadcast::channel(100).0),
     };
     let host = host.to_string();
@@ -679,6 +716,155 @@ async fn select_model(
         Ok(()) => Json(serde_json::json!({ "selected": models.selected_name() })),
         Err(e) => Json(serde_json::json!({ "error": e })),
     }
+}
+
+/// Purpose: `GET /api/model/configured` — the models the profile declares now.
+///
+/// # Contract
+/// - **Serves:** the page's model panel (`loong_config::setup::ModelSetup::configured`).
+/// - **Design:** `docs/design/web-surface.md` §6 — the semantics are the web page's,
+///   deliberately: one panel, two surfaces (spec §10).
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** the CLI's `LocalModelSetup`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn model_configured(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match &state.surface.setup {
+        Some(setup) => Json(setup.configured()),
+        None => Json(serde_json::json!({ "models": [] })),
+    }
+}
+
+/// Purpose: `GET /api/model/providers` — the providers the panel may offer.
+/// Contract: `ModelSetup::providers`; an empty list means the panel has nothing to add.
+async fn model_providers(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match &state.surface.setup {
+        Some(setup) => Json(setup.providers()),
+        None => Json(serde_json::json!({ "providers": [] })),
+    }
+}
+
+/// Purpose: The body of `POST /api/model/probe`.
+///
+/// # Contract
+/// - **Serves:** `model_probe`.
+/// - **Design:** `docs/design/web-surface.md` §6 (`model.probe`).
+/// - **Up:** the browser's JSON.
+/// - **Down:** the surface's `probe`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct ProbeBody {
+    /// The provider id from `GET /api/model/providers`.
+    provider: String,
+    /// The key just pasted; empty when one is already stored.
+    #[serde(default)]
+    key: String,
+}
+
+/// Purpose: `POST /api/model/probe` — what one provider offers, without writing anything.
+///
+/// # Contract
+/// - **Serves:** the panel's "list models" step.
+/// - **Design:** `docs/design/web-surface.md` §6 (`model.probe`).
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** the CLI's `LocalModelSetup` and its provider probe.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn model_probe(
+    State(state): State<AppState>,
+    Json(body): Json<ProbeBody>,
+) -> Json<serde_json::Value> {
+    let Some(setup) = &state.surface.setup else {
+        return Json(serde_json::json!({ "error": "this server has no model panel" }));
+    };
+    match setup.probe(&body.provider, &body.key) {
+        Ok(offered) => Json(offered),
+        Err(e) => Json(serde_json::json!({ "error": e })),
+    }
+}
+
+/// Purpose: The body of `POST /api/model/add`.
+///
+/// # Contract
+/// - **Serves:** `model_add`.
+/// - **Design:** `docs/design/web-surface.md` §6 (`model.add`).
+/// - **Up:** the browser's JSON.
+/// - **Down:** the surface's `adopt`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct AddBody {
+    /// The provider id the rows belong to.
+    provider: String,
+    /// The key just pasted; empty when one is already stored.
+    #[serde(default)]
+    key: String,
+    /// Exactly the models that are to be on; a missing one is one that goes off.
+    #[serde(default)]
+    models: Vec<AddRow>,
+}
+
+/// Purpose: One ticked row of the panel.
+///
+/// # Contract
+/// - **Serves:** `AddBody`.
+/// - **Design:** `docs/design/web-surface.md` §6 (`model.add`).
+/// - **Up:** the browser's JSON.
+/// - **Down:** `ModelSetup::adopt`'s `(name, context_window)` pair.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct AddRow {
+    /// The model id the provider offered.
+    name: String,
+    /// The advertised context size, when the provider published one.
+    #[serde(default)]
+    context_window: Option<u64>,
+}
+
+/// Purpose: `POST /api/model/add` — write a provider's selection, then re-read the profile.
+///
+/// # Contract
+/// - **Serves:** the panel's save button.
+/// - **Design:** `docs/design/web-surface.md` §6 (`model.add`); spec §10 for the reload.
+/// - **Up:** the browser, `web_smoke`.
+/// - **Down:** `ModelSetup::adopt`, then `Surface::reload` and `ModelSet::new`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn model_add(
+    State(state): State<AppState>,
+    Json(body): Json<AddBody>,
+) -> Json<serde_json::Value> {
+    let Some(setup) = &state.surface.setup else {
+        return Json(serde_json::json!({ "error": "this server has no model panel" }));
+    };
+    let rows: Vec<(String, Option<u64>)> = body
+        .models
+        .iter()
+        .map(|row| (row.name.clone(), row.context_window))
+        .collect();
+    let saved = match setup.adopt(&body.provider, &body.key, &rows) {
+        Ok(saved) => saved,
+        Err(e) => return Json(serde_json::json!({ "error": e })),
+    };
+    // The file changed under us: rebuild the set so the bar and the next turn read it.
+    // The selection survives by name; one that is gone falls back to the first entry.
+    if let Some(reload) = &state.surface.reload {
+        match reload() {
+            Ok(slots) => {
+                let previous = state
+                    .models
+                    .lock()
+                    .expect("models")
+                    .selected_name()
+                    .map(|name| name.to_string());
+                let rebuilt = ModelSet::new(slots, previous.as_deref());
+                *state.models.lock().expect("models") = rebuilt;
+            }
+            Err(e) => eprintln!("loongagent kb: re-reading the models after an edit failed ({e})"),
+        }
+    }
+    let models = state.models.lock().expect("models");
+    Json(serde_json::json!({
+        "saved": saved,
+        "models": models.names(),
+        "selected": models.selected_name(),
+    }))
 }
 
 /// Purpose: The session list for the sidebar.

@@ -8,4 +8,5 @@ description = "Layered configuration with per-key merge kinds and explainable re
 [dependencies]
 loong-schema.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true

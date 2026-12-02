@@ -4,7 +4,7 @@
 //! - **Serves:** `loongagent kb` — a standalone web surface over a directory of markdown notes.
 //! - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md`.
 //! - **Upstream:** `loong_cli::kb` (the `kb` subcommand); nothing else imports this crate.
-//! - **Downstream:** `crate::index`, `crate::models`, `loong-providers`, rusqlite; axum for the web surface.
+//! - **Downstream:** `crate::index`, `crate::models`, `loong-providers`, rusqlite; axum for the web surface; `loong-config` for the model panel's contract.
 //! - **Verify:** `cargo test -p loong-kb` plus `cargo test -p loongagent --test kb_cmd`.
 //!
 //! The markdown files are the only source of truth; everything under
@@ -46,6 +46,48 @@ pub struct ServeOptions {
     pub expand_model: Option<String>,
     /// The login account; `None` = open, loopback-only local use (spec §8.1).
     pub auth: Option<auth::Credentials>,
+    /// The model panel's backend; empty = the page draws no "add model" button (spec §10).
+    pub surface: Surface,
+}
+
+/// Purpose: The model panel's backend for one KB run: the same contract and the same
+/// implementation `loongagent web` uses, so both pages edit models one way.
+///
+/// # Contract
+/// - **Serves:** `web::spawn_guarded_with` — the four `/api/model/*` endpoints.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10;
+///   the semantics of the four answers belong to `docs/design/web-surface.md` §6.
+/// - **Up:** `crates/cli/src/kb.rs::run` builds one from the CLI's `LocalModelSetup`.
+/// - **Down:** `loong_config::setup::ModelSetup`; `reload` rebuilds `ModelSet` after a write.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Clone)]
+pub struct Surface {
+    /// What the panel asks: configured models, providers, a probe, an adopt.
+    pub setup: Option<std::sync::Arc<dyn loong_config::setup::ModelSetup>>,
+    /// Rebuild the server's model set after a write, so the bar and the next turn
+    /// read the file that was just changed. A failure is logged and the old set stays.
+    pub reload: Option<Reload>,
+}
+
+/// Purpose: The callback `Surface` needs to re-read the profile after the panel wrote it.
+///
+/// # Contract
+/// - **Serves:** `Surface::reload`, called by `web::model_add`.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `crates/cli/src/kb.rs` closes over its own `load_models`.
+/// - **Down:** `crate::models::ModelSlot`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+pub type Reload = std::sync::Arc<dyn Fn() -> Result<Vec<models::ModelSlot>, String> + Send + Sync>;
+
+impl Default for Surface {
+    /// Purpose: No panel: a surface with nothing wired answers "no models" and adds nothing.
+    /// Contract: `crates/cli/src/kb.rs` replaces it; tests use it as is.
+    fn default() -> Self {
+        Self {
+            setup: None,
+            reload: None,
+        }
+    }
 }
 
 impl Default for ServeOptions {
@@ -60,6 +102,7 @@ impl Default for ServeOptions {
             selected: None,
             expand_model: None,
             auth: None,
+            surface: Surface::default(),
         }
     }
 }
@@ -134,8 +177,15 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<(), String> {
         eprintln!("loongagent kb: note: --expand-model is not wired yet; it has no effect");
     }
 
-    let port = web::spawn_guarded(&root, &opts.host, opts.port, model_set, opts.auth.clone())
-        .map_err(|e| e.to_string())?;
+    let port = web::spawn_guarded_with(
+        &root,
+        &opts.host,
+        opts.port,
+        model_set,
+        opts.auth.clone(),
+        opts.surface,
+    )
+    .map_err(|e| e.to_string())?;
     // Say which door is open: a guarded KB that printed a bare URL would leave
     // the operator guessing whether the password took effect. `0.0.0.0` is not
     // something a browser can open, so the printed link stays usable.

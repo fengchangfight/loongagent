@@ -158,9 +158,22 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     // The model list is the profile's `[[models]]` — the same source
     // `loongagent web` draws from (spec §10), so a model configured once shows
     // up in both surfaces. `--model` only chooses which one starts selected.
-    let (models, selected) = load_models(&root, args.model)?;
-    opts.models = models;
-    opts.selected = selected;
+    let loaded = load_models(&root, args.model)?;
+    opts.models = loaded.slots;
+    opts.selected = loaded.selected;
+    // The panel is web's, not a second one: the same `LocalModelSetup` the web
+    // surface is handed, so "add a model" writes the same file through the same
+    // functions and appears in both surfaces (spec §10).
+    let setup = std::sync::Arc::new(crate::web::LocalModelSetup::new(false, loaded.configured));
+    let reload_root = root.clone();
+    opts.surface = loong_kb::Surface {
+        setup: Some(setup),
+        // After a write the whole server must read the new file: the bar and the
+        // next turn both come from this set.
+        reload: Some(std::sync::Arc::new(move || {
+            load_models(&reload_root, None).map(|loaded| loaded.slots)
+        })),
+    };
     loong_kb::serve(&root, opts)
 }
 
@@ -183,13 +196,11 @@ fn prepare_environment(home: &std::path::Path, workspace: &std::path::Path) {
 /// # Contract
 /// - **Serves:** `run`; an empty `Vec` means search-only mode (spec §10).
 /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
-/// - **Up:** `run`.
-/// - **Down:** `loong_config` (layers + profile), `crate::server::build_model_from_spec`.
+/// - **Up:** `run`, and the panel's reload callback.
+/// - **Down:** `loong_config` (layers + profile), `crate::server::build_model_from_spec`,
+///   `crate::local::surface_configured`.
 /// - **Verify:** `cargo test -p loongagent --test kb_cmd`.
-fn load_models(
-    root: &std::path::Path,
-    flag: Option<String>,
-) -> Result<(Vec<loong_kb::models::ModelSlot>, Option<String>), String> {
+fn load_models(root: &std::path::Path, flag: Option<String>) -> Result<LoadedModels, String> {
     let layers = loong_config::local_layer_paths(root, None);
     let settings = loong_config::resolve(&layers, root).map_err(|e| e.to_string())?;
     let base = crate::config_dir();
@@ -223,7 +234,32 @@ fn load_models(
             eprintln!("loongagent kb: no model named {name:?} in the profile; using the first");
         }
     }
-    Ok((slots, selected))
+    Ok(LoadedModels {
+        slots,
+        selected,
+        configured: crate::local::surface_configured(&settings.models),
+    })
+}
+
+/// Purpose: One profile read: the adapters to serve, which one is selected, and the
+/// rows the model panel lists as configured.
+///
+/// The three travel together because they all come from the same resolved profile;
+/// after a panel write the reload callback re-reads it and gets all three again.
+///
+/// # Contract
+/// - **Serves:** `run`, and the `Surface::reload` closure it builds.
+/// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+/// - **Up:** `load_models`.
+/// - **Down:** `loong_kb::models::ModelSlot`, `serde_json::Value`.
+/// - **Verify:** `cargo test -p loongagent --test kb_cmd`.
+struct LoadedModels {
+    /// The adapters, in profile order.
+    slots: Vec<loong_kb::models::ModelSlot>,
+    /// The `--model` flag, else the profile's `[router] default`.
+    selected: Option<String>,
+    /// `model.configured` rows: name, provider id and context window (web-surface.md §6).
+    configured: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]

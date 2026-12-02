@@ -285,9 +285,21 @@ tooltip, and a click that copies it. The path comes from `root` in
 Chat needs a model, so the page offers every model the profile defines —
 the same `[[models]]` list `loongagent web` shows, not a separate KB list.
 The bar renders one slot per model, all on screen, the current one lit; a
-click switches, and `alt+n` / `alt+p` cycle. It deliberately omits
-`loongagent web`'s "add a model" panel: that edits the profile and is not a
-knowledge-base concern (spec §13).
+click switches, and `alt+n` / `alt+p` cycle. Beside the slots a `＋ model`
+button opens **the same panel `loongagent web` opens**: pick a provider, paste
+its key, list its models, tick what this machine should offer, save. It is not
+a second editor with its own rules — the four answers the panel needs
+(`model.configured`, `model.providers`, `model.probe`, `model.add`) come from
+the same `loong_web::ModelSetup` implementation the web surface is handed, and
+that implementation writes `local.toml` and `~/.loongagent/env` the way
+`loongagent local add` does (web-surface.md §6). One binary, one editor: a
+model added in the KB page is a model `loongagent web` shows, and the reverse.
+
+After a write the server re-reads the profile and rebuilds its model set, so
+the bar and the next turn see the new models without a restart; a selected
+model that is no longer in the file falls back to the first entry. Unticking
+and saving is how a model is turned off — the key stays in `env`, so ticking it
+again brings it back without asking for it again.
 
 Selection is **server-wide**, not per session or per tab: there is one KB
 process, one selected model, and every tab shows the same one (a reload
@@ -297,16 +309,20 @@ the first `[[models]]` entry.
 
 `GET /api/models` returns `{models:[{name}], selected}`, and
 `POST /api/models/select` `{name}` switches and echoes `{selected}`; an
-unknown name is a 400-style `{error}` and changes nothing. When the profile
-defines no model the page shows the §10 search-only banner and the bar is
-hidden.
+unknown name is a `{error}` and changes nothing. The panel's four answers are
+`GET /api/model/configured`, `GET /api/model/providers`,
+`POST /api/model/probe` and `POST /api/model/add`; a write they perform lands
+in the same files `loongagent web` writes. When the profile defines no model
+the page shows the §10 search-only banner and the bar shows only the
+`＋ model` button.
 
-Transport: one WebSocket per chat for the turn stream, mirroring the web
-crate's bridge pattern but with a far smaller message vocabulary
-(`user_message`, `stage`, `chunk`, `answer_done{answer,citations}`, `error`). HTTP endpoints:
+Transport: one SSE stream per chat for the turn stream —
+`GET /api/sessions/{id}/events`, frames tagged `stage`, `chunk`,
+`answer_done{answer,sources}`, `error`. HTTP endpoints:
 `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}`,
 `GET /api/session/{id}/history`, `GET /api/chunk/{id}`, `GET /api/status`,
-`POST /api/sync`, `GET /api/models`, `POST /api/models/select`.
+`POST /api/sync`, `GET /api/scan_log`, `GET /api/models`,
+`POST /api/models/select`.
 `--port` selects the port; the CLI prints the URL and tries to open the browser,
 like `loongagent web`. Where it binds, and who may in, is §8.1.
 
@@ -468,6 +484,14 @@ at all, so a script that never wrote a profile still answers.
 The KB picks one model per turn from that list (spec §8: the choice is
 server-wide). `--model NAME` selects the startup model; otherwise `[router]
 default` wins, then the first entry.
+
+The list is not read-only: the page's `＋ model` button adds and removes
+entries (§8). It does so through the same `loong_web::ModelSetup` the web
+surface implements — provider catalogue, key probe, key file, `[[models]]`
+blocks — so a model is configured one way for both surfaces, and `local.toml`
+keeps one writer rather than growing a second one inside the KB crate. After a
+write the KB re-reads this profile and rebuilds its model set, which is why
+`--model` and `[router] default` are re-evaluated at that moment.
 
 When no provider is configured, the server still starts: retrieval works with
 raw keyword queries and the UI shows retrieved chunks with a clear "no model

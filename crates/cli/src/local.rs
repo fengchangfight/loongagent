@@ -1319,6 +1319,50 @@ fn adopt_local_model(
     Ok(changed)
 }
 
+/// Purpose: The catalog provider a model's `provider` field belongs to, or `None` when that
+/// field names no entry — a hand-written endpoint the panel must not pretend to own.
+///
+/// # Contract
+/// - **Serves:** `surface_configured` and `web`'s panel seed.
+/// - **Design:** `docs/design/web-surface.md` §6 — the panel groups its rows by provider id.
+/// - **Up:** `surface_configured`; `crate::web`'s `LocalModelSetup` seed.
+/// - **Down:** `loong_config::catalog::provider`.
+/// - **Verify:** `cargo test -p loongagent --test web_surface`.
+pub(crate) fn surface_provider_id(provider: Option<&str>) -> Option<&'static str> {
+    let named = provider?;
+    if let Some(entry) = loong_config::catalog::provider(named) {
+        return Some(entry.id);
+    }
+    // Written as the shorthand the catalog expands: `"kimi/kimi-k2"`.
+    let (prefix, _) = named.split_once('/')?;
+    loong_config::catalog::provider(prefix).map(|entry| entry.id)
+}
+
+/// Purpose: The panel's "what is configured now" rows, in profile order.
+///
+/// # Contract
+/// - **Serves:** `loong_web::ModelSetup::configured`, for both surfaces that draw the panel:
+///   `loongagent web` and `loongagent kb` (spec §10 says they share one way to edit models).
+/// - **Design:** `docs/design/web-surface.md` §6.
+/// - **Up:** `crate::web`'s and `crate::kb`'s `LocalModelSetup` seeds.
+/// - **Down:** `surface_provider_id`.
+/// - **Verify:** `cargo test -p loongagent --test web_surface`.
+pub(crate) fn surface_configured(models: &[loong_config::ModelSpec]) -> Vec<Value> {
+    models
+        .iter()
+        .map(|model| {
+            json!({
+                "name": model.name,
+                // The catalog entry, not the endpoint: the panel writes a model back by
+                // naming it under a provider, and a row it cannot attribute is one it must
+                // not offer to rewrite.
+                "provider": surface_provider_id(model.provider.as_deref()),
+                "context_window": model.max_context_size,
+            })
+        })
+        .collect()
+}
+
 /// Purpose: The provider catalogue as the browser panel needs it: what each one is called, and
 /// whether it wants a key at all.
 /// Serves: `model.providers`, the panel's provider list (web-surface.md §6).

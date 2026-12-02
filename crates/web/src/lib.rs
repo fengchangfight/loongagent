@@ -132,97 +132,13 @@ pub trait Session: Send {
     }
 }
 
-/// What the "add a model" panel needs: what is configured now, what a provider asks
-/// for, what it offers, and the one act of adopting a selection.
+/// The model panel's contract, owned by `loong-config` so that both surfaces that draw the
+/// panel — this one and `loongagent kb` — take their answers from one trait and one
+/// implementation (knowledge-base-design.md §8).
 ///
-/// The panel is the `local add` wizard without a terminal (web-surface.md §6). The
-/// probing, the key file and the `[[models]]` blocks stay where they already live, in
-/// the CLI, so this trait is the whole of what the surface knows about models: four
-/// answers, carried as JSON, and no opinion about where they come from.
-/// Purpose: What the surface needs to offer the model panel: what is configured, what a
-/// provider asks for, what it offers, and the act of adopting a selection.
-///
-/// Serves: a browser can go from "no models at all" to a working one without leaving the
-/// page, and can turn one off again later (web-surface.md §6, config-routing.md §6).
-/// Design: `docs/design/web-surface.md` §6.
-/// Up: `serve_web_with_models` holds one behind an `Arc`.
-/// Down: `app::dispatch_surface`'s `model.*` arms.
-/// Verify: `cargo test -p loong-web` (`model_`).
-pub trait ModelSetup: Send + Sync {
-    /// Purpose: The models the profile declares now, for the page's empty-state warning and
-    /// for the panel's list of what can be turned off.
-    ///
-    /// Serves: `model.configured`, which the page asks at boot before any session exists and
-    /// again after every write.
-    /// Design: `docs/design/web-surface.md` §6.
-    /// Up: `dispatch_surface`.
-    /// Down: whatever the implementation reads, usually the resolved profile.
-    /// Verify: `cargo test -p loong-web` (`model_`).
-    fn configured(&self) -> Value {
-        json!({"models": []})
-    }
-
-    /// Purpose: The providers the panel may offer, and whether each one needs a key.
-    ///
-    /// Serves: `model.providers`, which fills the panel's provider list.
-    /// Design: `docs/design/web-surface.md` §6.
-    /// Up: `dispatch_surface`.
-    /// Down: the implementation's provider catalogue.
-    /// Verify: `cargo test -p loong-web` (`model_`).
-    fn providers(&self) -> Value {
-        json!({"providers": []})
-    }
-
-    /// Purpose: Write a new model order where it belongs, and say whether it went anywhere.
-    ///
-    /// Serves: `model.reorder`, the ctrl+left / ctrl+right keys (web-surface.md §4).
-    /// Design: `docs/design/web-surface.md` §4 and `docs/design/config-routing.md` §3.
-    /// Up: `dispatch_surface`.
-    /// Down: the implementation's config writer.
-    /// Verify: `cargo test -p loong-web` (`reorder_`).
-    /// `Ok(true)` means the order is now on disk and the next child will read it;
-    /// `Ok(false)` means this surface has no file to rewrite, so the arrangement lives on the
-    /// bar for this session only — the same split the TUI makes between a local profile and a
-    /// managed one.
-    fn save_order(&self, _names: &[String]) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    /// Purpose: List what one provider offers and which of it is already configured, without
-    /// writing anything.
-    ///
-    /// Serves: `model.probe`, the panel's second step: the rows it draws as tick boxes.
-    /// Design: `docs/design/web-surface.md` §6 and `docs/design/config-routing.md` §6.
-    /// Up: `dispatch_surface`.
-    /// Down: the implementation's probe and its read of the config.
-    /// Verify: `cargo test -p loong-web` (`model_`).
-    /// Nothing is written, and that is the point: pasting a key is a statement about the
-    /// credentials, not about wanting every model the provider has ever published. An empty
-    /// `key` means the secret is already on file.
-    fn probe(&self, _provider: &str, _key: &str) -> Result<Value, String> {
-        Err("this surface cannot list models".to_string())
-    }
-
-    /// Purpose: Write a provider's selection — the models ticked in the panel — and say which
-    /// ones are now configured.
-    ///
-    /// Serves: `model.add`, the button's one action.
-    /// Design: `docs/design/web-surface.md` §6 and `docs/design/config-routing.md` §6.
-    /// Up: `dispatch_surface`.
-    /// Down: the implementation's probe and config write.
-    /// Verify: `cargo test -p loong-web` (`model_`).
-    /// The list is written as given: the models in it are the models that end up on, and a
-    /// model missing from it is a model that goes off. An empty `key` means the secret is on
-    /// file, so nothing is probed before writing.
-    fn adopt(
-        &self,
-        _provider: &str,
-        _key: &str,
-        _models: &[(String, Option<u64>)],
-    ) -> Result<Value, String> {
-        Err("this surface cannot add a model".to_string())
-    }
-}
+/// Purpose: Re-export `loong_config::setup::ModelSetup` under the name this crate always used.
+/// Contract: the taxonomy is web-surface.md §6; the trait itself documents each answer.
+pub use loong_config::setup::ModelSetup;
 
 /// The setup a surface without a model panel gets: it lists nothing and adds nothing.
 /// Purpose: The empty model setup, for a surface that offers no panel and for tests that do not

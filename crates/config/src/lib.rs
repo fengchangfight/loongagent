@@ -47,6 +47,7 @@ mod paths;
 pub mod pricing;
 mod profile;
 mod secret;
+pub mod setup;
 #[cfg(test)]
 mod tests;
 

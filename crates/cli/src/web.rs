@@ -173,7 +173,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
         token,
         home.clone(),
         std::sync::Arc::new(start_session),
-        std::sync::Arc::new(LocalModelSetup {
+        std::sync::Arc::new(LocalModelSetup::new(
             // Local mode's models are `local.toml`'s `[[models]]`, so an arranged order can
             // go back to the source: the next session reads the new order, and the first
             // block becomes its default. A managed run, or a profile named with `--profile`,
@@ -184,42 +184,14 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
             // panel's list of models it can turn off: a new browser has no tab and no child
             // to ask, and both have to be right before the first session exists
             // (web-surface.md §6).
-            models: std::sync::Mutex::new(
-                settings
-                    .models
-                    .iter()
-                    .map(|model| {
-                        json!({
-                            "name": model.name,
-                            // The catalog entry, not the endpoint: the panel writes a
-                            // model back by naming it under a provider, and a row it
-                            // cannot attribute is one it must not offer to rewrite.
-                            "provider": surface_provider_id(model.provider.as_deref()),
-                            "context_window": model.max_context_size,
-                        })
-                    })
-                    .collect(),
-            ),
-        }),
+            crate::local::surface_configured(&settings.models),
+        )),
         // The browser's Stop is the terminal's esc: the same signal to the same child, so
         // the turn ends in the kernel's own interrupt path rather than in a second
         // implementation of "cancel" (web-surface.md §4).
         std::sync::Arc::new(loong_tui::interrupt),
     );
     Ok(())
-}
-
-/// Purpose: The catalog provider a model's `provider` field belongs to, or `None` when that
-/// field names no entry — a hand-written endpoint the panel must not pretend to own.
-/// Contract: `web`'s `LocalModelSetup` seed; the panel groups its rows by provider id.
-fn surface_provider_id(provider: Option<&str>) -> Option<&'static str> {
-    let named = provider?;
-    if let Some(entry) = loong_config::catalog::provider(named) {
-        return Some(entry.id);
-    }
-    // Written as the shorthand the catalog expands: `"kimi/kimi-k2"`.
-    let (prefix, _) = named.split_once('/')?;
-    loong_config::catalog::provider(prefix).map(|entry| entry.id)
 }
 
 /// Purpose: The "add a model" panel's setup, wired to the same files and probes `local add` uses.
@@ -238,6 +210,28 @@ pub(crate) struct LocalModelSetup {
     /// adopted since — behind a lock because `configured` is asked on every socket thread and
     /// an add happens on one of them.
     models: std::sync::Mutex<Vec<Value>>,
+}
+
+impl LocalModelSetup {
+    /// Purpose: Build the panel for one run from the profile rows it starts with.
+    ///
+    /// Two surfaces build it: `loongagent web` (order writable for a local run) and
+    /// `loongagent kb` (KB has no draggable bar, so no order to write). Both read the same
+    /// `[[models]]` and both edit them through the same four functions (spec §10).
+    ///
+    /// # Contract
+    /// - **Serves:** `crate::web::run`, `crate::kb::run`.
+    /// - **Design:** `docs/design/web-surface.md` §6;
+    ///   `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §10.
+    /// - **Up:** `run` in both subcommands.
+    /// - **Down:** `crate::local::surface_configured`.
+    /// - **Verify:** `cargo test -p loongagent --test web_surface`.
+    pub(crate) fn new(writes_order: bool, models: Vec<Value>) -> Self {
+        Self {
+            writes_order,
+            models: std::sync::Mutex::new(models),
+        }
+    }
 }
 
 impl loong_web::ModelSetup for LocalModelSetup {

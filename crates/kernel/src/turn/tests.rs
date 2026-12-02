@@ -7286,3 +7286,83 @@ fn the_turn_in_flight_survives_a_restructure() {
         "and the older turns are addresses, not verbatim text: {request:?}"
     );
 }
+
+/// Purpose: R2 一次只并一对——并完一对就返回，交给梯子决定还要不要再并。
+#[test]
+fn merging_takes_one_pair_at_a_time() {
+    let t = Temp::new();
+    let script: Vec<_> = (0..6)
+        .map(|n| response(vec![], Some(&format!("答 {n}"))))
+        .collect();
+    let model = ScriptedModel::new(script);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(40_000);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..5 {
+        k.submit(&format!("第 {turn} 个任务")).unwrap();
+    }
+    // Four completed turns may be lifted out of a five-turn history when one stays
+    // verbatim, and consecutive lifts leave consecutive stubs.
+    while k.lift_oldest_turn(1) > 0 {}
+    let before = stub_ranges(&k);
+    assert_eq!(before.len(), 4, "four adjacent stubs: {before:?}");
+
+    assert!(k.merge_oldest_pair(), "the oldest pair merges");
+    let after = stub_ranges(&k);
+    assert_eq!(
+        after.len(),
+        3,
+        "exactly one pair, not all of them: {after:?}"
+    );
+    assert_eq!(
+        after[0],
+        (before[0].0, before[1].1),
+        "the merged stub covers both ranges"
+    );
+    let first = k
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            ChatMessage::System { text } if text.starts_with("[stub ") => Some(text.clone()),
+            _ => None,
+        })
+        .next()
+        .unwrap();
+    assert!(
+        first.contains("（并段）"),
+        "and says how many stubs it stands for: {first}"
+    );
+
+    while k.merge_oldest_pair() {}
+    assert_eq!(
+        stub_ranges(&k).len(),
+        1,
+        "merging continues until one stub is left"
+    );
+}
+
+/// Purpose: 从一行存根里读出它的 seq 区间。
+///
+/// Contract: `[stub a-b] ...` → `(a, b)`；不是存根或解析不出就 `None`。
+fn parse_stub_range(text: &str) -> Option<(u64, u64)> {
+    let rest = text.strip_prefix("[stub ")?.split(']').next()?;
+    let (from, to) = rest.split_once('-')?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+/// Purpose: 读出当前上下文里所有存根的 seq 区间，用来数存根、看并段后的覆盖范围。
+///
+/// Contract: 只认 `[stub a-b] ...` 开头的 `System` 消息，按出现顺序返回；解析不出区间的跳过。
+fn stub_ranges(k: &Kernel) -> Vec<(u64, u64)> {
+    k.messages()
+        .iter()
+        .filter_map(|m| match m {
+            ChatMessage::System { text } => parse_stub_range(text),
+            _ => None,
+        })
+        .collect()
+}

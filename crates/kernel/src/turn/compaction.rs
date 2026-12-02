@@ -574,7 +574,7 @@ impl Kernel {
     /// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §11.
     /// Up: `Kernel::compact_if_needed` with the layered engine on.
     /// Down: `restructure_trigger`, `restructure_target`, `Ledger::clear_tool_outputs`,
-    ///   `lift_oldest_turn`, `merge_adjacent_stubs`, and `Kernel::append`
+    ///   `lift_oldest_turn`, `merge_oldest_pair`, and `Kernel::append`
     ///   (`compaction.applied`, `memory.restructured`).
     /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
     ///
@@ -644,7 +644,7 @@ impl Kernel {
                 }
                 continue;
             }
-            if self.merge_adjacent_stubs() > 0 {
+            if self.merge_oldest_pair() {
                 merged += 1;
                 if !rungs.contains(&"merge") {
                     rungs.push("merge");
@@ -704,8 +704,9 @@ impl Kernel {
     /// the change that makes a long session end as a degraded answer instead of a
     /// `compaction thrash` stop.
     /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §4, §6.
-    /// Up: `Kernel::compact_if_needed`, after clearing tool output was not enough.
-    /// Down: `stub_text`, `Kernel::rounds_that_fit`, `Ledger::{forget, add, locate, set_clues}` and the `messages`/`entry_of` splices.
+    /// Up: `Kernel::shed_to_minimal`, the last rung when the ceiling is still exceeded.
+    /// Down: `stub_text`, `Ledger::{forget, add, locate, set_clues}` and the
+    ///   `messages`/`entry_of` splices.
     /// Verify: `cargo test -p loong-kernel turn::tests::old_exchanges_become_stubs_with_an_address`.
     ///
     /// Nothing here calls a model: degradation is the moment latency is least affordable,
@@ -859,20 +860,24 @@ impl Kernel {
             .map(|(row, _)| format_ridge(&row))
     }
 
-    /// Purpose: Fold adjacent stubs into one, so the stub layer is bounded as well.
+    /// Purpose: Fold the oldest two adjacent stubs into one, so the stub layer is bounded as well.
     ///
-    /// Serves: the "forgotten content can still be forgotten again" half of the design:
-    /// a second compaction pass must not leave a growing row of stubs in the foreground.
-    /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §5.
-    /// Up: `Kernel::compact_if_needed`, after `stub_old_exchanges` moved something.
-    /// Down: `Ledger::{replace, set_clues, entries}` and the `messages`/`entry_of` vectors.
-    /// Verify: `cargo test -p loong-kernel turn::tests::the_foreground_stops_growing_once_stubs_take_over`.
+    /// Serves: R2 of the restructure ladder — the rung that pays the smallest readability
+    /// price for the space it frees, and the one that stops a second pass from leaving a
+    /// growing row of stubs in the foreground.
+    /// Design: `docs/design/flows/context-compaction.md` §2;
+    /// `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §11.
+    /// Up: `Kernel::restructure`.
+    /// Down: `format_stub`, `Ledger::{replace, set_clues, entries, forget}` and the
+    ///   `messages`/`entry_of` vectors.
+    /// Verify: `cargo test -p loong-kernel turn::tests::merging_takes_one_pair_at_a_time`.
     ///
     /// Two stubs are adjacent when nothing was kept between them. Their ranges union
     /// and their clues union (capped at [`STUB_MAX_CLUES`]), so the merged stub is one
-    /// address that covers both. Returns how many merges it made.
-    pub(super) fn merge_adjacent_stubs(&mut self) -> usize {
-        let mut merges = 0usize;
+    /// address that covers both. Contract: **one** pair per call, leftmost first, and
+    /// `false` when no pair is left — the ladder owns the loop, so a pass can stop as
+    /// soon as it is under target instead of merging everything it can find.
+    pub(super) fn merge_oldest_pair(&mut self) -> bool {
         let mut index = 0usize;
         while index + 1 < self.messages.len() {
             if !self.is_stub(index) || !self.is_stub(index + 1) {
@@ -930,14 +935,14 @@ impl Kernel {
             self.messages.remove(index + 1);
             self.entry_of.remove(index + 1);
             let _ = self.ledger.forget(&[right]);
-            merges += 1;
+            return true;
         }
-        merges
+        false
     }
 
     /// Purpose: Whether the message at one index is a stub, judged by its ledger entry.
     ///
-    /// Serves: `Kernel::merge_adjacent_stubs` without parsing message text.
+    /// Serves: `Kernel::merge_oldest_pair` without parsing message text.
     /// Contract: `turn/compaction.rs` stub layer.
     fn is_stub(&self, index: usize) -> bool {
         self.stub_entry(index).is_some()
@@ -971,7 +976,7 @@ impl Kernel {
     ///
     /// Serves: a stub naming exactly the record it stands in for.
     /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §6.
-    /// Up: `Kernel::stub_old_exchanges`.
+    /// Up: `Kernel::lift_oldest_turn`.
     /// Down: `Kernel::entry_seq` and `Ledger::entries`.
     /// Verify: `cargo test -p loong-kernel turn::tests::old_exchanges_become_stubs_with_an_address`.
     /// The low end is the oldest known `seq` and the high end the newest, so events
@@ -1037,7 +1042,7 @@ impl Kernel {
 /// Serves: an exchange leaving the foreground while its request, its changes, its
 /// verification and the words that lead back to it stay behind.
 /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §6.
-/// Up: `Kernel::stub_old_exchanges`.
+/// Up: `Kernel::lift_oldest_turn`.
 /// Down: `split_terms`, `format_stub` and `ChatMessage`; no model call.
 /// Verify: `cargo test -p loong-kernel turn::tests::a_rejected_plan_survives_as_a_stub`.
 ///
@@ -1140,7 +1145,7 @@ pub(super) fn stub_text(
 ///
 /// Serves: the fixed shape a model can read at a glance and a person can audit.
 /// Design: `docs/superpowers/specs/2026-11-07-finite-memory-unbounded-conversation-design.md` §6.
-/// Up: `stub_text` and `Kernel::merge_adjacent_stubs`.
+/// Up: `stub_text` and `Kernel::merge_oldest_pair`.
 /// Down: no callee; it formats a string.
 /// Verify: `cargo test -p loong-kernel turn::tests::old_exchanges_become_stubs_with_an_address`.
 ///

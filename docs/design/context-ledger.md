@@ -23,7 +23,7 @@ still outside that lockstep.
 
 ```mermaid
 flowchart LR
-    P["record_user · record_assistant · record_tool_result<br/>seat_system_prompt · seat_instructions · seat_map · seat_task_card<br/>stub_old_exchanges · lift_oldest_turn"]
+    P["record_user · record_assistant · record_tool_result<br/>seat_system_prompt · seat_instructions · seat_map · seat_task_card<br/>stub_old_exchanges · lift_oldest_turn · merge_oldest_pair"]
     P --> ADD["Ledger::add(category, source, text, lifetime, pinned)"]
     ADD --> ENT["Entry: id · category · source · tokens · lifetime · pinned · cleared · seq · clues"]
     ADD --> MSG["Kernel.messages + entry_of"]
@@ -47,7 +47,7 @@ writer.
 | `McpTools` | 70 | nothing yet | — |
 | `Retrieval` | 80 | nothing yet — `Kernel::recall_tool` deliberately does not add one (§5) | — |
 | `History` | 100 — first to go | `record_user`, `record_assistant`, `record_tool_result`, replay | `user`, `assistant`, `tool:c1` |
-| `Stub` | 90 | `stub_old_exchanges`, `merge_adjacent_stubs` | `stub` |
+| `Stub` | 90 | `lift_oldest_turn`, `merge_oldest_pair` | `stub` |
 
 Higher priority is evicted first (`Category::eviction_priority`): the order is a
 property of the category, so entries with no writer still have a decided place;

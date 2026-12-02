@@ -927,7 +927,7 @@ impl Kernel {
         // would do it silently, with `dropped_messages` still reporting 0.
         if self.context_engine.is_some() {
             while self.stub_old_exchanges(1) > 0 {}
-            self.merge_adjacent_stubs();
+            while self.merge_oldest_pair() {}
             return;
         }
         // Engine off is the rollback path, byte for byte: drop the oldest exchanges.

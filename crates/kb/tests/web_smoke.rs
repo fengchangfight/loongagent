@@ -1085,6 +1085,42 @@ fn page_shows_index_completeness_and_can_sync() {
     );
 }
 
+/// Purpose: A panel the page opens is a panel it can close again.
+///
+/// The history board (spec: scan-log, "a collapsible board panel") opened the
+/// right column and left it open: no ×, no second click, no key, so the only way
+/// back was a reload. All three panels now open through one head carrying the
+/// close button, `history` toggles itself, and `Escape` folds the column back.
+/// Structural, because the page is static HTML.
+#[test]
+fn page_can_close_the_panel_it_opens() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+    assert!(
+        body.contains("function closePanel") && body.contains("p.classList.remove(\"open\")"),
+        "closing must hide the column, not only empty it"
+    );
+    assert!(
+        body.contains("x.onclick = closePanel"),
+        "the panel head carries a close button"
+    );
+    for kind in ["history", "status", "chunk"] {
+        assert!(
+            body.contains(&format!("openPanel(\"{kind}\"")),
+            "the {kind} panel opens through the shared head, so it can be closed"
+        );
+    }
+    assert!(
+        body.contains("panelIs(\"history\")"),
+        "clicking history a second time closes the board"
+    );
+    assert!(
+        body.contains("\"Escape\"") && body.contains("closePanel()"),
+        "Escape closes the panel without the mouse"
+    );
+}
+
 /// Purpose: The page shows a thinking bubble immediately and handles stage frames.
 ///
 /// Without this the page is silent between the click and the first token — the

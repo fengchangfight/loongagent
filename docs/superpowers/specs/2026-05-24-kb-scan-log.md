@@ -16,6 +16,7 @@ The user wants to see when reindex happened and how many files were affected. To
 - **Trigger values**: `startup`, `periodic`, `manual`, `reindex`. The watcher is **not** a trigger: it applies per-file `index_file`/`unindex_file` updates (the live path), never a full `sync_scan`, so it has no scan to log. The board answers "when did a scan run and how much did it move", which is a scan-level question — per-file watcher events would flood it. This requires adding a `trigger: &str` parameter to `sync_scan` and threading it through all call sites.
 - **Retention**: keep all rows in the table; the UI shows the most recent 20.
 - **UI**: a collapsible "board" panel in kb.html, showing the last 20 scans as a small table (time, trigger, counts). No live refresh — the board is loaded on page load and after a manual sync.
+  - *Closing (2026-11-30 fix).* "Collapsible" means it closes as well as opens. The page shipped open-only: the `history` button added the `open` class and nothing ever removed it, so the column stayed and the only way back was a reload. The panel head now carries one `×`, `history` toggles the board off on a second click, and `Escape` closes any panel in the column. All three panels that share the column (history, index status, chunk preview) go through the same `openPanel`/`closePanel` pair, so no future panel can be a one-way door. Verified by `page_can_close_the_panel_it_opens` in `crates/kb/tests/web_smoke.rs`.
 
 ## Changes
 

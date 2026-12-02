@@ -4764,24 +4764,20 @@ impl App {
                 Style::default().fg(Color::Red),
             ));
         }
-        // The memory's state belongs on the bar as well as in the panel: "this
-        // session's memory is degraded" is worth seeing without opening a debug
-        // view, and a silent fallback is the one thing the design forbids. A degraded
-        // memory carries its reason on the bar itself (`记忆 ⚠ 降级：…`), so the user
-        // never has to open the panel to learn why.
+        // Only trouble speaks. Memory is always on now, so "记忆 开" was a label that
+        // said the same thing on every screen and told the user nothing; but "this
+        // session's memory fell back" must not wait for someone to open the panel — a
+        // silent fallback is the one thing the design forbids. A degraded memory
+        // therefore carries its reason on the bar itself (`记忆 ⚠ 降级：…`).
         if let Some(context) = &self.context {
-            if context.memory_restructure_at_percent > 0 {
+            if !context.memory_degraded.is_empty() {
                 hints.push(Span::raw("  "));
-                if context.memory_degraded.is_empty() {
-                    hints.push(Span::styled("记忆 开", MARK_QUIET));
-                } else {
-                    hints.push(Span::styled(
-                        format!("记忆 ⚠ 降级：{}", context.memory_degraded),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
+                hints.push(Span::styled(
+                    format!("记忆 ⚠ 降级：{}", context.memory_degraded),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
             }
         }
         frame.render_widget(Paragraph::new(Line::from(hints)), keys);

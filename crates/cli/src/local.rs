@@ -69,17 +69,15 @@ pub(crate) fn local(mut args: Args) -> Result<(), String> {
             let (settings, _) = args.settings_with_pack()?;
             local_ping(&settings, rest)
         }
-        // Read only: the layered memory has no switch left to flip, only a water
-        // level to print. `semantic` is kept as a one-version alias so muscle memory
-        // is not met with "unknown subcommand", but it says what it is now.
+        // Read only: the layered memory has no switch left to flip, only a water level
+        // to print. There is deliberately no `semantic` subcommand: the word named a
+        // mode, the modes are gone, and a machine that has to remember which of two
+        // names still works keeps the old concept alive (ADR-0024).
         "memory" => local_memory(&args, &path),
-        "semantic" => {
-            eprintln!("`local semantic` 已改名为 `local memory`：记忆没有模式要选了（ADR-0024）。");
-            local_memory(&args, &path)
-        }
         other => Err(format!(
             "unknown local subcommand {other:?} — `loongagent local` lists what is \
-             configured; `local add|delete|edit` change it"
+             configured; `local add|delete|edit` change it, `local memory` shows the \
+             layered memory"
         )),
     }
 }

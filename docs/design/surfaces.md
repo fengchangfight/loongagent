@@ -47,7 +47,7 @@ The command surface, grouped by what it does:
 | Group | Commands | Talks to a server? |
 |---|---|---|
 | Session | `server`, `tui`, `resume`, `repl`, `web`, `run`, `sessions`, `fork`, `delete`, `repair` | yes, or reads the logs |
-| Setup | `setup`, `local`, `local semantic`, `profiles`, `use`, `control` | no; writes or shows configuration and the control-plane cache |
+| Setup | `setup`, `local`, `local memory`, `profiles`, `use`, `control` | no; writes or shows configuration and the control-plane cache |
 | Inspection | `config show`, `config explain`, `context status / verify / rebuild`, `skills list`, `hooks list`, `mcp list`, `plugin list` | some read the logs or the layer files directly |
 | Trust | `hooks trust`, `mcp trust`, `plugin add / update / remove` | no; the human decision, recorded on disk |
 | Proof | `sandbox self-test`, `sandbox probe` | no |

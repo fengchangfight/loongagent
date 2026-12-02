@@ -2271,23 +2271,17 @@ fn an_engine_that_is_off_is_not_shown_as_a_memory_that_has_produced_nothing() {
     );
 }
 
-/// Purpose: The bar says the memory is on while the panel is closed, and stays silent when it is off.
+/// Purpose: A healthy memory says nothing on the bar; only a degraded one speaks.
 #[test]
-fn the_bar_says_the_memory_is_on_while_the_panel_is_closed() {
+fn the_bar_is_silent_about_a_memory_that_is_working() {
+    // Memory is always on, so announcing it on every screen was noise. The absence is
+    // the assertion: a working memory leaves no mark on the bar.
     let (to_app, from_worker) = channel::<FromWorker>();
     let mut app = App::new("s", "v");
     to_app.send(FromWorker::Context(explained())).unwrap();
     app.drain(&from_worker);
     let screen = draw(&mut app, 200, 24);
-    assert!(shows(&screen, "记忆 开"), "{screen}");
-    // With the engine off there is nothing to say, and saying it anyway would be
-    // noise on every screen.
-    let (to_app, from_worker) = channel::<FromWorker>();
-    let mut app = App::new("s", "v");
-    to_app.send(FromWorker::Context(explained_off())).unwrap();
-    app.drain(&from_worker);
-    let screen = draw(&mut app, 200, 24);
-    assert!(!shows(&screen, "记忆 "), "{screen}");
+    assert!(!shows(&screen, "记忆"), "{screen}");
 }
 
 /// Purpose: The setup form draws three labelled boxes, the typed values and a hint below them.

@@ -501,6 +501,12 @@ impl Store {
                  heat          INTEGER NOT NULL DEFAULT 0,
                  -- The largest seq at the last hit, so heat can be aged per cycle.
                  last_access_seq INTEGER,
+                 -- Json arrays of the facts a level = 1 row computed from its own events.
+                 -- `content` also renders them for a reader; these are the parseable copy,
+                 -- because a command may contain spaces and a path may contain a space too.
+                 files         TEXT,
+                 commands      TEXT,
+                 tests         TEXT,
                  created_at    INTEGER NOT NULL,
                  updated_at    INTEGER NOT NULL
              );

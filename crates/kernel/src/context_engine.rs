@@ -12,7 +12,9 @@
 //!   thread; `Kernel::recall_tool` reads the same store.
 //! - **Verify:** `cargo test -p loong-kernel context_engine::` · `./scripts/check.sh`.
 
-use loong_context::{Foreground, NoSummarizer, OllamaSummarizer, Store, Summarizer, WindowBudget};
+use loong_context::{
+    Foreground, NoSummarizer, OllamaSummarizer, Store, Summarizer, TurnSummary, WindowBudget,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -574,6 +576,38 @@ impl ContextEngine {
     /// Verify: `cargo test -p loong-kernel turn::tests::recall_finds_earlier_work_and_cites_it`.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Purpose: Store one turn's summary, and hand back the numbers the log event carries.
+    ///
+    /// Serves: the turn ridge — the layer a restructure lifts (R1) and forgets (R3), and
+    /// the reason no model is called at the moment it matters (ADR-0024).
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `Kernel::finish_turn_memory`, once per turn, after the turn's last event.
+    /// Down: `Store::insert_turn_summary`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_turn_ends_with_one_summary_row`.
+    pub fn record_turn_summary(&mut self, summary: &TurnSummary) -> Result<u64, String> {
+        self.store
+            .insert_turn_summary(summary)
+            .map_err(|e| e.to_string())?;
+        Ok(loong_context::estimate_tokens(&summary.content()) as u64)
+    }
+
+    /// Purpose: The summary row written for one turn, if any — what a lift would show.
+    ///
+    /// Serves: `turn/compaction.rs` rendering R1's line, and the tests pinning that the row
+    /// carries computed facts beside the model's words.
+    /// Design: `docs/context/data-model.md` §5.6.
+    /// Up: `ContextEngine::turn_summary_line`; the turn tests.
+    /// Down: `Store::turn_summaries_in` over the whole session.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_turn_ends_with_one_summary_row`.
+    pub fn turn_summary_of(&self, turn: u64) -> Option<TurnSummary> {
+        self.store
+            .turn_summaries_in(0, i64::MAX as u64)
+            .ok()?
+            .into_iter()
+            .map(|(row, _)| row)
+            .find(|row| row.turn == turn)
     }
 
     /// Purpose: Keep the derived state current with the log: sync, digest episodes, roll domains, then wake the worker.

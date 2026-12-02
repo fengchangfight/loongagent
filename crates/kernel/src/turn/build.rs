@@ -565,6 +565,8 @@ impl Kernel {
             compaction_steps: std::collections::VecDeque::new(),
             turn_memory: None,
             memory_degraded: None,
+            turn_facts: Default::default(),
+            turn_number: 0,
         };
         // The catalogue enters context before any work does.
         kernel.seat_system_prompt()?;

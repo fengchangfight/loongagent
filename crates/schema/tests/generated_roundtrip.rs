@@ -249,6 +249,37 @@ fn roundtrip_permissions_relaxed() {
 }
 
 #[test]
+fn roundtrip_memory_turn_summarized() {
+    roundtrip::<g::MemoryTurnSummarized>(
+        r#"{"turn": 1,"title": "<string>","seq_from": 1,"seq_to": 1,"tokens": 1,"degraded": true}"#,
+    );
+}
+
+#[test]
+fn roundtrip_memory_restructured() {
+    roundtrip::<g::MemoryRestructured>(
+        r#"{"from_percent": 1,"to_percent": 1,"rungs": "<string>","lifted": 1,"merged": 1,"forgotten": 1,"exhausted": true}"#,
+    );
+}
+
+#[test]
+fn roundtrip_memory_forgotten() {
+    roundtrip::<g::MemoryForgotten>(
+        r#"{"summary_id": "<string>","seq_from": 1,"seq_to": 1,"tokens": 1}"#,
+    );
+}
+
+#[test]
+fn roundtrip_memory_recalled() {
+    roundtrip::<g::MemoryRecalled>(r#"{"summary_id": "<string>","heat": 1,"tokens": 1}"#);
+}
+
+#[test]
+fn roundtrip_memory_degraded() {
+    roundtrip::<g::MemoryDegraded>(r#"{"reason": "<string>"}"#);
+}
+
+#[test]
 fn roundtrip_skills_loaded() {
     roundtrip::<g::SkillsLoaded>(
         r#"{"count": 1,"tokens": 1,"names": "<string>","disabled": "<string>"}"#,
@@ -302,6 +333,11 @@ fn declared_events_match_the_envelope_table() {
     assert_eq!(g::is_ignorable_event("cost.recorded"), Some(false));
     assert_eq!(g::is_ignorable_event("compaction.applied"), Some(false));
     assert_eq!(g::is_ignorable_event("context.degraded"), Some(true));
+    assert_eq!(g::is_ignorable_event("memory.turn_summarized"), Some(false));
+    assert_eq!(g::is_ignorable_event("memory.restructured"), Some(false));
+    assert_eq!(g::is_ignorable_event("memory.forgotten"), Some(false));
+    assert_eq!(g::is_ignorable_event("memory.recalled"), Some(true));
+    assert_eq!(g::is_ignorable_event("memory.degraded"), Some(true));
     assert_eq!(g::is_ignorable_event("hook.fired"), Some(false));
     assert_eq!(g::is_ignorable_event("control.synced"), Some(false));
     assert_eq!(g::is_ignorable_event("profile.selected"), Some(false));
@@ -343,6 +379,17 @@ fn every_event_payload_roundtrips() {
     roundtrip::<g::ContextDegraded>(
         r#"{"ladder": "<string>","attempts": 1,"tokens_before": 1,"tokens_after": 1,"note": "<string>"}"#,
     );
+    roundtrip::<g::MemoryTurnSummarized>(
+        r#"{"turn": 1,"title": "<string>","seq_from": 1,"seq_to": 1,"tokens": 1,"degraded": true}"#,
+    );
+    roundtrip::<g::MemoryRestructured>(
+        r#"{"from_percent": 1,"to_percent": 1,"rungs": "<string>","lifted": 1,"merged": 1,"forgotten": 1,"exhausted": true}"#,
+    );
+    roundtrip::<g::MemoryForgotten>(
+        r#"{"summary_id": "<string>","seq_from": 1,"seq_to": 1,"tokens": 1}"#,
+    );
+    roundtrip::<g::MemoryRecalled>(r#"{"summary_id": "<string>","heat": 1,"tokens": 1}"#);
+    roundtrip::<g::MemoryDegraded>(r#"{"reason": "<string>"}"#);
     roundtrip::<g::HookFired>(
         r#"{"event": "<string>","hook_id": "<string>","kind": "<string>","verdict": "allow","reason": "<string>","duration_ms": 1,"failed": true}"#,
     );

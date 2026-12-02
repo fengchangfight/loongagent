@@ -84,12 +84,16 @@ impl TurnSummary {
     /// Down: `summary.content`.
     /// Verify: `cargo test -p loong-context --test schema`.
     ///
-    /// Contract: `body` first, then `files:` / `commands:` / `tests:` lines only when
-    /// they are non-empty. A row never stores a blank list.
+    /// Contract: `body` first, then a `clues:` line, then `files:` / `commands:` /
+    /// `tests:` lines — each only when non-empty. A row never stores a blank list. The
+    /// clues are in `content` on purpose: that is the text a search reads.
     pub fn content(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
         if !self.body.trim().is_empty() {
             lines.push(self.body.trim().to_string());
+        }
+        if !self.clues.is_empty() {
+            lines.push(format!("clues: {}", self.clues.join(" ")));
         }
         for (name, values) in [
             ("files", &self.files),
@@ -119,8 +123,9 @@ impl Store {
                 "INSERT INTO summary
                    (id, level, scope, title, content, status, producer, schema_ver,
                     seq_from, seq_to, superseded_by, domain, tokens, turn, heat,
-                    last_access_seq, created_at, updated_at)
-                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL,?10,?11,0,NULL,?12,?12)
+                    last_access_seq, files, commands, tests, created_at, updated_at)
+                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL,?10,?11,0,NULL,
+                         ?12,?13,?14,?15,?15)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     content = excluded.content,
@@ -128,6 +133,9 @@ impl Store {
                     seq_from = excluded.seq_from,
                     seq_to = excluded.seq_to,
                     tokens = excluded.tokens,
+                    files = excluded.files,
+                    commands = excluded.commands,
+                    tests = excluded.tests,
                     updated_at = excluded.updated_at",
                 params![
                     summary.id(),
@@ -141,6 +149,9 @@ impl Store {
                     summary.seq_to as i64,
                     crate::estimate_tokens(&summary.content()) as i64,
                     summary.turn as i64,
+                    json_of(&summary.files),
+                    json_of(&summary.commands),
+                    json_of(&summary.tests),
                     now,
                 ],
             )
@@ -164,25 +175,29 @@ impl Store {
         seq_to: u64,
     ) -> Result<Vec<(TurnSummary, u64)>, StoreError> {
         let mut stmt = self.conn_ref().prepare(
-            "SELECT turn, seq_from, seq_to, title, content, heat
+            "SELECT turn, seq_from, seq_to, title, content, heat, files, commands, tests, status
                FROM summary
               WHERE level = 1 AND turn IS NOT NULL
                 AND seq_from <= ?2 AND seq_to >= ?1
               ORDER BY seq_from, turn",
         )?;
         let rows = stmt.query_map(params![seq_from as i64, seq_to as i64], |row| {
+            let content: String = row.get(4)?;
+            // Read the clues before the strip removes their line, then clean the body.
+            let clues = clues_of(&content);
+            let body = strip_fact_lines(&content);
             Ok((
                 TurnSummary {
                     turn: row.get::<_, i64>(0)? as u64,
                     seq_from: row.get::<_, i64>(1)? as u64,
                     seq_to: row.get::<_, i64>(2)? as u64,
                     title: row.get(3)?,
-                    body: row.get(4)?,
-                    clues: Vec::new(),
-                    files: Vec::new(),
-                    commands: Vec::new(),
-                    tests: Vec::new(),
-                    degraded: false,
+                    body,
+                    clues,
+                    files: list_of(row.get(6)?),
+                    commands: list_of(row.get(7)?),
+                    tests: list_of(row.get(8)?),
+                    degraded: row.get::<_, Option<String>>(9)?.as_deref() == Some("degraded"),
                 },
                 row.get::<_, i64>(5)? as u64,
             ))
@@ -245,6 +260,58 @@ impl Store {
         )?;
         Ok(n.max(0) as u64)
     }
+}
+
+/// Purpose: Remove the computed fact lines from a stored `content`, leaving the model's text.
+///
+/// Serves: reading a row back as the same shape it was written, without the program's own
+/// lines leaking into the words the model wrote.
+/// Design: `docs/context/data-model.md` §5.6.
+/// Up: `Store::turn_summaries_in`.
+/// Down: `TurnSummary::body`.
+/// Verify: `cargo test -p loong-context --test schema turn_summaries_round_trip_and_count_heat`.
+///
+/// Contract: drops the `files: `/`commands: `/`tests: `/`clues: ` lines. The facts come from
+/// the json columns, because a command can contain a space and splitting on spaces would
+/// tear it in half; `clues` is kept in `content` for search and re-read by `clues_of`.
+fn strip_fact_lines(content: &str) -> String {
+    content
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("files: ")
+                || line.starts_with("commands: ")
+                || line.starts_with("tests: ")
+                || line.starts_with("clues: "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Purpose: Encode a fact list for its json column.
+///
+/// Contract: a JSON array; an encoding failure yields `[]` rather than failing the row.
+fn json_of(values: &[String]) -> String {
+    serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Purpose: Read a fact list back out of its json column.
+///
+/// Contract: a NULL or unreadable column is an empty list, not an error — a row written by
+/// an older build must still be readable.
+fn list_of(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Purpose: The alias line's words, so a read-back row can be searched as it was written.
+///
+/// Contract: reads the last `clues: ` line; a row without one has no clues.
+fn clues_of(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("clues: "))
+        .next_back()
+        .map(|rest| rest.split(' ').map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Purpose: Seconds since the epoch, for the two timestamp columns.

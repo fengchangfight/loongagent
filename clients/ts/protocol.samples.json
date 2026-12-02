@@ -263,6 +263,37 @@
       "reason": "<string>",
       "mode": "<string>"
     },
+    "MemoryTurnSummarized": {
+      "turn": 1,
+      "title": "<string>",
+      "seq_from": 1,
+      "seq_to": 1,
+      "tokens": 1,
+      "degraded": true
+    },
+    "MemoryRestructured": {
+      "from_percent": 1,
+      "to_percent": 1,
+      "rungs": "<string>",
+      "lifted": 1,
+      "merged": 1,
+      "forgotten": 1,
+      "exhausted": true
+    },
+    "MemoryForgotten": {
+      "summary_id": "<string>",
+      "seq_from": 1,
+      "seq_to": 1,
+      "tokens": 1
+    },
+    "MemoryRecalled": {
+      "summary_id": "<string>",
+      "heat": 1,
+      "tokens": 1
+    },
+    "MemoryDegraded": {
+      "reason": "<string>"
+    },
     "SkillsLoaded": {
       "count": 1,
       "tokens": 1,
@@ -416,6 +447,31 @@
     {
       "name": "context.degraded",
       "payload": "ContextDegraded",
+      "ignorable": true
+    },
+    {
+      "name": "memory.turn_summarized",
+      "payload": "MemoryTurnSummarized",
+      "ignorable": false
+    },
+    {
+      "name": "memory.restructured",
+      "payload": "MemoryRestructured",
+      "ignorable": false
+    },
+    {
+      "name": "memory.forgotten",
+      "payload": "MemoryForgotten",
+      "ignorable": false
+    },
+    {
+      "name": "memory.recalled",
+      "payload": "MemoryRecalled",
+      "ignorable": true
+    },
+    {
+      "name": "memory.degraded",
+      "payload": "MemoryDegraded",
       "ignorable": true
     },
     {

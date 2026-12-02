@@ -607,6 +607,87 @@ name = "context.degraded"
 payload = "ContextDegraded"
 ignorable = true
 
+[[events]]
+name = "memory.turn_summarized"
+payload = "MemoryTurnSummarized"
+ignorable = false
+
+[[events]]
+name = "memory.restructured"
+payload = "MemoryRestructured"
+ignorable = false
+
+[[events]]
+name = "memory.forgotten"
+payload = "MemoryForgotten"
+ignorable = false
+
+[[events]]
+name = "memory.recalled"
+payload = "MemoryRecalled"
+ignorable = true
+
+[[events]]
+name = "memory.degraded"
+payload = "MemoryDegraded"
+ignorable = true
+
+[[types]]
+name = "MemoryTurnSummarized"
+kind = "struct"
+doc = "One turn's summary exists, and points at the interval it covers. Written at the turn's end by the same model that answered (ADR-0024)."
+fields = [
+  { name = "turn", type = "u64" },
+  { name = "title", type = "string" },
+  { name = "seq_from", type = "u64" },
+  { name = "seq_to", type = "u64" },
+  { name = "tokens", type = "u64" },
+  { name = "degraded", type = "bool", doc = "true when the model wrote nothing usable and a program-shaped skeleton stood in" },
+]
+
+[[types]]
+name = "MemoryRestructured"
+kind = "struct"
+doc = "The context was driven back under its target, and by which rungs — so a sudden shrink is explainable afterwards."
+fields = [
+  { name = "from_percent", type = "u64", doc = "how full the window was when the ladder started" },
+  { name = "to_percent", type = "u64", doc = "how full it is now" },
+  { name = "rungs", type = "string", doc = "comma-separated rungs that did work, e.g. \"clear,lift\"" },
+  { name = "lifted", type = "u64", doc = "turns replaced by the summary line they already wrote" },
+  { name = "merged", type = "u64" },
+  { name = "forgotten", type = "u64" },
+  { name = "exhausted", type = "bool", doc = "true when the ladder ran out before reaching the target" },
+]
+
+[[types]]
+name = "MemoryForgotten"
+kind = "struct"
+doc = "A summary segment left the context. The log keeps every original, so this records a presentation decision, not a deletion."
+fields = [
+  { name = "summary_id", type = "string" },
+  { name = "seq_from", type = "u64" },
+  { name = "seq_to", type = "u64" },
+  { name = "tokens", type = "u64" },
+]
+
+[[types]]
+name = "MemoryRecalled"
+kind = "struct"
+doc = "A segment of memory was used. Heat orders which segment is forgotten first; it never moves a line."
+fields = [
+  { name = "summary_id", type = "string" },
+  { name = "heat", type = "u64" },
+  { name = "tokens", type = "u64", doc = "size of the answer appended to the context" },
+]
+
+[[types]]
+name = "MemoryDegraded"
+kind = "struct"
+doc = "Memory is thinner than it should be, and why — never silent."
+fields = [
+  { name = "reason", type = "string" },
+]
+
 [[types]]
 name = "SkillsLoaded"
 kind = "struct"

@@ -68,6 +68,7 @@ mod model;
 mod nudge;
 mod recall;
 mod session;
+mod summary;
 mod task_card;
 #[cfg(test)]
 mod tests;
@@ -655,6 +656,11 @@ pub struct Kernel {
     /// Why this turn's summary is thinner than it should be — the model wrote nothing
     /// readable, or wrote at all when it should not have. Reported, never fatal.
     memory_degraded: Option<String>,
+    /// What this turn has done so far, counted from its own tool calls, and the interval
+    /// it covers. Filled by `note_tool_call`, consumed once by `finish_turn_memory`.
+    turn_facts: summary::TurnFacts,
+    /// Which turn of the session this is, counting user messages from 1.
+    turn_number: u64,
 }
 impl Kernel {
     /// Purpose: Fire the hooks registered for an event, record every answer, and report the aggregate verdict.
@@ -741,6 +747,9 @@ impl Kernel {
         self.messages.push(ChatMessage::User {
             text: text.to_string(),
         });
+        // The turn's interval starts here, so a lift can cite exactly what it replaces.
+        self.turn_number += 1;
+        self.turn_facts.begin(self.turn_number, seq);
         let entry = self
             .ledger
             .add(Category::History, "user", text, Lifetime::Session, false);

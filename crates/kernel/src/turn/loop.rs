@@ -410,6 +410,17 @@ impl Kernel {
         if let Some(engine) = self.context_engine.as_ref() {
             engine.set_foreground_busy(false);
         }
+        // Every way a turn can end leaves one summary: answered, interrupted, or failed.
+        // What the turn did is worth keeping even when it did not finish, and the row is
+        // where a later lift finds it. A turn that stops for an approval is the one
+        // exception: it has not ended, so it has no account of itself yet.
+        let pending = self.pending.as_ref().is_some();
+        if !pending {
+            let seq_to = self.log.last_seq();
+            if let Err(e) = self.finish_turn_memory(seq_to) {
+                self.memory_degraded = Some(format!("轮摘要未能写入日志：{e}"));
+            }
+        }
         result
     }
 
@@ -941,6 +952,9 @@ impl Kernel {
             tool: tool.to_string(),
             args: args.to_string(),
         });
+        // The same call is also evidence for this turn's summary: the files it touched
+        // and the commands it ran are counted here rather than recalled later (ADR-0024).
+        self.turn_facts.note(tool, args);
     }
 
     /// Purpose: Remember a throwaway script written this turn, because a new path defeats

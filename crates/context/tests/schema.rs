@@ -178,6 +178,14 @@ fn turn_summaries_round_trip_and_count_heat() {
     assert_eq!(hits.len(), 2, "与区间相交的两条都要回来");
     assert_eq!(hits[0].0.turn, 1);
     assert_eq!(hits[0].1, 0, "新写入的 heat 是 0");
+    assert_eq!(hits[0].0.body, "did: 改 merge.rs", "正文不含程序算的字段");
+    assert_eq!(hits[0].0.files, vec!["src/merge.rs".to_string()]);
+    assert_eq!(hits[0].0.commands, vec!["cargo test".to_string()]);
+    assert_eq!(
+        hits[0].0.tests,
+        vec!["cargo test -p loong-config".to_string()]
+    );
+    assert_eq!(hits[0].0.clues, vec!["层叠".to_string()]);
     assert_eq!(store.heat_in(10, 20).unwrap(), 0);
 
     let id = hits[0].0.id();

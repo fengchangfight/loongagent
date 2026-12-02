@@ -6919,7 +6919,6 @@ fn the_user_never_sees_the_memory_block() {
         assistant.iter().all(|text| !text.contains("<memory>")),
         "日志里不该出现摘要块：{assistant:?}"
     );
-    assert_eq!(k.take_turn_memory().map(|m| m.title), Some("修层叠".into()));
 }
 
 /// Purpose: 带工具调用的那一步里写的块被丢弃，不产生轮摘要。
@@ -6951,5 +6950,120 @@ fn a_memory_block_inside_a_tool_step_is_dropped() {
                 .unwrap_or_default()
                 .contains("<memory>")),
         "被丢弃的块也不该进日志"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 轮末落 L1：一轮一行，事实由事件算、结论由模型写（ADR-0024）
+// ---------------------------------------------------------------------------
+
+/// Purpose: 一轮结束时，摘要以 level=1 落库，区间覆盖这一轮的事件，事实来自事件。
+#[test]
+fn a_turn_ends_with_one_summary_row() {
+    let t = Temp::new();
+    std::fs::write(t.dir.join("a.txt"), "x").unwrap();
+    let model = ScriptedModel::new(vec![
+        response(vec![call("c1", "read_file", json!({"path": "a.txt"}))], None),
+        response(
+            vec![],
+            Some("读完了。\n<memory>\ntitle: 看 a.txt\ndid: 读了 a.txt\nconclusion: 内容是一行 x\n</memory>"),
+        ),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("看看 a.txt").unwrap();
+
+    let engine = k.context_engine.as_ref().expect("引擎开着");
+    let row = engine.turn_summary_of(1).expect("第一轮应当有一行摘要");
+    assert_eq!(row.title, "看 a.txt");
+    assert!(
+        row.body.contains("conclusion: 内容是一行 x"),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.files.iter().any(|f| f.ends_with("a.txt")),
+        "文件由事件算出来：{:?}",
+        row.files
+    );
+    assert!(!row.degraded, "模型写了摘要就不该标降级");
+}
+
+/// Purpose: 事件里有 `memory.turn_summarized`，可审计。
+#[test]
+fn the_turn_summary_is_announced_in_the_log() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![response(
+        vec![],
+        Some("完成。\n<memory>\ntitle: 打了招呼\n</memory>"),
+    )]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("你好").unwrap();
+
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    let announced = events
+        .iter()
+        .find(|e| e.kind == ev::MEMORY_TURN_SUMMARIZED)
+        .expect("应当发 memory.turn_summarized");
+    assert_eq!(announced.data["title"], "打了招呼");
+}
+
+/// Purpose: 模型没写摘要时用事件骨架兜底，标记降级，轮次照常成功。
+#[test]
+fn a_turn_without_a_memory_block_still_gets_a_skeleton_row() {
+    let t = Temp::new();
+    std::fs::write(t.dir.join("b.txt"), "y").unwrap();
+    let model = ScriptedModel::new(vec![
+        response(
+            vec![call("c1", "read_file", json!({"path": "b.txt"}))],
+            None,
+        ),
+        response(vec![], Some("读完了，但我没写摘要")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    let out = k.submit("看看 b.txt").unwrap();
+    assert_eq!(out.final_text.as_deref(), Some("读完了，但我没写摘要"));
+
+    let engine = k.context_engine.as_ref().unwrap();
+    let row = engine.turn_summary_of(1).expect("兜底也要有一行");
+    assert!(row.degraded, "没写摘要就是降级");
+    assert!(row.files.iter().any(|f| f.ends_with("b.txt")), "事实仍在");
+    assert!(
+        !row.body.contains("conclusion"),
+        "骨架不编造结论：{}",
+        row.body
+    );
+}
+
+/// Purpose: 引擎关着时不写任何摘要行，也不发事件 —— 这是企业策略位的作用。
+#[test]
+fn no_engine_means_no_turn_summary() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![response(
+        vec![],
+        Some("好。\n<memory>\ntitle: 不该存\n</memory>"),
+    )]);
+    let mut k = Kernel::create(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    let out = k.submit("你好").unwrap();
+
+    assert_eq!(out.final_text.as_deref(), Some("好。"), "块照样剥掉");
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    assert!(
+        !events.iter().any(|e| e.kind == ev::MEMORY_TURN_SUMMARIZED),
+        "引擎关着就不发摘要事件"
     );
 }

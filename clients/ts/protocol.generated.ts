@@ -367,6 +367,54 @@ export interface PermissionsRelaxed {
   mode?: string;
 }
 
+/** One turn's summary exists, and points at the interval it covers. Written at the turn's end by the same model that answered (ADR-0024). */
+export interface MemoryTurnSummarized {
+  turn: number;
+  title: string;
+  seq_from: number;
+  seq_to: number;
+  tokens: number;
+  /** true when the model wrote nothing usable and a program-shaped skeleton stood in */
+  degraded: boolean;
+}
+
+/** The context was driven back under its target, and by which rungs — so a sudden shrink is explainable afterwards. */
+export interface MemoryRestructured {
+  /** how full the window was when the ladder started */
+  from_percent: number;
+  /** how full it is now */
+  to_percent: number;
+  /** comma-separated rungs that did work, e.g. "clear,lift" */
+  rungs: string;
+  /** turns replaced by the summary line they already wrote */
+  lifted: number;
+  merged: number;
+  forgotten: number;
+  /** true when the ladder ran out before reaching the target */
+  exhausted: boolean;
+}
+
+/** A summary segment left the context. The log keeps every original, so this records a presentation decision, not a deletion. */
+export interface MemoryForgotten {
+  summary_id: string;
+  seq_from: number;
+  seq_to: number;
+  tokens: number;
+}
+
+/** A segment of memory was used. Heat orders which segment is forgotten first; it never moves a line. */
+export interface MemoryRecalled {
+  summary_id: string;
+  heat: number;
+  /** size of the answer appended to the context */
+  tokens: number;
+}
+
+/** Memory is thinner than it should be, and why — never silent. */
+export interface MemoryDegraded {
+  reason: string;
+}
+
 /** What the workspace offered as skills/commands (T-18). Names and descriptions enter context; bodies do not. */
 export interface SkillsLoaded {
   count: number;
@@ -453,6 +501,11 @@ export const EVENTS = {
   costRecorded: "cost.recorded",
   compactionApplied: "compaction.applied",
   contextDegraded: "context.degraded",
+  memoryTurnSummarized: "memory.turn_summarized",
+  memoryRestructured: "memory.restructured",
+  memoryForgotten: "memory.forgotten",
+  memoryRecalled: "memory.recalled",
+  memoryDegraded: "memory.degraded",
   hookFired: "hook.fired",
   controlSynced: "control.synced",
   profileSelected: "profile.selected",
@@ -470,5 +523,7 @@ export type EventKind = (typeof EVENTS)[keyof typeof EVENTS];
 
 /** Event kinds a reader may skip when it does not understand them. */
 export const IGNORABLE_EVENTS: readonly EventKind[] = [
-  "context.degraded"
+  "context.degraded",
+  "memory.recalled",
+  "memory.degraded"
 ] as const;

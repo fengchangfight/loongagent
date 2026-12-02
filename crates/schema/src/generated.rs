@@ -447,6 +447,59 @@ pub struct PermissionsRelaxed {
     pub mode: Option<String>,
 }
 
+/// One turn's summary exists, and points at the interval it covers. Written at the turn's end by the same model that answered (ADR-0024).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryTurnSummarized {
+    pub turn: u64,
+    pub title: String,
+    pub seq_from: u64,
+    pub seq_to: u64,
+    pub tokens: u64,
+    /// true when the model wrote nothing usable and a program-shaped skeleton stood in
+    pub degraded: bool,
+}
+
+/// The context was driven back under its target, and by which rungs — so a sudden shrink is explainable afterwards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRestructured {
+    /// how full the window was when the ladder started
+    pub from_percent: u64,
+    /// how full it is now
+    pub to_percent: u64,
+    /// comma-separated rungs that did work, e.g. "clear,lift"
+    pub rungs: String,
+    /// turns replaced by the summary line they already wrote
+    pub lifted: u64,
+    pub merged: u64,
+    pub forgotten: u64,
+    /// true when the ladder ran out before reaching the target
+    pub exhausted: bool,
+}
+
+/// A summary segment left the context. The log keeps every original, so this records a presentation decision, not a deletion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryForgotten {
+    pub summary_id: String,
+    pub seq_from: u64,
+    pub seq_to: u64,
+    pub tokens: u64,
+}
+
+/// A segment of memory was used. Heat orders which segment is forgotten first; it never moves a line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecalled {
+    pub summary_id: String,
+    pub heat: u64,
+    /// size of the answer appended to the context
+    pub tokens: u64,
+}
+
+/// Memory is thinner than it should be, and why — never silent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryDegraded {
+    pub reason: String,
+}
+
 /// What the workspace offered as skills/commands (T-18). Names and descriptions enter context; bodies do not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillsLoaded {
@@ -552,6 +605,11 @@ pub mod event {
     pub const COST_RECORDED: &str = "cost.recorded";
     pub const COMPACTION_APPLIED: &str = "compaction.applied";
     pub const CONTEXT_DEGRADED: &str = "context.degraded";
+    pub const MEMORY_TURN_SUMMARIZED: &str = "memory.turn_summarized";
+    pub const MEMORY_RESTRUCTURED: &str = "memory.restructured";
+    pub const MEMORY_FORGOTTEN: &str = "memory.forgotten";
+    pub const MEMORY_RECALLED: &str = "memory.recalled";
+    pub const MEMORY_DEGRADED: &str = "memory.degraded";
     pub const HOOK_FIRED: &str = "hook.fired";
     pub const CONTROL_SYNCED: &str = "control.synced";
     pub const PROFILE_SELECTED: &str = "profile.selected";
@@ -584,6 +642,11 @@ pub const EVENT_KINDS: &[(&str, bool)] = &[
     ("cost.recorded", false),
     ("compaction.applied", false),
     ("context.degraded", true),
+    ("memory.turn_summarized", false),
+    ("memory.restructured", false),
+    ("memory.forgotten", false),
+    ("memory.recalled", true),
+    ("memory.degraded", true),
     ("hook.fired", false),
     ("control.synced", false),
     ("profile.selected", false),

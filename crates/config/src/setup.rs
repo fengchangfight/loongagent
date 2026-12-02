@@ -16,7 +16,7 @@
 
 use serde_json::Value;
 
-/// What the "add a model" panel needs: what is configured now, what a provider asks
+/// Purpose: What the "add a model" panel needs: what is configured now, what a provider asks
 /// for, what it offers, and the one act of adopting a selection.
 ///
 /// The panel is the `local add` wizard without a terminal (web-surface.md §6). The

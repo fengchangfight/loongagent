@@ -565,6 +565,7 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
         let index = state.index.lock().expect("index");
         let stats = index.stats();
         let c = index.completeness(&state.root).unwrap_or_default();
+        let last_updated = index.last_updated();
         drop(index);
         let models = state.models.lock().expect("models");
         serde_json::json!({
@@ -591,6 +592,9 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
             // Whether a password is configured: the page only offers "log out"
             // where logging out means something (spec §8.1).
             "guarded": state.auth.is_some(),
+            // When any file was last indexed: watcher events and scans both
+            // update `documents.indexed_at`, so this catches either.
+            "last_updated": last_updated,
         })
     })
     .await;

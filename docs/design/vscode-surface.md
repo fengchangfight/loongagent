@@ -178,7 +178,19 @@ Locate.
 - Approval answers are keyed by tab and request id; an answer to a request this host is not
   listening for retires the card and says so, rather than being dropped in silence.
 
-## 7. Limits
+## 7. Packaging
+
+The installable artifact is built from `clients/vscode` with `npm run package:vsix`: the script
+compiles first (`npm run compile`), then runs `@vscode/vsce package` and writes
+`loongagent-vscode-<version>.vsix` into that directory, the version taken from `package.json`
+and git-ignored. `.vscodeignore` narrows the payload to the esbuild bundles under `dist/`, the
+stylesheet and the icons — sources, tests and `node_modules` stay out. The `.vsix` is the
+extension only; the `loongagent` binary is never bundled, so §5's resolution order applies
+after install. The full command sequence is in
+[`clients/vscode/README.md`](../../clients/vscode/README.md) and
+[`DEVELOPMENT.md`](../../DEVELOPMENT.md) §The VS Code panel.
+
+## 8. Limits
 
 - No per-hunk accept/reject and no diff for shell writes.
 - No syntax highlighting, images or URL context.

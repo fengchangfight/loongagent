@@ -669,6 +669,79 @@ fn sessions_create_and_list() {
     assert!(body.contains("\"id\""), "{body}");
 }
 
+/// Purpose: `/api/sessions?q=` narrows the list by transcript and says why a row matched.
+///
+/// The filter must find a word that only the *answer* contains — a title-only
+/// match would miss it, which is the whole point of filtering by content — and
+/// an unfiltered request must stay exactly as it was, snippet and all absent.
+#[test]
+fn session_search_narrows_the_list_and_says_why() {
+    let root = seeded_root();
+    let dir = root.join(".loongagent-kb/sessions");
+    fs::create_dir_all(&dir).expect("sessions dir");
+    fs::write(
+        dir.join("a.jsonl"),
+        "{\"role\":\"user\",\"content\":\"question about rust\",\"ts\":100}\n\
+         {\"role\":\"assistant\",\"content\":\"Rust frees memory without a garbage collector\",\
+         \"sources\":[],\"retrieved\":[],\"rewritten\":null,\"ts\":101}\n",
+    )
+    .expect("write a");
+    fs::write(
+        dir.join("b.jsonl"),
+        "{\"role\":\"user\",\"content\":\"python question\",\"ts\":200}\n",
+    )
+    .expect("write b");
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+
+    let (status, body) = http_get(port, "/api/sessions");
+    assert_eq!(status, 200, "{body}");
+    let all: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(all.as_array().expect("array").len(), 2, "{body}");
+    assert!(
+        !body.contains("snippet"),
+        "an unfiltered list is byte-for-byte what it was: {body}"
+    );
+
+    let (status, body) = http_get(port, "/api/sessions?q=garbage");
+    assert_eq!(status, 200, "{body}");
+    let hits: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let hits = hits.as_array().expect("array");
+    assert_eq!(hits.len(), 1, "only the session that says it: {body}");
+    assert_eq!(hits[0]["id"].as_str(), Some("a"), "{body}");
+    let snippet = hits[0]["snippet"].as_str().expect("a snippet says why");
+    assert!(snippet.starts_with("A: "), "the answer matched: {snippet}");
+    assert!(snippet.contains("garbage"), "{snippet}");
+
+    let (status, body) = http_get(port, "/api/sessions?q=nothing-matches-this");
+    assert_eq!(status, 200, "{body}");
+    let none: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        none.as_array().expect("array").is_empty(),
+        "no false positives: {body}"
+    );
+}
+
+/// Purpose: The sidebar ships the filter box and asks the list endpoint with its text.
+#[test]
+fn page_has_a_session_filter_box() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (_status, body) = http_get(port, "/");
+    assert!(
+        body.contains("id=\"sess-q\""),
+        "the filter box sits above the list"
+    );
+    assert!(body.contains("filter by content"), "and says what it does");
+    assert!(
+        body.contains("?q="),
+        "typing asks the endpoint for a filter"
+    );
+    assert!(
+        body.contains("snippet"),
+        "a hit shows the line that matched"
+    );
+}
+
 /// Purpose: `/api/chunk/{id}` returns the chunk's source location and text.
 #[test]
 fn chunk_endpoint_returns_source() {

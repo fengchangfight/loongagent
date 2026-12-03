@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -871,11 +871,40 @@ async fn model_add(
     }))
 }
 
-/// Purpose: The session list for the sidebar.
-/// Contract: `GET /api/sessions`.
-async fn list_sessions(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let sessions = state.sessions.list().unwrap_or_default();
-    Json(serde_json::json!(sessions))
+/// Purpose: The session list for the sidebar, narrowed by `?q=` when the filter box has text.
+///
+/// A filter is a narrowing of the same resource, so it is a parameter on this
+/// endpoint rather than a second one; an absent or blank `q` is the plain list.
+///
+/// # Contract
+/// - **Serves:** `GET /api/sessions[?q=…]`, the sidebar's list and its filter.
+/// - **Design:** `docs/superpowers/specs/2026-12-03-kb-session-search-design.md`.
+/// - **Up:** the page's `loadSessions`.
+/// - **Down:** `SessionStore::{list, search}`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn list_sessions(
+    State(state): State<AppState>,
+    Query(filter): Query<SessionFilter>,
+) -> Json<serde_json::Value> {
+    let sessions = match filter.q.as_deref().map(str::trim) {
+        Some(q) if !q.is_empty() => state.sessions.search(q),
+        _ => state.sessions.list(),
+    };
+    Json(serde_json::json!(sessions.unwrap_or_default()))
+}
+
+/// Purpose: The session list's query string: the sidebar's keyword filter.
+///
+/// # Contract
+/// - **Serves:** `list_sessions`.
+/// - **Design:** `docs/superpowers/specs/2026-12-03-kb-session-search-design.md`.
+/// - **Up:** `list_sessions`.
+/// - **Down:** serde.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+#[derive(Deserialize)]
+struct SessionFilter {
+    /// What the filter box holds; absent means "do not filter".
+    q: Option<String>,
 }
 
 /// Purpose: Create a session and return its meta.

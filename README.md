@@ -237,8 +237,8 @@ skills/commands、**插件**、七个内置工具加一个 `recall`、四个界�
 `recall`/`expand`、F2 可见性；`[context_engine] enabled = false` 是唯一开关）和**控制面**
 （签名 pack 由固定公钥验签后才进 control 层（高于 org），`loongagent-control` 二进制与 runbook 都在；身份/SSO、
 审计、密钥轮换还没做完）。Linux 与 **Windows** 都能构建运行，命令面一致。
-测试 2408 个通过、18 个忽略。
-<!-- test-counts: 2408 passed, 18 ignored -->
+测试 2415 个通过、18 个忽略。
+<!-- test-counts: 2415 passed, 18 ignored -->
 
 **没做完，也不假装**：subagents、插件的索引/搜索与逐插件开关（现在用 `disable_skills`）、
 第三方内容的签名与信任分级（[ADR-0018](docs/decisions/0018-plugin-install-and-bootstrap.md)

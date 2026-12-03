@@ -918,6 +918,22 @@ impl Index {
         IndexStats { files, chunks }
     }
 
+    /// Purpose: When any file was last indexed, for the page's status line.
+    ///
+    /// # Contract
+    /// - **Serves:** `GET /api/status`, so the page can say "last updated 3 min ago".
+    /// - **Design:** `docs/superpowers/specs/2026-11-28-knowledge-base-design.md` §8.
+    /// - **Up:** `crate::web::status`.
+    /// - **Down:** rusqlite query on `documents`.
+    /// - **Verify:** `cargo test -p loong-kb index`.
+    pub fn last_updated(&self) -> Option<i64> {
+        self.conn
+            .query_row("SELECT MAX(indexed_at) FROM documents", [], |row| {
+                row.get(0)
+            })
+            .ok()
+    }
+
     /// Purpose: One document's chunks with their line spans, for consistency checks.
     ///
     /// # Contract

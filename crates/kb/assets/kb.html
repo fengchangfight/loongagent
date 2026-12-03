@@ -240,6 +240,17 @@ function renderStatus(s) {
   label.title = "how much of the directory's markdown is reflected in the index";
   el.appendChild(label);
   el.appendChild(document.createTextNode(`${s.in_sync}/${s.on_disk} files · ${s.chunks} chunks`));
+  if (s.last_updated) {
+    const d = new Date(s.last_updated * 1000);
+    const now = new Date();
+    const diff = Math.floor((now - d) / 1000);
+    let ago = "";
+    if (diff < 60) ago = diff + "s ago";
+    else if (diff < 3600) ago = Math.floor(diff / 60) + "m ago";
+    else if (diff < 86400) ago = Math.floor(diff / 3600) + "h ago";
+    else ago = Math.floor(diff / 86400) + "d ago";
+    el.appendChild(document.createTextNode(" · updated " + ago));
+  }
   const problems = [];
   if (s.pending) problems.push(`${s.pending} pending`);
   if (s.skipped) problems.push(`${s.skipped} skipped`);

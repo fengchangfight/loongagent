@@ -15,13 +15,13 @@ npm run package:vsix
 ```
 
 `package:vsix` 会先跑 `npm run compile`（esbuild 打包 + `tsc --noEmit` 类型检查），再用
-`@vscode/vsce package` 生成 `loongagent-vscode-0.1.0.vsix`；文件名里的版本号取自
+`@vscode/vsce package` 生成 `loongagent-vscode-<version>.vsix`；文件名里的版本号取自
 `package.json`。产物就在 `clients/vscode/` 目录下。
 
 然后安装：
 
 ```bash
-code --install-extension loongagent-vscode-0.1.0.vsix
+code --install-extension loongagent-vscode-<version>.vsix
 ```
 
 VSIX 只包含扩展；先按下面说明安装 `loongagent` binary，扩展才能在启动时找到它。

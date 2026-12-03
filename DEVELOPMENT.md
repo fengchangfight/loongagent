@@ -159,7 +159,16 @@ npm test                   # node --test over the pure modules
 code --extensionDevelopmentPath="$PWD" --new-window /tmp/loong-vscode-scratch
 ```
 
-The binary is not bundled. Set `loongagent.path` (machine scope) to the installed binary, or
+To build the installable `.vsix`:
+
+```bash
+npm run package:vsix       # compile, then vsce package → loongagent-vscode-<version>.vsix
+code --install-extension loongagent-vscode-<version>.vsix
+```
+
+The version in the file name comes from `clients/vscode/package.json`; the artifact lands in
+`clients/vscode/` (and is git-ignored). The binary is not bundled. Set `loongagent.path`
+(machine scope) to the installed binary, or
 run **loongagent: Locate the binary**. Review-before-write needs
 `[permissions] write_workspace = "ask"`; the extension never changes policy.
 

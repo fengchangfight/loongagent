@@ -78,6 +78,96 @@
   .actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
   .actions button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   #main { flex:1; display:flex; min-height:0; }
+  /* --- Note tree (docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md) ---
+     Left of the session list; one button in the header hides it, so a narrow
+     window can give the width back to the chat. */
+  #tree { width:250px; flex:none; border-right:1px solid var(--line); display:flex;
+          flex-direction:column; min-height:0; background:var(--panel); }
+  body.tree-hidden #tree { display:none; }
+  #tree-tools { display:flex; flex-wrap:wrap; gap:4px; padding:6px 8px; border-bottom:1px solid var(--line); }
+  #tree-tools button { background:var(--bg); color:var(--dim); border:1px solid var(--line);
+                       border-radius:5px; padding:2px 6px; font:inherit; font-size:11px; cursor:pointer; }
+  #tree-tools button:hover { color:var(--text); border-color:var(--accent); }
+  #tree-filter { width:100%; box-sizing:border-box; background:var(--bg); border:1px solid var(--line);
+                 color:var(--text); border-radius:6px; padding:5px 8px; font-size:12px; }
+  #tree-hits { border-bottom:1px solid var(--line); max-height:38%; overflow-y:auto; font-size:12px; }
+  #tree-hits:empty { display:none; }
+  #tree-hits .hit { padding:4px 8px; cursor:pointer; border-bottom:1px solid var(--line); }
+  #tree-hits .hit:hover { background:var(--bg); }
+  #tree-hits .hit .p { color:var(--accent); font-size:11px; word-break:break-all; }
+  #tree-hits .hit .s { color:var(--dim); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #tree-hits .none { padding:6px 8px; color:var(--dim); }
+  #tree-body { flex:1; overflow:auto; padding:4px 4px 20px; font-size:12.5px; }
+  #tree-body .empty { color:var(--dim); padding:8px; }
+  .node .row { display:flex; align-items:center; gap:3px; padding:2px 4px; border-radius:5px; cursor:pointer; }
+  .node .row:hover { background:var(--bg); }
+  .node .row.active { background:var(--bg); outline:1px solid var(--accent); }
+  .node .row.drop { outline:1px dashed var(--accent); }
+  .node .tw { width:10px; flex:none; color:var(--dim); font-size:9px; }
+  .node .ico { flex:none; }
+  .node .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .node .ops { display:none; flex:none; gap:1px; }
+  .node .row:hover .ops { display:flex; }
+  .node .ops button { background:none; border:0; color:var(--dim); font:inherit; font-size:11px;
+                      padding:0 1px; cursor:pointer; line-height:1.4; }
+  .node .ops button:hover { color:var(--text); }
+  .node .ops button[data-op="delete"]:hover { color:#ff6b6b; }
+  .node .children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
+  .node.collapsed > .children { display:none; }
+  /* --- Note panel: a pop-up over the chat, never a navigation, so a running
+         answer keeps streaming behind it. Docked it is one bar at the bottom.
+         The panel is LIGHT on purpose: the editor is Toast UI, whose text
+         colours (#222/#333) and surfaces (#fff/#f7f9fc) assume a white page.
+         Painting our dark theme under it made 源码/富文本/预览 differ from each
+         other, so the whole panel — chrome included — is white. */
+  #note-panel { position:fixed; top:0; bottom:0; right:0; left:480px; z-index:40; display:none;
+                flex-direction:column; background:#fff; color:#222;
+                box-shadow:-14px 0 34px rgba(0,0,0,.5); }
+  #note-panel.open { display:flex; }
+  body.tree-hidden #note-panel { left:230px; }
+  #note-head { display:flex; align-items:center; gap:8px; padding:6px 10px;
+               border-bottom:1px solid #e4e6eb; background:#fff; }
+  #note-path { font-size:12px; color:#555; overflow:hidden; text-overflow:ellipsis;
+               white-space:nowrap; flex:1; min-width:0; font-family:ui-monospace,Menlo,monospace; }
+  #note-state { font-size:11px; color:#6b7280; white-space:nowrap; }
+  #note-state.dirty { color:#b45309; }
+  #note-state.saved { color:#15803d; }
+  #note-head .modes { display:flex; gap:2px; }
+  #note-head .modes button, #note-head button { background:#fff; color:#555;
+      border:1px solid #d9dce3; border-radius:5px; padding:3px 8px; font:inherit;
+      font-size:11px; cursor:pointer; }
+  #note-head .modes button.on { color:#111; border-color:var(--accent); background:#eef4ff; }
+  #note-head .modes button:hover, #note-head button:hover { color:#111; border-color:#b9c0cc; }
+  #note-conflict { display:none; gap:10px; align-items:center; padding:6px 10px; font-size:12px;
+                   background:#fff8e6; border-bottom:1px solid #f0d9a8; color:#8a5b00; }
+  #note-conflict.show { display:flex; }
+  #note-conflict button { background:#fff; color:#222; border:1px solid #d9dce3;
+                          border-radius:5px; padding:2px 8px; font:inherit; font-size:11px; cursor:pointer; }
+  #note-body { flex:1; min-height:0; overflow:hidden; background:#fff; color:#222; }
+  #note-body .toastui-editor-defaultUI { border:0; height:100%; background:#fff; }
+  /* The three modes share one surface: whatever element each mode renders into,
+     it is white with dark text, so switching mode cannot change the palette. */
+  #note-body .toastui-editor-main,
+  #note-body .toastui-editor-toolbar,
+  #note-body .toastui-editor-md-container,
+  #note-body .toastui-editor-md-container .toastui-editor,
+  #note-body .toastui-editor-ww-container,
+  #note-body .toastui-editor-contents,
+  #note-body .ProseMirror { background:#fff; color:#222; }
+  /* The viewer (预览) renders straight into #note-body with no padding of its
+     own, so it gets the padding and the scrolling here. */
+  #note-panel[data-mode="preview"] #note-body { overflow:auto; padding:16px 25px; }
+  #note-dockbar { position:fixed; left:480px; right:0; bottom:0; z-index:40; display:none;
+                  align-items:center; gap:8px; padding:6px 12px; font-size:12px;
+                  background:#fff; color:#555; border-top:1px solid #e4e6eb; cursor:pointer; }
+  #note-dockbar.show { display:flex; }
+  body.tree-hidden #note-dockbar { left:230px; }
+  #note-dockbar .p { color:#0b5cd5; font-family:ui-monospace,Menlo,monospace;
+                     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #note-dockbar .s { color:#6b7280; margin-left:auto; white-space:nowrap; }
+  @media (max-width: 900px) {
+    #note-panel, #note-dockbar { left:0; }
+  }
   #sidebar { width:230px; border-right:1px solid var(--line); overflow-y:auto; padding:8px; }
   /* The filter sits above the rows: it is the one thing in this column that must
      not move when the list under it is redrawn. */
@@ -142,6 +232,7 @@
       <span id="root" title=""></span>
       <span id="status">…</span>
       <button id="new">+ New session</button>
+      <button id="tree-toggle" title="显示/隐藏文件树">📁</button>
       <button id="logout" style="display:none" title="forget this browser's login">Log out</button>
     </div>
     <div id="models"></div>
@@ -187,6 +278,19 @@
     </form>
   </dialog>
   <div id="main">
+    <div id="tree">
+      <div id="tree-tools">
+        <button id="tree-new-note" title="在根目录新建笔记">+📄</button>
+        <button id="tree-new-dir" title="在根目录新建目录">+📁</button>
+        <button id="tree-expand" title="全部展开">⊞</button>
+        <button id="tree-collapse" title="全部收起">⊟</button>
+        <button id="tree-zip" title="打包下载整个知识库 (ZIP)">⬇ ZIP</button>
+        <input id="tree-filter" type="search" autocomplete="off" spellcheck="false"
+               placeholder="过滤文件名…提问回车搜索内容" aria-label="filter notes by name, Enter searches content">
+      </div>
+      <div id="tree-hits"></div>
+      <div id="tree-body"></div>
+    </div>
     <div id="sidebar">
       <input id="sess-q" type="search" autocomplete="off" spellcheck="false"
              placeholder="filter by content…" aria-label="filter sessions by chat content">
@@ -201,6 +305,30 @@
     </div>
     <div id="preview"></div>
   </div>
+  <div id="note-panel" aria-label="note editor">
+    <div id="note-head">
+      <button id="note-dock" title="缩回（Esc）：先存盘，再让出对话区">▾</button>
+      <span id="note-path"></span>
+      <span id="note-state"></span>
+      <span class="modes">
+        <button data-mode="source" title="Markdown 源码">源码</button>
+        <button data-mode="wysiwyg" title="所见即所得">富文本</button>
+        <button data-mode="preview" title="只看渲染结果">预览</button>
+      </span>
+      <button id="note-close" title="关闭（会先存盘）">×</button>
+    </div>
+    <div id="note-conflict">
+      <span>磁盘上的内容已经被别处改过了。</span>
+      <button id="note-reload">重新载入（丢弃我的）</button>
+      <button id="note-overwrite">覆盖（用我的）</button>
+    </div>
+    <div id="note-body"></div>
+  </div>
+  <div id="note-dockbar" title="点一下回到编辑">
+    <span class="p"></span><span class="s"></span>
+  </div>
+  <link rel="stylesheet" href="/vendor/toastui-editor.min.css">
+  <script src="/vendor/toastui-editor-all.min.js"></script>
 <script>
 const $ = (s) => document.querySelector(s);
 let sessionId = null, evtSource = null, current = null;
@@ -1052,7 +1180,13 @@ $("#logout").onclick = async () => {
 document.addEventListener("keydown", (e) => {
   // Esc shuts the right column, so leaving a panel never needs the mouse. While
   // the model dialog is up Esc belongs to the dialog, which closes itself.
-  if (e.key === "Escape" && !$("#model-dialog").open) { closePanel(); return; }
+  if (e.key === "Escape" && !$("#model-dialog").open) {
+    // The note panel is the innermost thing Esc should shrink: dock it, then
+    // the next Esc closes the citation preview as it always did.
+    if ($("#note-panel").classList.contains("open")) { dockNote(); return; }
+    closePanel();
+    return;
+  }
   if (!e.altKey) return;
   if (e.key === "n" || e.key === "ArrowDown") { e.preventDefault(); cycleModel(1); return; }
   if (e.key === "p" || e.key === "ArrowUp") { e.preventDefault(); cycleModel(-1); return; }
@@ -1061,6 +1195,552 @@ document.addEventListener("keydown", (e) => {
     if (m) { e.preventDefault(); selectModel(m.name); }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Note tree and note panel
+// (docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md)
+// The tree is data from /api/notes; the panel writes markdown through
+// /api/note. Neither reloads the page, so a streaming answer keeps going.
+// ---------------------------------------------------------------------------
+const TREE_HIDDEN_KEY = "kb.tree.hidden";
+const TREE_COLLAPSED_KEY = "kb.tree.collapsed";
+const NOTE_MODE_KEY = "kb.note.mode";
+const NOTE_MODES = ["source", "wysiwyg", "preview"];
+
+let treeNodes = [];                    // the last tree the server sent
+let treeCollapsed = new Set(JSON.parse(localStorage.getItem(TREE_COLLAPSED_KEY) || "[]"));
+let note = null;                       // {path, mtime, base, conflict?}
+let noteEditor = null;                 // Toast UI editor, or a viewer in preview mode
+let noteMode = NOTE_MODES.includes(localStorage.getItem(NOTE_MODE_KEY))
+  ? localStorage.getItem(NOTE_MODE_KEY) : "wysiwyg";
+let noteSaveTimer = null;
+let noteSaving = false;
+let searchSeq = 0;
+
+// --- tree -----------------------------------------------------------------
+
+async function loadTree() {
+  const r = await api("GET", "/api/notes");
+  if (r.error) {
+    $("#tree-body").innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "empty";
+    err.textContent = r.error;
+    $("#tree-body").append(err);
+    return;
+  }
+  treeNodes = r.tree || [];
+  renderTree();
+}
+
+function renderTree() {
+  const body = $("#tree-body");
+  body.innerHTML = "";
+  if (!treeNodes.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "这里还没有 .md 文件。用上面的 +📄 建一篇。";
+    body.append(empty);
+    return;
+  }
+  renderNodes(treeNodes, body);
+  applyTreeFilter();
+  markActiveRow();
+}
+
+function renderNodes(nodes, container) {
+  for (const node of nodes) {
+    const wrap = document.createElement("div");
+    wrap.className = "node" + (treeCollapsed.has(node.path) ? " collapsed" : "");
+    wrap.dataset.path = node.path;
+    wrap.dataset.kind = node.kind;
+
+    const row = document.createElement("div");
+    row.className = "row";
+    row.draggable = true;
+    row.title = node.path;
+
+    const tw = document.createElement("span");
+    tw.className = "tw";
+    tw.textContent = node.kind === "dir" ? (treeCollapsed.has(node.path) ? "▸" : "▾") : "";
+    const ico = document.createElement("span");
+    ico.className = "ico";
+    ico.textContent = node.kind === "dir" ? "📁" : "📄";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = node.name;
+
+    row.append(tw, ico, name, opsFor(node));
+    wrap.append(row);
+
+    if (node.kind === "dir") {
+      const kids = document.createElement("div");
+      kids.className = "children";
+      wrap.append(kids);
+      renderNodes(node.children || [], kids);
+    }
+    container.append(wrap);
+  }
+}
+
+function opsFor(node) {
+  const ops = document.createElement("span");
+  ops.className = "ops";
+  const buttons = [
+    ["up", "▲", "上移"], ["down", "▼", "下移"], ["dedent", "↩", "提到上一层"],
+    ["rename", "✏", "改名"],
+  ];
+  if (node.kind === "dir") {
+    buttons.push(["new-note", "+📄", "新建笔记"], ["new-dir", "+📁", "新建目录"],
+      ["zip", "⬇", "打包下载这个目录"]);
+  }
+  buttons.push(["delete", "×", "删除"]);
+  for (const [op, label, title] of buttons) {
+    const b = document.createElement("button");
+    b.dataset.op = op;
+    b.textContent = label;
+    b.title = title;
+    ops.append(b);
+  }
+  return ops;
+}
+
+function toggleCollapse(wrap, path) {
+  const collapsed = wrap.classList.toggle("collapsed");
+  const tw = wrap.querySelector(":scope > .row .tw");
+  if (tw) tw.textContent = collapsed ? "▸" : "▾";
+  if (collapsed) treeCollapsed.add(path); else treeCollapsed.delete(path);
+  localStorage.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...treeCollapsed]));
+}
+
+function markActiveRow() {
+  for (const row of document.querySelectorAll("#tree-body .row.active")) row.classList.remove("active");
+  if (!note) return;
+  const wrap = document.querySelector(`#tree-body .node[data-path="${cssEscape(note.path)}"]`);
+  if (wrap) wrap.querySelector(":scope > .row").classList.add("active");
+}
+
+function cssEscape(value) {
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+function setAllCollapsed(collapsed) {
+  for (const wrap of document.querySelectorAll("#tree-body .node")) {
+    wrap.classList.toggle("collapsed", collapsed);
+    const tw = wrap.querySelector(":scope > .row .tw");
+    if (tw) tw.textContent = collapsed ? "▸" : "▾";
+  }
+  if (collapsed) {
+    treeCollapsed = new Set([...document.querySelectorAll("#tree-body .node")].map((n) => n.dataset.path));
+  } else {
+    treeCollapsed = new Set();
+  }
+  localStorage.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...treeCollapsed]));
+}
+
+// The filter is client-side: typing narrows the tree by path, which is how a
+// note you can name is found. Enter asks the index; that is how a note you
+// cannot name is found.
+function applyTreeFilter() {
+  const q = ($("#tree-filter").value || "").trim().toLowerCase();
+  const nodes = [...document.querySelectorAll("#tree-body .node")];
+  if (!q) {
+    for (const n of nodes) n.style.display = "";
+    return;
+  }
+  for (const n of nodes) {
+    n.style.display = n.dataset.path.toLowerCase().includes(q) ? "" : "none";
+  }
+  for (const n of nodes) {
+    if (!n.dataset.path.toLowerCase().includes(q)) continue;
+    let parent = n.parentElement.closest(".node");
+    while (parent) {
+      parent.style.display = "";
+      parent.classList.remove("collapsed");
+      parent = parent.parentElement.closest(".node");
+    }
+  }
+}
+
+function renderHits(answer) {
+  const box = $("#tree-hits");
+  box.innerHTML = "";
+  if (answer.error) {
+    const err = document.createElement("div");
+    err.className = "none";
+    err.textContent = answer.error;
+    box.append(err);
+    return;
+  }
+  const hits = answer.hits || [];
+  if (!hits.length) {
+    const none = document.createElement("div");
+    none.className = "none";
+    none.textContent = "没有匹配的内容。";
+    box.append(none);
+    return;
+  }
+  for (const hit of hits) {
+    const row = document.createElement("div");
+    row.className = "hit";
+    const p = document.createElement("div");
+    p.className = "p";
+    p.textContent = hit.heading_path ? `${hit.path} › ${hit.heading_path}` : hit.path;
+    const s = document.createElement("div");
+    s.className = "s";
+    s.textContent = hit.snippet || "";
+    row.append(p, s);
+    row.onclick = () => openNote(hit.path, hit.line);
+    box.append(row);
+  }
+}
+
+async function runTreeSearch() {
+  const q = ($("#tree-filter").value || "").trim();
+  if (!q) { $("#tree-hits").innerHTML = ""; return; }
+  const seq = ++searchSeq;
+  const answer = await api("GET", "/api/search?q=" + encodeURIComponent(q));
+  if (seq !== searchSeq) return; // a later Enter wins; an old answer never overwrites it
+  renderHits(answer);
+}
+
+// Count the notes inside a directory, for the delete confirmation.
+function countNotes(path) {
+  const find = (nodes) => {
+    for (const n of nodes) {
+      if (n.path === path) return n;
+      if (n.kind === "dir") {
+        const hit = find(n.children || []);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const node = find(treeNodes);
+  if (!node) return 0;
+  const count = (n) => (n.kind === "note" ? 1 : (n.children || []).reduce((a, c) => a + count(c), 0));
+  return count(node);
+}
+
+async function noteCall(path, body) {
+  const r = await api("POST", path, body);
+  if (r && r.error) alert(r.error);
+  return r;
+}
+
+async function treeOp(path, kind, op) {
+  const name = path.split("/").pop();
+  if (op === "up" || op === "down" || op === "dedent") {
+    await noteCall("/api/note/order", { path, action: op });
+  } else if (op === "rename") {
+    const to = prompt("新的名称", name);
+    if (!to || to === name) return;
+    const r = await noteCall("/api/note/rename", { path, to });
+    if (r && r.path && note && note.path === path) {
+      note.path = r.path;
+      $("#note-path").textContent = r.path;
+    }
+  } else if (op === "delete") {
+    const what = kind === "dir" ? `${path}/ 及其中 ${countNotes(path)} 个文件` : path;
+    if (!confirm(`永久删除 ${what}？\n\n没有回收站，删了就没了。`)) return;
+    const r = await noteCall("/api/note/delete", { path });
+    if (r && !r.error && note && (note.path === path || note.path.startsWith(path + "/"))) {
+      closeNote(true);
+    }
+  } else if (op === "new-note") {
+    const n = prompt("新笔记的名称（.md 会补上）", "untitled");
+    if (!n) return;
+    const r = await noteCall("/api/note/new", { dir: path, name: n });
+    if (r && r.path) { await loadTree(); openNote(r.path); return; }
+  } else if (op === "new-dir") {
+    const n = prompt("新目录的名称", "new-folder");
+    if (!n) return;
+    await noteCall("/api/note/dir", { dir: path, name: n });
+  } else if (op === "zip") {
+    location.href = "/api/notes/zip?dir=" + encodeURIComponent(path);
+    return;
+  }
+  await loadTree();
+}
+
+// --- note panel -----------------------------------------------------------
+
+function setNoteState(text, cls) {
+  const el = $("#note-state");
+  el.textContent = text;
+  el.className = cls || "";
+  const bar = $("#note-dockbar .s");
+  if (bar) bar.textContent = text;
+}
+
+function currentMarkdown() {
+  if (!note) return "";
+  if (!noteEditor || noteMode === "preview") return note.base;
+  try { return noteEditor.getMarkdown(); } catch (e) { return note.base; }
+}
+
+function destroyEditor() {
+  if (noteEditor) {
+    try { noteEditor.destroy(); } catch (e) { /* a viewer has nothing to destroy */ }
+    noteEditor = null;
+  }
+  $("#note-body").innerHTML = "";
+}
+
+function buildEditor(content) {
+  destroyEditor();
+  const el = $("#note-body");
+  // The panel carries the mode, so the CSS can give the viewer its padding and
+  // the mode buttons stay right in every mode (preview used to leave the last
+  // editor button lit).
+  $("#note-panel").dataset.mode = noteMode;
+  updateModeButtons();
+  if (!window.toastui || !window.toastui.Editor) {
+    el.textContent = "编辑器脚本没有加载出来（/vendor/toastui-editor-all.min.js 没拿到）。";
+    return;
+  }
+  if (noteMode === "preview") {
+    noteEditor = toastui.Editor.factory({ el, viewer: true, initialValue: content });
+    setNoteState("预览（这里不改文件）");
+    return;
+  }
+  noteEditor = new toastui.Editor({
+    el,
+    height: "100%",
+    initialEditType: noteMode === "source" ? "markdown" : "wysiwyg",
+    previewStyle: "tab",
+    initialValue: content,
+    usageStatistics: false,
+    hideModeSwitch: true,
+    autofocus: false,
+    hooks: { addImageBlobHook: uploadNoteImage },
+  });
+  noteEditor.on("change", scheduleNoteSave);
+  setNoteState("✓ 已保存", "saved");
+}
+
+function updateModeButtons() {
+  for (const b of document.querySelectorAll("#note-head .modes button")) {
+    b.classList.toggle("on", b.dataset.mode === noteMode);
+  }
+}
+
+function showPanel() {
+  $("#note-panel").classList.add("open");
+  $("#note-dockbar").classList.remove("show");
+}
+
+function syncDockbar() {
+  const bar = $("#note-dockbar");
+  if (!note || $("#note-panel").classList.contains("open")) {
+    bar.classList.remove("show");
+    return;
+  }
+  bar.querySelector(".p").textContent = note.path;
+  bar.classList.add("show");
+}
+
+async function openNote(path, line) {
+  if (note && note.path === path) { showPanel(); if (line) jumpToLine(line); return; }
+  await flushNote();
+  const r = await api("GET", "/api/note?path=" + encodeURIComponent(path));
+  if (r.error) { alert(r.error); return; }
+  note = { path: r.path, mtime: r.mtime, base: r.content };
+  $("#note-path").textContent = r.path;
+  $("#note-path").title = r.path;
+  $("#note-conflict").classList.remove("show");
+  buildEditor(r.content);
+  showPanel();
+  markActiveRow();
+  if (line) jumpToLine(line);
+}
+
+function jumpToLine(line) {
+  if (!noteEditor || noteMode === "preview") return;
+  try {
+    noteEditor.setSelection([line, 1], [line, 1]);
+    noteEditor.focus();
+  } catch (e) { /* the line may be past the end after an edit; nothing to jump to */ }
+}
+
+async function dockNote() {
+  await flushNote();
+  $("#note-panel").classList.remove("open");
+  syncDockbar();
+}
+
+async function closeNote(silent) {
+  if (!silent) await flushNote();
+  $("#note-panel").classList.remove("open");
+  $("#note-dockbar").classList.remove("show");
+  destroyEditor();
+  note = null;
+  markActiveRow();
+}
+
+function scheduleNoteSave() {
+  if (!note) return;
+  const text = currentMarkdown();
+  if (text === note.base) { setNoteState("✓ 已保存", "saved"); return; }
+  setNoteState("● 未保存", "dirty");
+  clearTimeout(noteSaveTimer);
+  noteSaveTimer = setTimeout(() => flushNote(), 1500);
+}
+
+// A save never runs twice at once: the second call would send the same bytes.
+// Unchanged text is never sent at all, so opening a note in WYSIWYG and closing
+// it cannot rewrite the file.
+async function flushNote(force) {
+  clearTimeout(noteSaveTimer);
+  if (!note || noteSaving) return;
+  const text = currentMarkdown();
+  if (!force && (noteMode === "preview" || text === note.base)) {
+    if (text === note.base) setNoteState("✓ 已保存", "saved");
+    return;
+  }
+  noteSaving = true;
+  try {
+    const r = await fetch("/api/note", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: note.path, content: text, mtime: note.mtime, force: !!force }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 409) {
+      note.conflict = { content: j.content, mtime: j.mtime };
+      setNoteState("磁盘上已改动", "dirty");
+      $("#note-conflict").classList.add("show");
+      return;
+    }
+    if (!r.ok) { setNoteState("保存失败：" + (j.error || r.status), "dirty"); return; }
+    note.base = text;
+    note.mtime = j.mtime;
+    setNoteState("✓ 已保存 " + new Date().toLocaleTimeString().slice(0, 5), "saved");
+    // Typing that happened while the request was in flight is still unsaved.
+    if (currentMarkdown() !== text) scheduleNoteSave();
+  } finally {
+    noteSaving = false;
+  }
+}
+
+async function uploadNoteImage(blob, callback) {
+  const dir = note && note.path.includes("/") ? note.path.slice(0, note.path.lastIndexOf("/")) : "";
+  // main.py's distinction: a clipboard paste has no filename, so the server
+  // creates an eight-hex name from the MIME type. A dropped named file keeps it.
+  // Toast UI may attach the generic "blob"/"image" placeholder to a paste.
+  const generic = !blob.name || /^(blob|image)(\.[a-z0-9]+)?$/i.test(blob.name);
+  const filename = generic ? "" : `&filename=${encodeURIComponent(blob.name)}`;
+  const r = await fetch("/api/note/image?dir=" + encodeURIComponent(dir) + filename,
+    { method: "POST", body: blob, headers: { "Content-Type": blob.type || "application/octet-stream" } },
+  );
+  const j = await r.json().catch(() => ({}));
+  if (j.url) callback(j.url, generic ? "" : blob.name);
+  else alert(j.error || "图片没有上传成功");
+}
+
+// --- wiring ---------------------------------------------------------------
+
+$("#tree-toggle").onclick = async () => {
+  const hidden = document.body.classList.toggle("tree-hidden");
+  localStorage.setItem(TREE_HIDDEN_KEY, hidden ? "1" : "0");
+  syncDockbar();
+};
+$("#tree-expand").onclick = () => setAllCollapsed(false);
+$("#tree-collapse").onclick = () => setAllCollapsed(true);
+// The root is a directory with no row of its own, so its +📄/+📁 live here.
+$("#tree-new-note").onclick = () => treeOp("", "dir", "new-note");
+$("#tree-new-dir").onclick = () => treeOp("", "dir", "new-dir");
+$("#tree-zip").onclick = () => { location.href = "/api/notes/zip"; };
+$("#tree-filter").addEventListener("input", applyTreeFilter);
+$("#tree-filter").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); runTreeSearch(); }
+  if (e.key === "Escape") { e.target.value = ""; $("#tree-hits").innerHTML = ""; applyTreeFilter(); }
+});
+
+$("#tree-body").addEventListener("click", (e) => {
+  const rowEl = e.target.closest(".row");
+  if (!rowEl) return;
+  const wrap = rowEl.closest(".node");
+  const path = wrap.dataset.path;
+  const kind = wrap.dataset.kind;
+  const opBtn = e.target.closest("[data-op]");
+  if (opBtn) { e.stopPropagation(); treeOp(path, kind, opBtn.dataset.op); return; }
+  if (kind === "dir") toggleCollapse(wrap, path);
+  else openNote(path);
+});
+
+$("#tree-body").addEventListener("dragstart", (e) => {
+  const rowEl = e.target.closest(".row");
+  if (!rowEl) return;
+  e.dataTransfer.setData("text/plain", rowEl.closest(".node").dataset.path);
+  e.dataTransfer.effectAllowed = "move";
+});
+$("#tree-body").addEventListener("dragover", (e) => {
+  const rowEl = e.target.closest(".row");
+  if (!rowEl) return;
+  if (rowEl.closest(".node").dataset.kind !== "dir") return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  rowEl.classList.add("drop");
+});
+$("#tree-body").addEventListener("dragleave", (e) => {
+  const rowEl = e.target.closest(".row");
+  if (rowEl) rowEl.classList.remove("drop");
+});
+$("#tree-body").addEventListener("drop", async (e) => {
+  const rowEl = e.target.closest(".row");
+  if (!rowEl) return;
+  e.preventDefault();
+  rowEl.classList.remove("drop");
+  const wrap = rowEl.closest(".node");
+  if (wrap.dataset.kind !== "dir") return;
+  const moving = e.dataTransfer.getData("text/plain");
+  if (!moving || moving === wrap.dataset.path) return;
+  if (wrap.dataset.path.startsWith(moving + "/")) {
+    alert("不能把一个目录拖进它自己里面。");
+    return;
+  }
+  const r = await noteCall("/api/note/move", { path: moving, to: wrap.dataset.path });
+  if (r && r.path && note && note.path === moving) {
+    note.path = r.path;
+    $("#note-path").textContent = r.path;
+  }
+  await loadTree();
+});
+
+$("#note-dock").onclick = dockNote;
+$("#note-close").onclick = () => closeNote(false);
+$("#note-dockbar").onclick = showPanel;
+for (const b of document.querySelectorAll("#note-head .modes button")) {
+  b.onclick = async () => {
+    if (b.dataset.mode === noteMode || !note) { updateModeButtons(); return; }
+    // Capture the text before the mode changes: a rebuild must not lose a keystroke.
+    const text = currentMarkdown();
+    await flushNote();
+    noteMode = b.dataset.mode;
+    localStorage.setItem(NOTE_MODE_KEY, noteMode);
+    buildEditor(text);
+    if (text !== note.base) scheduleNoteSave();
+  };
+}
+$("#note-reload").onclick = () => {
+  if (!note || !note.conflict) return;
+  note.base = note.conflict.content;
+  note.mtime = note.conflict.mtime;
+  note.conflict = null;
+  $("#note-conflict").classList.remove("show");
+  buildEditor(note.base);
+  setNoteState("✓ 已重新载入磁盘上的版本", "saved");
+};
+$("#note-overwrite").onclick = async () => {
+  $("#note-conflict").classList.remove("show");
+  note.conflict = null;
+  await flushNote(true);
+};
+
+if (localStorage.getItem(TREE_HIDDEN_KEY) === "1") document.body.classList.add("tree-hidden");
+updateModeButtons();
+loadTree();
 
 loadStatus();
 loadModels();

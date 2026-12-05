@@ -1,0 +1,50 @@
+Vendored editor assets
+======================
+
+Why this directory exists
+-------------------------
+The KB page is one HTML file compiled into the binary, with no build step and no
+CDN at runtime (docs/superpowers/specs/2026-11-28-knowledge-base-design.md §8).
+The notes are markdown on disk, so the editor must read and write markdown. The
+prebuilt Toast UI bundle is checked in here, pinned, and served from the KB's
+own origin by /vendor/{file} — see
+docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md.
+
+Nothing in this directory is edited by hand, and nothing here is regenerated at
+build time. To re-verify a file against upstream without trusting this machine:
+
+  curl -s https://uicdn.toast.com/editor/3.2.3/toastui-editor-all.min.js | sha256sum
+
+Files
+-----
+
+Package: @toast-ui/editor
+Version: 3.2.3
+Licence: MIT
+Upstream: https://github.com/nhn/tui.editor
+Source:   https://uicdn.toast.com/editor/3.2.3/
+
+  534490  cc3638803b77b371cea29114691965748c8012305c3d43d21a7cf8245eb3aac4  toastui-editor-all.min.js
+  165438  9147d71078d5e6669f758e5a5b12497d77abe2f2a2d31452b4a1aaeee87b8fd6  toastui-editor.min.css
+
+Licence text (MIT)
+------------------
+Copyright (c) 2018 NHN Corp.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

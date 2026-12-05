@@ -103,6 +103,22 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/session/:id/history", get(session_history))
         .route("/api/chunk/:id", get(chunk_preview))
+        .route("/api/notes", get(list_notes))
+        .route("/api/note", get(read_note).put(save_note))
+        .route("/api/note/new", axum::routing::post(new_note))
+        .route("/api/note/dir", axum::routing::post(new_dir))
+        .route("/api/note/rename", axum::routing::post(rename_note))
+        .route("/api/note/order", axum::routing::post(reorder_note))
+        .route("/api/note/move", axum::routing::post(move_note))
+        .route("/api/note/delete", axum::routing::post(delete_note))
+        .route("/api/note/image", axum::routing::post(note_image))
+        .route("/api/search", get(search_notes))
+        .route("/api/notes/zip", get(notes_zip))
+        // A dotted static segment is not matched by this router version; keep
+        // attachment checks in the handler and use one catch-all instead.
+        .route("/*rel", get(serve_attachment))
+        .route("/files/*rel", get(serve_file))
+        .route("/vendor/:file", get(serve_vendor))
         .route("/ws/:id", get(ws_chat))
         // Origin first: a foreign page should not even learn whether a cookie
         // would have worked.
@@ -1355,4 +1371,731 @@ enum TurnEvent {
     Stage(String),
     /// A `chunk` frame: answer text as the model wrote it.
     Delta(String),
+}
+
+// ---------------------------------------------------------------------------
+// Note tree, editor, search, export (docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md)
+// ---------------------------------------------------------------------------
+
+/// Purpose: A request that names one path under the KB root.
+///
+/// # Contract
+/// - **Serves:** the note handlers.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** axum's `Query` extractor.
+/// - **Down:** `notes::safe_path` through the handler.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct PathQuery {
+    /// Path relative to the KB root.
+    path: String,
+}
+
+/// Purpose: A request that names a directory, and optionally a filename.
+///
+/// # Contract
+/// - **Serves:** `/api/note/image` and `/api/notes/zip`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** axum's `Query` extractor.
+/// - **Down:** `notes::save_image`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct DirQuery {
+    /// The note's directory, relative to the root; empty means the root.
+    #[serde(default)]
+    dir: String,
+    /// The uploaded file's name; absent for an unnamed clipboard paste.
+    #[serde(default)]
+    filename: Option<String>,
+    /// The blob's MIME type, which supplies an unnamed paste's extension.
+    #[serde(default)]
+    content_type: String,
+}
+
+/// Purpose: The body of a save: the text plus the version it was loaded from.
+///
+/// # Contract
+/// - **Serves:** `PUT /api/note`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+/// - **Up:** axum's `Json` extractor.
+/// - **Down:** `notes::write`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct SaveBody {
+    /// Path relative to the KB root.
+    path: String,
+    /// The full markdown text.
+    content: String,
+    /// The exact mtime token `GET /api/note` returned; "0" means "no check".
+    /// A string because nanosecond timestamps exceed JavaScript's integer range.
+    /// Numeric request bodies remain accepted for clients of the original API.
+    #[serde(default, deserialize_with = "deserialize_version_token")]
+    mtime: String,
+    /// Overwrite even when the disk changed — the panel's "覆盖" button.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Purpose: Keep the version token exact in JSON while accepting its old numeric form.
+///
+/// # Contract
+/// - **Serves:** `SaveBody`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+/// - **Up:** serde's field deserializer.
+/// - **Down:** serde's string and integer visitors.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn deserialize_version_token<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct VersionToken;
+
+    impl serde::de::Visitor<'_> for VersionToken {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an exact decimal mtime string or integer")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<String, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(value.to_string())
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<String, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(value.to_string())
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<String, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(value.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(VersionToken)
+}
+
+/// Purpose: The body of a create: which directory, and the new name.
+///
+/// # Contract
+/// - **Serves:** `/api/note/new` and `/api/note/dir`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** axum's `Json` extractor.
+/// - **Down:** `notes::create_note`, `notes::create_dir`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct NewBody {
+    /// Parent directory, relative to the root; empty means the root.
+    #[serde(default)]
+    dir: String,
+    /// The new entry's name; `.md` is added for a note.
+    name: String,
+}
+
+/// Purpose: The body of a rename or a move.
+///
+/// # Contract
+/// - **Serves:** `/api/note/rename` and `/api/note/move` (`dir` names the target).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** axum's `Json` extractor.
+/// - **Down:** `notes::rename`, `notes::move_to`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct MoveBody {
+    /// The entry to move or rename.
+    path: String,
+    /// The new name (rename) or the target directory (move).
+    to: String,
+}
+
+/// Purpose: The body of an order or delete request, which names one path.
+///
+/// # Contract
+/// - **Serves:** `/api/note/order` and `/api/note/delete`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** axum's `Json` extractor.
+/// - **Down:** `notes::reorder`, `notes::delete`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct PathBody {
+    /// Path relative to the KB root.
+    path: String,
+    /// `up`, `down` or `dedent`; ignored by delete.
+    #[serde(default)]
+    action: String,
+}
+
+/// Purpose: The body of a search, and of a filtered export.
+///
+/// # Contract
+/// - **Serves:** `/api/search` and `/api/notes/zip`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** axum's `Query` extractor.
+/// - **Down:** `retrieve::search`, `notes::zip`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+#[derive(Deserialize)]
+struct SearchQuery {
+    /// The phrase; empty is refused with a sentence the page can show.
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// Purpose: An error body the page can print, with the status that says what happened.
+///
+/// # Contract
+/// - **Serves:** every note handler.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** the handlers below.
+/// - **Down:** nothing; it is data.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+fn refusal(
+    status: axum::http::StatusCode,
+    message: impl Into<String>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    (status, Json(serde_json::json!({ "error": message.into() })))
+}
+
+/// Purpose: `{tree:[…]}` — the KB root as the page's ordered file tree.
+///
+/// # Contract
+/// - **Serves:** the page's tree column (`GET /api/notes`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::tree`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn list_notes(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match crate::notes::tree(&state.root) {
+        Ok(tree) => Json(serde_json::json!({ "tree": tree })),
+        Err(e) => Json(serde_json::json!({ "error": e.0 })),
+    }
+}
+
+/// Purpose: `{path,content,mtime,mode}` — one note, for the editor.
+///
+/// # Contract
+/// - **Serves:** a click in the tree (`GET /api/note`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+/// - **Up:** `app`.
+/// - **Down:** `notes::read`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn read_note(
+    State(state): State<AppState>,
+    Query(query): Query<PathQuery>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::read(&state.root, &query.path) {
+        Ok(note) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({
+                "path": note.path,
+                "content": note.content,
+                "mtime": note.mtime.to_string(),
+                "mode": note.mode,
+            })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Save a note; `409` when the disk moved under the editor.
+///
+/// # Contract
+/// - **Serves:** autosave and `Ctrl+S` in the note panel (`PUT /api/note`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+/// - **Up:** `app`.
+/// - **Down:** `notes::write`; the watcher re-indexes the write.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn save_note(
+    State(state): State<AppState>,
+    Json(body): Json<SaveBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    let expected = match body.mtime.parse::<i64>() {
+        Ok(mtime) => mtime,
+        Err(_) => {
+            return refusal(
+                axum::http::StatusCode::BAD_REQUEST,
+                "mtime must be the exact decimal token returned by GET /api/note".to_string(),
+            );
+        }
+    };
+    match crate::notes::write(&state.root, &body.path, &body.content, expected, body.force) {
+        Ok(crate::notes::Saved::Written(mtime) | crate::notes::Saved::Unchanged(mtime)) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "mtime": mtime.to_string() })),
+        ),
+        Err(crate::notes::WriteFail::Conflict { content, mtime }) => (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "the file changed on disk",
+                "content": content,
+                "mtime": mtime.to_string(),
+            })),
+        ),
+        Err(crate::notes::WriteFail::Refused(message)) => {
+            refusal(axum::http::StatusCode::BAD_REQUEST, message)
+        }
+    }
+}
+
+/// Purpose: Create an empty note and answer its path.
+///
+/// # Contract
+/// - **Serves:** `+📄` in the tree (`POST /api/note/new`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::create_note`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn new_note(
+    State(state): State<AppState>,
+    Json(body): Json<NewBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::create_note(&state.root, &body.dir, &body.name) {
+        Ok(path) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "path": path })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Create a directory and answer its path.
+///
+/// # Contract
+/// - **Serves:** `+📁` in the tree (`POST /api/note/dir`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::create_dir`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn new_dir(
+    State(state): State<AppState>,
+    Json(body): Json<NewBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::create_dir(&state.root, &body.dir, &body.name) {
+        Ok(path) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "path": path })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Rename an entry in place.
+///
+/// # Contract
+/// - **Serves:** `✏` in the tree (`POST /api/note/rename`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::rename`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn rename_note(
+    State(state): State<AppState>,
+    Json(body): Json<MoveBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::rename(&state.root, &body.path, &body.to) {
+        Ok(path) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "path": path })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Move an entry up, down, or one level out.
+///
+/// # Contract
+/// - **Serves:** `▲▼↩` in the tree (`POST /api/note/order`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::reorder`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn reorder_note(
+    State(state): State<AppState>,
+    Json(body): Json<PathBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::reorder(&state.root, &body.path, &body.action) {
+        Ok(()) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "ok": true })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Move an entry into another directory.
+///
+/// # Contract
+/// - **Serves:** dragging a row onto a directory (`POST /api/note/move`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `app`.
+/// - **Down:** `notes::move_to`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn move_note(
+    State(state): State<AppState>,
+    Json(body): Json<MoveBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::move_to(&state.root, &body.path, &body.to) {
+        Ok(path) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "path": path })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Delete a note or a whole directory. The page asked first.
+///
+/// # Contract
+/// - **Serves:** `×` in the tree (`POST /api/note/delete`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Delete.
+/// - **Up:** `app`.
+/// - **Down:** `notes::delete`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn delete_note(
+    State(state): State<AppState>,
+    Json(body): Json<PathBody>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match crate::notes::delete(&state.root, &body.path) {
+        Ok(()) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "deleted": body.path })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: Store a pasted image and answer the URL that shows it.
+///
+/// # Contract
+/// - **Serves:** Toast UI's image hook (`POST /api/note/image?dir=&filename=`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `app`.
+/// - **Down:** `notes::save_image`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn note_image(
+    State(state): State<AppState>,
+    Query(query): Query<DirQuery>,
+    body: axum::body::Bytes,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    if body.is_empty() {
+        return refusal(axum::http::StatusCode::BAD_REQUEST, "the image is empty");
+    }
+    match crate::notes::save_image(
+        &state.root,
+        &query.dir,
+        &body,
+        query.filename.as_deref(),
+        &query.content_type,
+    ) {
+        Ok(url) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "url": url })),
+        ),
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: `{hits:[…]}` — ranked chunks for the tree's search box.
+///
+/// # Contract
+/// - **Serves:** Enter in the search box (`GET /api/search?q=`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Search.
+/// - **Up:** `app`.
+/// - **Down:** `retrieve::search`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn search_notes(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    let text = query.q.unwrap_or_default();
+    let found = {
+        let index = state.index.lock().expect("index");
+        crate::retrieve::search(&index, &text, 20)
+    };
+    match found {
+        Ok(hits) => {
+            let rows: Vec<serde_json::Value> = hits
+                .into_iter()
+                .map(|h| {
+                    serde_json::json!({
+                        "path": h.path,
+                        "heading_path": h.heading_path,
+                        "line": h.start_line,
+                        "chunk_id": h.chunk_id,
+                        "snippet": snippet(&h.text),
+                    })
+                })
+                .collect();
+            (
+                axum::http::StatusCode::OK,
+                Json(serde_json::json!({ "hits": rows })),
+            )
+        }
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0),
+    }
+}
+
+/// Purpose: A one-line preview of a chunk, for a search result row.
+///
+/// # Contract
+/// - **Serves:** `search_notes`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Search.
+/// - **Up:** `search_notes`.
+/// - **Down:** nothing; string handling only.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn snippet(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let flat: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= 120 {
+        flat
+    } else {
+        let cut: String = flat.chars().take(117).collect();
+        format!("{cut}…")
+    }
+}
+
+/// Purpose: Stream the KB, or one subtree, as a ZIP download.
+///
+/// # Contract
+/// - **Serves:** the tree's download button (`GET /api/notes/zip?dir=`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `app`.
+/// - **Down:** `notes::zip`, `content_disposition`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn notes_zip(
+    State(state): State<AppState>,
+    Query(query): Query<DirQuery>,
+) -> axum::response::Response {
+    let dir = query.dir.trim();
+    match crate::notes::zip(&state.root, Some(dir)) {
+        Ok(bytes) => {
+            let name = if dir.is_empty() {
+                state
+                    .root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "kb".to_string())
+            } else {
+                dir.rsplit('/').next().unwrap_or(dir).to_string()
+            };
+            (
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/zip".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        content_disposition(&format!("{name}.zip")),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0).into_response(),
+    }
+}
+
+/// Purpose: A `Content-Disposition` that survives a Chinese directory name.
+///
+/// # Contract
+/// - **Serves:** `notes_zip`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `notes_zip`.
+/// - **Down:** nothing; RFC 5987 encoding by hand.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn content_disposition(filename: &str) -> String {
+    let mut encoded = String::new();
+    for byte in filename.as_bytes() {
+        let c = *byte as char;
+        if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+            encoded.push(c);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Purpose: Find the one nested attachment a legacy root-looking link referred to.
+/// Contract: `resolve_attachment`; private state and symlinked directories are skipped.
+fn unique_nested_attachment(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return None;
+    }
+    let mut found = None;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).ok()?.flatten() {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() || file_type.is_symlink() {
+                continue;
+            }
+            let directory_name = entry.file_name();
+            let directory_name = directory_name.to_str()?;
+            if directory_name.starts_with('.') && directory_name != crate::notes::ATTACHMENT_DIR {
+                continue;
+            }
+            if directory_name == crate::notes::ATTACHMENT_DIR {
+                let candidate = entry.path().join(name);
+                if candidate.is_file() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(candidate);
+                }
+            } else {
+                pending.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// Purpose: Resolve a root-looking attachment link without guessing between duplicate names.
+/// Contract: `serve_attachment`; an exact path wins, then exactly one nested match.
+fn resolve_attachment(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let exact = crate::notes::safe_path(root, rel, crate::notes::Target::Read).ok()?;
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let (directory, name) = rel.rsplit_once('/')?;
+    if directory != crate::notes::ATTACHMENT_DIR {
+        return None;
+    }
+    unique_nested_attachment(root, name)
+}
+
+/// Purpose: Serve an existing note attachment at the root-relative path main.py wrote.
+///
+/// # Contract
+/// - **Serves:** `GET /{note directory}/.attachment/{image}` and main.py's `/.attachment/{image}`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `app`.
+/// - **Down:** `resolve_attachment`, `content_type`, `fs::read`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke attachment`.
+async fn serve_attachment(
+    State(state): State<AppState>,
+    AxumPath(rel): AxumPath<String>,
+) -> axum::response::Response {
+    if !rel
+        .split('/')
+        .any(|part| part == crate::notes::ATTACHMENT_DIR)
+    {
+        return refusal(axum::http::StatusCode::NOT_FOUND, "no such file").into_response();
+    }
+    let Some(path) = resolve_attachment(&state.root, &rel) else {
+        return refusal(axum::http::StatusCode::NOT_FOUND, "no such file").into_response();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, content_type(&rel))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => refusal(axum::http::StatusCode::NOT_FOUND, "no such file").into_response(),
+    }
+}
+
+/// Purpose: Serve a pasted image so the preview can show it.
+///
+/// # Contract
+/// - **Serves:** `<img>` inside the note preview and Toast UI's preview pane.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `app`.
+/// - **Down:** `notes::safe_path`, `content_type`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+async fn serve_file(
+    State(state): State<AppState>,
+    AxumPath(rel): AxumPath<String>,
+) -> axum::response::Response {
+    let rel = rel.trim_start_matches('/');
+    match crate::notes::safe_path(&state.root, rel, crate::notes::Target::Read) {
+        Ok(path) => match std::fs::read(&path) {
+            Ok(bytes) => (
+                [(axum::http::header::CONTENT_TYPE, content_type(rel))],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => refusal(axum::http::StatusCode::NOT_FOUND, "no such file").into_response(),
+        },
+        Err(e) => refusal(axum::http::StatusCode::BAD_REQUEST, e.0).into_response(),
+    }
+}
+
+/// Purpose: The MIME type for a file the page can show.
+///
+/// # Contract
+/// - **Serves:** `serve_file`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `serve_file`.
+/// - **Down:** nothing; an unknown extension is octet-stream, never guessed HTML.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn content_type(rel: &str) -> &'static str {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "md" => "text/markdown; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Purpose: Serve the vendored editor assets from the binary, never a CDN.
+///
+/// # Contract
+/// - **Serves:** the `<script>`/`<link>` tags in `kb.html` (`GET /vendor/:file`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `app`.
+/// - **Down:** `include_str!` of `assets/vendor/`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+async fn serve_vendor(AxumPath(file): AxumPath<String>) -> axum::response::Response {
+    let (body, mime): (&'static str, &'static str) = match file.as_str() {
+        "toastui-editor-all.min.js" => (
+            include_str!("../assets/vendor/toastui-editor-all.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "toastui-editor.min.css" => (
+            include_str!("../assets/vendor/toastui-editor.min.css"),
+            "text/css; charset=utf-8",
+        ),
+        _ => return refusal(axum::http::StatusCode::NOT_FOUND, "no such asset").into_response(),
+    };
+    // The name is pinned to a version, so the bytes behind a URL never change.
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, mime.to_string()),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }

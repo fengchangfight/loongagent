@@ -8,8 +8,9 @@
 //! - **Verify:** `cargo test -p loong-kb` plus `cargo test -p loongagent --test kb_cmd`.
 //!
 //! The markdown files are the only source of truth; everything under
-//! `<root>/.loongagent-kb/` is derived state and can be rebuilt. The crate never
-//! writes to user markdown.
+//! `<root>/.loongagent-kb/` is derived state and can be rebuilt. The index never
+//! writes user markdown; `crate::notes` writes it only when the page asks
+//! (`docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md`).
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ pub mod chat;
 pub mod chunk;
 pub mod index;
 pub mod models;
+pub mod notes;
 pub mod retrieve;
 pub mod session;
 pub mod watch;

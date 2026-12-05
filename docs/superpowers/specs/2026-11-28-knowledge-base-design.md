@@ -15,7 +15,9 @@ require an embedding model plus a vector database (heavy, another service to
 run), or are full note-taking apps (Obsidian) rather than a chat surface.
 
 The design must stay lightweight: no embedding model, no vector database, no
-extra services, and it must never modify the user's markdown files.
+extra services, and the index must never modify the user's markdown files. The
+page may — on the user's explicit request, through the note routes of
+`2026-12-05-kb-note-tree-editor.md` — but retrieval never does.
 
 ## 2. Solution
 
@@ -44,7 +46,9 @@ Retrieval is a lightweight pipeline in place of embeddings:
 
 The markdown files are the only source of truth. The index is a derived
 artefact under `.loongagent-kb/` in the KB root and can be rebuilt from scratch
-at any time; the KB never writes to the user's markdown.
+at any time; the index never writes to the user's markdown. The page does write
+it, but only what the user typed or asked for, under the separate rules of
+`2026-12-05-kb-note-tree-editor.md`.
 
 ## 3. User flow
 
@@ -60,6 +64,11 @@ at any time; the KB never writes to the user's markdown.
 - The user edits markdown files in any editor; a file watcher re-indexes
   changed files within seconds. A consistency check on startup catches changes
   made while the server was off.
+- The same page is also where notes get written: a tree of the root sits left
+  of the session list, and a click opens the note in a panel over the chat that
+  autosaves and can be docked back to a bar
+  (`2026-12-05-kb-note-tree-editor.md`). Chat and writing share one page, so a
+  question about a note can follow the edit that changed it.
 
 ## 4. Architecture
 
@@ -237,7 +246,22 @@ chunk text from the index is shown with a "file removed" note.
 ## 8. Web surface
 
 Single self-contained page embedded in the binary via `include_str!`, same
-pattern as `crates/web`, served by an independent axum server. Two views:
+pattern as `crates/web`, served by an independent axum server — self-contained
+in the sense that matters: one binary, no build step, and no CDN at runtime.
+The one third-party bundle, the markdown editor, is vendored under
+`crates/kb/assets/vendor/` at a pinned version and served from the same origin
+(`2026-12-05-kb-note-tree-editor.md`). Three columns — the note tree, the
+session list, the chat — plus a note panel that opens over the chat:
+
+- **Note tree** — the KB root as a directory tree, ordered by
+  `.loongagent-kb/order.json` rather than alphabetically, with per-node move,
+  rename, delete and create; a filter box for names, a search box over the
+  existing index, and a ZIP download of the whole set or one subtree. Clicking a
+  note opens the **note panel**: a source/WYSIWYG/preview markdown editor that
+  autosaves, docks to a one-line bar and closes without losing text. It writes
+  markdown, so it is the one part of the page that is not read-only. Ordering
+  rules, operations, saving, conflicts, search and export are owned by
+  `2026-12-05-kb-note-tree-editor.md`; the routes are listed there.
 
 The page carries the loongagent icon twice, as the same bytes: `favicon.png`
 in the tab (`<link rel="icon">`) and small in the header beside the title. The
@@ -539,8 +563,9 @@ one place, not architecture.
 ## 13. Non-goals
 
 - No embedding models, no vector database, no GPU.
-- No note editing in the UI — the KB is read-only over markdown; editing
-  happens in the user's editor.
+- No note editing outside the page's own note panel: the index never writes
+  markdown, and the tree/editor is the only writer the KB ships
+  (`2026-12-05-kb-note-tree-editor.md`).
 - No wiki-link graph (`[[links]]`) traversal or backlink panel in v1; the
   schema does not preclude adding it later.
 - No multi-user, auth, or network exposure beyond localhost.
@@ -560,6 +585,9 @@ one place, not architecture.
   a password never starts.
 - `cargo test -p loong-cli` — `kb` subcommand arg parsing, including the refusal
   of a half-configured lock and of a public bind with no password.
+- `cargo test -p loong-kb --test notes` — the tree, order file, editor save,
+  conflict, trash and path-safety behaviour listed in
+  `2026-12-05-kb-note-tree-editor.md` §Tests.
 - `scripts/check.sh` — full gate including module contracts and docs checks.
 - Manual smoke: point at a directory of mixed-language notes, run
   `loongagent kb`, ask a question in Chinese and in English, click a citation.

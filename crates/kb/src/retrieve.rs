@@ -368,6 +368,40 @@ fn fuse(index: &Index, lists: Vec<Vec<RawHit>>) -> Vec<Hit> {
     out
 }
 
+/// Purpose: Rank the chunks that mention a phrase, for the tree's search box.
+///
+/// Unlike `retrieve`, this runs no model and applies no per-document cap: the
+/// user is browsing, so one note with many matching sections should show more
+/// than three of them.
+///
+/// # Contract
+/// - **Serves:** `crate::web::search_notes` (`GET /api/search`).
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Search.
+/// - **Up:** `crate::web::search_notes`.
+/// - **Down:** `fts_query_string`, `Index::fts_query`.
+/// - **Verify:** `cargo test -p loong-kb --test notes`.
+pub fn search(index: &Index, text: &str, limit: usize) -> Result<Vec<Hit>, KbError> {
+    let query = fts_query_string(text);
+    if query.is_empty() {
+        return Err(KbError(
+            "a search needs at least 3 characters, or a word of 3 letters".to_string(),
+        ));
+    }
+    let raw = index.fts_query(&query, limit)?;
+    Ok(raw
+        .into_iter()
+        .map(|h| Hit {
+            chunk_id: h.chunk_id,
+            path: h.path,
+            heading_path: h.heading_path,
+            text: h.text,
+            start_line: h.start_line,
+            end_line: h.end_line,
+            score: -h.rank,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

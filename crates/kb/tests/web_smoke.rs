@@ -1464,3 +1464,426 @@ fn saving_a_model_reloads_the_bar() {
         "the surface's reason must reach the page: {body}"
     );
 }
+
+/// Purpose: One blocking HTTP PUT with a JSON body; returns (status, body).
+///
+/// # Contract
+/// - **Serves:** the note-save tests.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Routes.
+/// - **Up:** `note_edit_round_trip_over_http`.
+/// - **Down:** `std::net::TcpStream`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn http_put_json(port: u16, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut req = format!(
+        "PUT {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read");
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// Purpose: Extract a string-valued JSON field without rounding its contents.
+///
+/// # Contract
+/// - **Serves:** the note-version HTTP tests.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+/// - **Up:** `note_tree_and_editor_round_trip_over_http`.
+/// - **Down:** nothing; ASCII field extraction.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn json_string_field(body: &str, field: &str) -> String {
+    let needle = format!("\"{field}\":\"");
+    let rest = body
+        .split_once(&needle)
+        .unwrap_or_else(|| panic!("{field} must be a JSON string: {body}"))
+        .1;
+    rest.split_once('"')
+        .unwrap_or_else(|| panic!("{field} has a closing quote: {body}"))
+        .0
+        .to_string()
+}
+
+/// Purpose: A note keeps its exact version through read, save, and a second save.
+#[test]
+fn note_tree_and_editor_round_trip_over_http() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+
+    let (status, body) = http_get(port, "/api/notes");
+    assert_eq!(status, 200, "tree: {body}");
+    assert!(body.contains("\"rust.md\""), "tree lists rust.md: {body}");
+
+    let (status, body) = http_get(port, "/api/note?path=rust.md");
+    assert_eq!(status, 200, "read: {body}");
+    assert!(body.contains("systems language"), "read content: {body}");
+    let mtime = json_string_field(&body, "mtime");
+    assert!(mtime.parse::<i64>().expect("a numeric token") > 0);
+
+    let save =
+        format!(r##"{{"path":"rust.md","content":"# Rust\n\nedited\n","mtime":"{mtime}"}}"##);
+    let (status, body) = http_put_json(port, "/api/note", &save);
+    assert_eq!(status, 200, "save: {body}");
+    let saved_mtime = json_string_field(&body, "mtime");
+    assert_eq!(
+        fs::read_to_string(root.join("rust.md")).expect("read file"),
+        "# Rust\n\nedited\n"
+    );
+
+    // Reuse the token from the response, exactly as the browser does. This is
+    // the case that used to produce a false conflict when nanoseconds crossed
+    // JSON as a JavaScript Number.
+    let second = format!(
+        r##"{{"path":"rust.md","content":"# Rust\n\nedited again\n","mtime":"{saved_mtime}"}}"##
+    );
+    let (status, body) = http_put_json(port, "/api/note", &second);
+    assert_eq!(status, 200, "save again with the returned token: {body}");
+    let saved_mtime = json_string_field(&body, "mtime");
+
+    // A different, stale token is refused and the disk keeps the newer text.
+    let stale = format!(
+        r##"{{"path":"rust.md","content":"# Rust\n\nstale\n","mtime":"{}"}}"##,
+        saved_mtime.parse::<i64>().expect("numeric token") - 1
+    );
+    let (status, body) = http_put_json(port, "/api/note", &stale);
+    assert_eq!(status, 409, "stale save: {body}");
+    assert_eq!(json_string_field(&body, "mtime"), saved_mtime);
+    assert!(
+        body.contains("edited again"),
+        "conflict offers the disk text: {body}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("rust.md")).expect("read file"),
+        "# Rust\n\nedited again\n"
+    );
+}
+
+/// Purpose: The editor bundle is served from the binary with an immutable cache header.
+#[test]
+fn vendor_assets_are_served_from_the_binary() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, head, body) = http_get_raw(port, "/vendor/toastui-editor-all.min.js");
+    assert_eq!(status, 200, "vendor js: {head}");
+    assert!(
+        head.to_lowercase().contains("immutable"),
+        "cache header: {head}"
+    );
+    assert!(
+        head.to_lowercase().contains("javascript"),
+        "content type: {head}"
+    );
+    assert!(
+        body.len() > 100_000,
+        "the bundle looks empty: {} bytes",
+        body.len()
+    );
+    let (status, _head, _body) = http_get_raw(port, "/vendor/nope.js");
+    assert_eq!(status, 404);
+}
+
+/// Purpose: `/files/` serves a note's bytes and refuses a path that leaves the root.
+#[test]
+fn files_route_serves_notes_and_refuses_traversal() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, head, body) = http_get_raw(port, "/files/rust.md");
+    assert_eq!(status, 200, "serve: {head}");
+    assert!(body.starts_with(b"# Rust"));
+    for attack in ["/files/..%2Frust.md", "/files/%2E%2E%2Fsecret.png"] {
+        let (status, _head, _body) = http_get_raw(port, attack);
+        assert!(
+            status == 400 || status == 404,
+            "{attack} should be refused, got {status}"
+        );
+    }
+}
+
+/// Purpose: The ZIP route answers a downloadable archive.
+#[test]
+fn zip_route_answers_an_attachment() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, head, body) = http_get_raw(port, "/api/notes/zip");
+    assert_eq!(status, 200, "zip: {head}");
+    assert!(
+        head.to_lowercase().contains("application/zip"),
+        "type: {head}"
+    );
+    assert!(
+        head.to_lowercase().contains("attachment"),
+        "disposition: {head}"
+    );
+    // A local file header starts the archive.
+    assert_eq!(&body[..4], b"PK\x03\x04", "zip signature");
+}
+
+/// Purpose: Search finds a seeded note by body text and refuses an empty query.
+#[test]
+fn search_finds_a_seeded_note() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let _ = http_post(port, "/api/sync");
+    let (status, body) = http_get(port, "/api/search?q=scripting");
+    assert_eq!(status, 200, "search: {body}");
+    assert!(body.contains("python.md"), "search hit: {body}");
+    let (status, body) = http_get(port, "/api/search?q=");
+    assert_eq!(status, 400, "empty query: {body}");
+    assert!(body.contains("error"), "empty query message: {body}");
+}
+
+/// Purpose: The page carries the tree, the note panel and the vendored editor, and no CDN.
+#[test]
+fn the_page_has_the_tree_the_panel_and_the_vendored_editor() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, body) = http_get(port, "/");
+    assert_eq!(status, 200);
+    for needed in [
+        "id=\"tree\"",
+        "id=\"tree-body\"",
+        // The root is a directory with no row, so its +File / +Dir live in the toolbar.
+        "id=\"tree-new-note\"",
+        "id=\"tree-new-dir\"",
+        "id=\"note-panel\"",
+        "id=\"note-body\"",
+        "id=\"note-dockbar\"",
+        "/vendor/toastui-editor-all.min.js",
+        "/vendor/toastui-editor.min.css",
+    ] {
+        assert!(body.contains(needed), "the page is missing {needed}");
+    }
+    // Self-contained: the editor ships in the binary, so nothing is fetched.
+    assert!(
+        !body.contains("uicdn.toast.com"),
+        "the page must not load a CDN"
+    );
+    assert!(!body.contains("unpkg.com") && !body.contains("cdn.jsdelivr.net"));
+}
+
+/// Purpose: A note and a directory can be created at the root, where there is no row to click.
+#[test]
+fn notes_and_directories_can_be_created_at_the_root() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+
+    let (status, body) = http_post_json(port, "/api/note/new", r#"{"dir":"","name":"top"}"#);
+    assert_eq!(status, 200, "create at root: {body}");
+    assert!(body.contains("\"path\":\"top.md\""), "created path: {body}");
+    assert!(root.join("top.md").is_file(), "the file exists on disk");
+
+    let (status, body) = http_post_json(port, "/api/note/dir", r#"{"dir":"","name":"topdir"}"#);
+    assert_eq!(status, 200, "create dir at root: {body}");
+    assert!(root.join("topdir").is_dir());
+
+    let (status, body) = http_get(port, "/api/notes");
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("\"top.md\""),
+        "the tree shows the new note: {body}"
+    );
+    assert!(
+        body.contains("\"topdir\""),
+        "the tree shows the new directory: {body}"
+    );
+}
+
+/// Purpose: The text of one CSS rule from the page, by exact selector prefix.
+///
+/// # Contract
+/// - **Serves:** `the_note_panel_is_white_in_every_mode`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** the CSS test.
+/// - **Down:** nothing; string slicing.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
+fn css_rule(page: &str, selector: &str) -> String {
+    let at = page
+        .find(&format!("{selector} {{"))
+        .unwrap_or_else(|| panic!("the page has no rule for {selector}"));
+    let rest = &page[at..];
+    let end = rest.find('}').expect("a rule has a closing brace");
+    rest[..end].to_string()
+}
+
+/// Purpose: The note panel is one white palette, so 源码 / 富文本 / 预览 cannot disagree.
+#[test]
+fn the_note_panel_is_white_in_every_mode() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, page) = http_get(port, "/");
+    assert_eq!(status, 200);
+
+    // The panel and its chrome are white, not the dark page theme.
+    let panel = css_rule(&page, "#note-panel");
+    assert!(panel.contains("background:#fff"), "panel: {panel}");
+    assert!(
+        !panel.contains("var(--bg)"),
+        "the panel is still dark: {panel}"
+    );
+    for chrome in [
+        "#note-head",
+        "#note-body",
+        "#note-dockbar",
+        "#note-conflict",
+    ] {
+        let rule = css_rule(&page, chrome);
+        assert!(
+            rule.contains("#fff") || rule.contains("#fff8e6"),
+            "{chrome} is not a light surface: {rule}"
+        );
+        assert!(
+            !rule.contains("var(--bg)") && !rule.contains("var(--panel)"),
+            "{chrome} still uses the dark theme: {rule}"
+        );
+    }
+    // The viewer renders into #note-body with no surface of its own, so the
+    // preview-mode rule is what keeps it white and padded.
+    let preview = css_rule(&page, "#note-panel[data-mode=\"preview\"] #note-body");
+    assert!(
+        preview.contains("padding"),
+        "the viewer needs padding: {preview}"
+    );
+    // And the mode reaches the panel from the script, not from a stale attribute.
+    assert!(page.contains("$(\"#note-panel\").dataset.mode = noteMode"));
+}
+
+/// Purpose: A pasted image uses main.py's URL and eight-hex name, and that URL serves the bytes.
+#[test]
+fn pasted_image_uses_the_legacy_url_and_can_be_displayed() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let pixels = b"png-bytes";
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let head = "POST /api/note/image?dir=AI&content_type=image%2Fpng HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/png\r\nConnection: close\r\nContent-Length: ";
+    stream
+        .write_all(format!("{head}{}\r\n\r\n", pixels.len()).as_bytes())
+        .expect("write head");
+    stream.write_all(pixels).expect("write image");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read response");
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body = response.split("\r\n\r\n").nth(1).expect("JSON body");
+    let url = json_string_field(body, "url");
+    let name = url
+        .strip_prefix("/AI/.attachment/")
+        .expect("a root-relative attachment URL, without /files/");
+    assert_eq!(name.len(), 12, "eight hex characters plus .png: {name}");
+    assert!(name.ends_with(".png"), "{name}");
+    assert!(name[..8].chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+
+    let (status, _, bytes) = http_get_raw(port, &url);
+    assert_eq!(status, 200, "the legacy URL must display the image: {url}");
+    assert_eq!(bytes, pixels);
+    let (status, _, _) = http_get_raw(port, &format!("/files{url}"));
+    assert_eq!(status, 200, "existing /files/… notes remain readable");
+
+    let (_status, page) = http_get(port, "/");
+    assert!(page.contains("a clipboard paste has no filename"));
+    assert!(page.contains("/^(blob|image)(\\.[a-z0-9]+)?$/i"));
+    assert!(!page.contains("const name = blob.name || \"image.png\""));
+}
+
+/// Purpose: Every inline script in the served page is valid JavaScript, not Rust syntax.
+#[test]
+fn the_served_inline_script_parses_as_javascript() {
+    let root = seeded_root();
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, page) = http_get(port, "/");
+    assert_eq!(status, 200);
+    let start = page
+        .find("<script>")
+        .map(|at| at + "<script>".len())
+        .expect("an inline script");
+    let end = page[start..].find("</script>").expect("script end") + start;
+    let script = &page[start..end];
+    let node = std::env::var("KB_TEST_NODE").unwrap_or_else(|_| "node".to_string());
+    let mut child = std::process::Command::new(node)
+        .arg("--check")
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("Node.js is available for the browser-script syntax check");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write script");
+    let output = child.wait_with_output().expect("Node.js syntax check");
+    assert!(
+        output.status.success(),
+        "the browser will reject this inline script:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Purpose: The exact root-level URL main.py writes must return image bytes to a preview.
+#[test]
+fn the_root_attachment_url_used_by_main_py_serves_an_image() {
+    let root = seeded_root();
+    std::fs::create_dir_all(root.join(".attachment")).expect("attachment directory");
+    std::fs::write(root.join(".attachment/b28fc57c.png"), b"real png bytes").expect("image");
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, headers, bytes) = http_get_raw(port, "/.attachment/b28fc57c.png");
+    assert_eq!(
+        status,
+        200,
+        "the exact reported URL must not be an error page: {headers} / {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let headers = headers.to_ascii_lowercase();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-type: image/png"),
+        "{headers}"
+    );
+    assert_eq!(bytes, b"real png bytes");
+}
+
+/// Purpose: main.py's root-looking link still shows an image stored beside a nested note.
+#[test]
+fn a_legacy_root_attachment_link_finds_the_unique_nested_image() {
+    let root = seeded_root();
+    std::fs::create_dir_all(root.join("AI/.attachment")).expect("attachment directory");
+    std::fs::write(root.join("AI/.attachment/b28fc57c.png"), b"nested png").expect("image");
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, headers, bytes) = http_get_raw(port, "/.attachment/b28fc57c.png");
+    assert_eq!(
+        status,
+        200,
+        "main.py used this exact URL for a nested note: {headers} / {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(headers.contains("image/png"));
+    assert_eq!(bytes, b"nested png");
+}
+
+/// Purpose: A root-looking legacy link must not guess between duplicate attachments or expose other files.
+#[test]
+fn a_legacy_attachment_link_refuses_duplicates_and_non_attachments() {
+    let root = seeded_root();
+    for directory in ["AI/.attachment", "literature/.attachment"] {
+        std::fs::create_dir_all(root.join(directory)).expect("attachment directory");
+        std::fs::write(root.join(directory).join("same.png"), directory.as_bytes()).expect("image");
+    }
+    let port = loong_kb::web::spawn_on(&root, 0, empty_models()).expect("spawn");
+    let (status, _, _) = http_get_raw(port, "/.attachment/same.png");
+    assert_eq!(status, 404, "a duplicate filename is ambiguous");
+    let (status, _, _) = http_get_raw(port, "/rust.md");
+    assert_eq!(
+        status, 404,
+        "the catch-all must not become a public file server"
+    );
+}

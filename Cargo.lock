@@ -2242,6 +2242,8 @@ name = "loong-kb"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "crc32fast",
+ "flate2",
  "futures",
  "loong-config",
  "loong-providers",

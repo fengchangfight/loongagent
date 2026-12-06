@@ -1448,15 +1448,35 @@ fn deserialize_version_token<'de, D>(deserializer: D) -> Result<String, D::Error
 where
     D: serde::Deserializer<'de>,
 {
+    /// Purpose: The visitor that accepts an mtime token in either JSON form.
+    ///
+    /// # Contract
+    /// - **Serves:** `deserialize_version_token`.
+    /// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+    /// - **Up:** `deserializer.deserialize_any(VersionToken)`.
+    /// - **Down:** its three `visit_*` methods.
+    /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
     struct VersionToken;
 
     impl serde::de::Visitor<'_> for VersionToken {
+        /// Purpose: The token as a decimal string, the only form the handler compares.
+        ///
+        /// # Contract
+        /// - **Serves:** `deserialize_version_token`.
+        /// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Saving.
+        /// - **Up:** serde, when it reads `SaveBody::mtime`.
+        /// - **Down:** nothing; it is a type alias for `String`.
+        /// - **Verify:** `cargo test -p loong-kb --test web_smoke`.
         type Value = String;
 
+        /// Purpose: Say what the visitor accepts, for serde's own error message.
+        /// Contract: serde, when the JSON is neither a string nor an integer.
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("an exact decimal mtime string or integer")
         }
 
+        /// Purpose: Take the string form unchanged, so no digits are lost to a float.
+        /// Contract: serde; this is the form the page sends.
         fn visit_str<E>(self, value: &str) -> Result<String, E>
         where
             E: serde::de::Error,
@@ -1464,6 +1484,8 @@ where
             Ok(value.to_string())
         }
 
+        /// Purpose: Take an integer token from a client of the original API.
+        /// Contract: serde; only reached when the JSON number is not negative.
         fn visit_i64<E>(self, value: i64) -> Result<String, E>
         where
             E: serde::de::Error,
@@ -1471,6 +1493,8 @@ where
             Ok(value.to_string())
         }
 
+        /// Purpose: Take an integer token that does not fit in `i64`.
+        /// Contract: serde; a nanosecond mtime past 2262 arrives here.
         fn visit_u64<E>(self, value: u64) -> Result<String, E>
         where
             E: serde::de::Error,
@@ -1938,7 +1962,16 @@ fn content_disposition(filename: &str) -> String {
 }
 
 /// Purpose: Find the one nested attachment a legacy root-looking link referred to.
-/// Contract: `resolve_attachment`; private state and symlinked directories are skipped.
+///
+/// Private state and symlinked directories are skipped, and a name that appears
+/// twice returns `None`: guessing would serve the wrong picture.
+///
+/// # Contract
+/// - **Serves:** `resolve_attachment`, for main.py's `/.attachment/{name}` links.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `resolve_attachment`.
+/// - **Down:** `fs::read_dir`, `DirEntry::file_type`, `crate::notes::ATTACHMENT_DIR`.
+/// - **Verify:** `cargo test -p loong-kb --test web_smoke attachment`.
 fn unique_nested_attachment(root: &Path, name: &str) -> Option<std::path::PathBuf> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         return None;

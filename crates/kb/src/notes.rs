@@ -246,8 +246,17 @@ impl Order {
         Ok(())
     }
 
-    /// Purpose: Replace one name in a directory's *effective* order, keeping its place.
-    /// Contract: `rename`; materialising first keeps an unlisted name where it was seen.
+    /// Purpose: Replace one name in a directory's effective order, keeping its place.
+    ///
+    /// The list is materialised first, so a name that was never saved keeps the
+    /// position it had on screen instead of jumping to the end.
+    ///
+    /// # Contract
+    /// - **Serves:** `rename`, whose whole point is that the row does not move.
+    /// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+    /// - **Up:** `rename`.
+    /// - **Down:** `effective_names`, `set`.
+    /// - **Verify:** `cargo test -p loong-kb notes`.
     fn replace_name(
         &mut self,
         root: &Path,
@@ -349,7 +358,16 @@ pub fn safe_path(root: &Path, rel: &str, target: Target) -> Result<PathBuf, KbEr
 }
 
 /// Purpose: Refuse a path whose nearest existing ancestor resolves outside the root.
-/// Contract: `safe_path`; follows symlinks on purpose, so a link out is caught.
+///
+/// Symlinks are followed on purpose: a link inside the root that points out is
+/// exactly the attack this check exists to catch.
+///
+/// # Contract
+/// - **Serves:** `safe_path`, the one gate every request path passes.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Path safety.
+/// - **Up:** `safe_path`.
+/// - **Down:** `Path::canonicalize`, `Path::exists`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn contained(root: &Path, full: &Path) -> Result<(), KbError> {
     let canon_root = root
         .canonicalize()
@@ -455,7 +473,13 @@ pub fn tree(root: &Path) -> Result<Vec<Node>, KbError> {
 }
 
 /// Purpose: Build one directory's nodes, recursing into subdirectories.
-/// Contract: `tree`; `dir_rel` is `""` for the root and has no trailing slash.
+///
+/// # Contract
+/// - **Serves:** `tree`, and itself for each subdirectory.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The tree.
+/// - **Up:** `tree`.
+/// - **Down:** `listing`, itself.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn build(root: &Path, dir_rel: &str, order: &Order) -> Result<Vec<Node>, KbError> {
     let mut nodes = Vec::new();
     for (name, is_dir) in listing(root, dir_rel, order)? {
@@ -570,7 +594,13 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// Purpose: Refuse a name that is not a single, plain path component.
-/// Contract: `create_note`, `create_dir`, `rename`, `save_image`.
+///
+/// # Contract
+/// - **Serves:** `note_name`, `create_dir`, `rename`, `save_image`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §Path safety.
+/// - **Up:** `note_name`, `create_dir`, `rename`, `save_image`.
+/// - **Down:** `str::trim`, `str::contains`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn plain_name(name: &str) -> Result<String, KbError> {
     let name = name.trim();
     if name.is_empty() {
@@ -899,7 +929,17 @@ pub fn save_image(
 }
 
 /// Purpose: Make one safe filename using main.py's character replacement and extension rules.
-/// Contract: `save_image`; no directory component survives, and a missing extension becomes `.png`.
+///
+/// No directory component survives, and a missing or unknown extension becomes
+/// `.png`, so a pasted blob always lands in `.attachment/` under a name this
+/// server chose.
+///
+/// # Contract
+/// - **Serves:** `save_image`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `save_image`.
+/// - **Down:** `random_attachment_stem`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn safe_image_name(original: &str) -> String {
     let name: String = original
         .chars()
@@ -942,7 +982,16 @@ fn image_extension(content_type: &str) -> &'static str {
 }
 
 /// Purpose: Produce the eight lowercase hexadecimal characters main.py took from UUID4.
-/// Contract: `save_image`; OS entropy first, with a process-random fallback.
+///
+/// OS entropy first, with a process-random fallback, so an unnamed paste never
+/// collides with an earlier one.
+///
+/// # Contract
+/// - **Serves:** `safe_image_name`, when the request named no file.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §The editor.
+/// - **Up:** `safe_image_name`.
+/// - **Down:** `/dev/urandom`, `RandomState::build_hasher`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn random_attachment_stem() -> String {
     let mut bytes = [0u8; 4];
     if std::fs::File::open("/dev/urandom")
@@ -961,7 +1010,16 @@ fn random_attachment_stem() -> String {
 }
 
 /// Purpose: The files a ZIP of `dir_rel` should carry, as paths relative to the root.
-/// Contract: `zip`; the same visibility rule the tree uses, plus attachments.
+///
+/// The same visibility rule the tree uses, plus attachments: a note that shows a
+/// picture must not arrive as a broken link.
+///
+/// # Contract
+/// - **Serves:** `zip`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `zip`.
+/// - **Down:** `safe_path`, `visible`, `fs::read_dir`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn collect_files(root: &Path, dir_rel: &str) -> Result<Vec<PathBuf>, KbError> {
     let start = if dir_rel.is_empty() {
         root.to_path_buf()
@@ -1056,7 +1114,13 @@ struct ZipEntry {
 
 impl ZipEntry {
     /// Purpose: Deflate one file and record the facts both headers repeat.
-    /// Contract: `zip`; deflate is done first so the sizes are known before any header.
+    ///
+    /// # Contract
+    /// - **Serves:** `zip`.
+    /// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+    /// - **Up:** `zip`.
+    /// - **Down:** `flate2::write::DeflateEncoder`, `crc32fast::hash`, `dos_datetime`.
+    /// - **Verify:** `cargo test -p loong-kb notes`.
     fn new(name: String, bytes: &[u8], mtime_ms: i64) -> Self {
         let mut encoder =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1076,7 +1140,15 @@ impl ZipEntry {
 }
 
 /// Purpose: Put a local header, the deflated body, then the central directory, then the end record.
-/// Contract: `zip`; one pass, so entries never need a second copy in memory.
+///
+/// One pass over the entries, so a file is never held in memory twice.
+///
+/// # Contract
+/// - **Serves:** `zip`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `zip`.
+/// - **Down:** `push_local`, `push_central`, `push_eocd`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn assemble(entries: &[ZipEntry]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
@@ -1094,7 +1166,13 @@ fn assemble(entries: &[ZipEntry]) -> Vec<u8> {
 }
 
 /// Purpose: Write one local file header (30 bytes) plus its name.
-/// Contract: `assemble`; sizes and CRC are known, so no data descriptor is used.
+///
+/// # Contract
+/// - **Serves:** `assemble`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `assemble`.
+/// - **Down:** nothing; it copies the entry's fields and name into `out`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn push_local(out: &mut Vec<u8>, entry: &ZipEntry) {
     let name = entry.name.as_bytes();
     out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -1112,7 +1190,16 @@ fn push_local(out: &mut Vec<u8>, entry: &ZipEntry) {
 }
 
 /// Purpose: Write one central directory record, which repeats the header and adds the offset.
-/// Contract: `assemble`; a missing field here makes an archive that lists nothing.
+///
+/// A missing field here makes an archive that lists nothing, so the order of the
+/// fields matters more than their values.
+///
+/// # Contract
+/// - **Serves:** `assemble`.
+/// - **Design:** `docs/superpowers/specs/2026-12-05-kb-note-tree-editor.md` §ZIP export.
+/// - **Up:** `assemble`.
+/// - **Down:** nothing; it copies the entry's fields, the offset and the name into `out`.
+/// - **Verify:** `cargo test -p loong-kb notes`.
 fn push_central(out: &mut Vec<u8>, entry: &ZipEntry, offset: u32) {
     let name = entry.name.as_bytes();
     out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());

@@ -6,7 +6,7 @@
 - **Verify:** `cargo test -p loong-tools -p loong-sandbox` · `./scripts/check.sh`
 
 Every **registry** tool — all built-ins included — is behind one interface; §6
-names the one exception. That is what gives permissions, hooks and cost metering
+names the two exceptions. That is what gives permissions, hooks and cost metering
 a single chokepoint: the kernel computes an action class for each call, asks one
 policy decision point (PDP) for allow / ask / deny plus the rule that fired, and
 only then runs the tool. Enforcement does not trust that decision alone — a
@@ -187,7 +187,7 @@ supported shape, which is why the contract is `loong_proc` with
 the unconfined server process, so an in-process write outside the workspace is
 caught by neither the sandbox nor the built-in guards.
 
-## 6. The built-in tools, and the one exception
+## 6. The built-in tools, and the two exceptions
 
 | Tool | Class | Notes |
 |---|---|---|
@@ -200,15 +200,15 @@ caught by neither the sandbox nor the built-in guards.
 | `web_fetch` | `OutOfBounds` | one GET of an `http(s)` URL, never a loopback or private host; HTML becomes text, saved under `.loongagent/fetch/`, and the model reads an excerpt ([web-fetch.md](web-fetch.md)) |
 | `mcp__<server>__<tool>` | from `mcp.toml` | a server process the kernel starts at build; not covered by `ExecContext` confinement (§4) |
 
-**`recall` is the exception.** It is not in the `Registry` and it never reaches
-`Pdp::decide`: `Kernel::dispatch` answers it before the registry lookup,
-recording `tool.call` with `ActionClass::Investigate` and then `tool.result`.
-That is defensible only because of what it is — read-only queries against the
-session's own derived memory, which is data the model has already been given in
-full, so there is nothing to gate. It is offered only when a memory exists
-behind it (`Kernel::tool_specs`), and `Kernel::execute` has a matching arm, so
-the answer is produced by the same function however the call is reached. The
-context side of it is [context-ledger.md](context-ledger.md) §5.
+**Two exceptions.** `recall` and the four roster verbs — `spawn`, `collect`, `message`,
+`finish` — are not in the `Registry` and never reach `Pdp::decide`: `Kernel::dispatch`
+answers them before the registry lookup, recording `tool.call` then `tool.result`.
+`recall` is defensible because it is read-only queries against the session's own derived
+memory ([context-ledger.md](context-ledger.md) §5). The roster verbs are defensible because the
+**roster is the authorisation**: an undeclared name cannot be spawned, a tool absent from a
+declaration is absent from the child's list, and an undeclared peer cannot be messaged. What a
+child then does is gated twice: its own PDP, and the write lease ([multi-agent.md](multi-agent.md) §5).
+All four exist only with a roster.
 
 ## 7. What a tool author must declare
 

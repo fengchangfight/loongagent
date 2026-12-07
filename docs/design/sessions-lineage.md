@@ -57,12 +57,18 @@ branch. The tree mechanics are owned by [events-storage.md](events-storage.md) �
 A child session references its parent instead of copying it, and `Kernel::lineage` plus
 `Kernel::replay_history` stitch the ancestor prefix to the child's own events. The reference,
 the replay, and the labels that mark inherited history are owned by
-[events-storage.md](events-storage.md) §5. What this document owns is the lifecycle: only
-`fork` produces a child today; the schema also names `delegation` and `import`, and neither
-has a writer. A missing ancestor is fatal — the session names the chain and refuses to open,
-because without its prefix it is inoperable (ADR-0014, ADR-0015).
+[events-storage.md](events-storage.md) §5. What this document owns is the lifecycle: two kinds of
+child exist — `fork`, a person continuing a session, and `delegation`, an agent created with a
+task by another agent ([multi-agent.md](multi-agent.md), ADR-0025). The schema's third origin,
+`import`, still has no writer. A missing ancestor is fatal — the session names the chain and
+refuses to open, because without its prefix it is inoperable (ADR-0014, ADR-0015).
 
 ## 4. Fork semantics
+
+**`fork` and `delegation` differ in who continues, not in how the tree is written.** A fork is a
+person picking up a session; a delegation is an agent created with a task, and its one event
+records the parent, the point and the agent's name. Everything below about the event, the
+`create_new` and the prefix applies to both.
 
 `loongagent fork [ID] [--at SEQ]` is a CLI command, not a wire method. With no id it takes the
 project's newest session. The fork point defaults to the parent's last event; `--at` accepts

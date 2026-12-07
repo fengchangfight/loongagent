@@ -1,13 +1,13 @@
 # ADR-0025 — Multi-agent is a roster: declared agents, four verbs, no scheduler
 
-- **Status:** Proposed, awaiting the person's signature
+- **Status:** Accepted (signed by the person in session, 2026-12-06)
 - **Up:** [../design/README.md](../design/README.md)
 - **Date:** 2026-12-06
 - **Decides:** How a session may run more than one agent without giving up control
   of who exists, what they may do, or what it costs. Fits inside ADR-0011 (one
   orchestrator — the parent's visible plan; artifacts, not chat; isolated
   writers) and gives ADR-0015's `delegation` origin its first writer.
-- **Design docs:** [spec](../superpowers/specs/2026-12-06-multi-agent-roster-design.md)
+- **Design docs:** [spec](../superpowers/specs/2026-12-06-multi-agent-roster-design.md) · [design: multi-agent](../design/multi-agent.md) · [plan](../superpowers/plans/2026-12-06-multi-agent-roster.md)
 
 ## Context
 

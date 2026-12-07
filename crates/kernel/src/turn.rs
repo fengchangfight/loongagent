@@ -67,6 +67,7 @@ mod memory_block;
 mod model;
 mod nudge;
 mod recall;
+mod roster_prompt;
 mod session;
 mod summary;
 mod task_card;
@@ -410,6 +411,13 @@ pub struct KernelConfig {
     /// rollback path: a session with no blocks behaves exactly as it did before the
     /// feature existed.
     pub instructions: Vec<InstructionBlock>,
+    /// The roster this session may delegate to (ADR-0025), or `None` for a session with
+    /// no multi-agent capability at all.
+    ///
+    /// `None` is the default and the rollback path: the four verbs are not in the tool
+    /// list, the catalogue is not in the system prompt, and the loop behaves exactly as
+    /// it did before the feature existed.
+    pub roster: Option<loong_roster::Roster>,
 }
 
 impl KernelConfig {
@@ -435,6 +443,7 @@ impl KernelConfig {
             bootstrap_skills: Vec::new(),
             bootstrap_notes: Vec::new(),
             instructions: Vec::new(),
+            roster: None,
         }
     }
 

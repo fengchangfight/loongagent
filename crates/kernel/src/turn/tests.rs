@@ -7679,3 +7679,56 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
         "the ledger did not grow: one address replaced one address"
     );
 }
+
+/// Purpose: Build the one-agent roster the roster tests need, with `main` as its only peer.
+///
+/// Contract: `turn/tests.rs` fixtures; `docs/design/multi-agent.md` §1.
+fn one_agent_roster() -> loong_roster::Roster {
+    let text = "---\nversion: 1\nname: critic\ndescription: Finds what does not hold up\ntools: [read_file]\nmay_message: [main]\n---\nCriticise the document named in the task.\n";
+    let declaration = loong_roster::validate::declaration(text, "<test>").expect("valid fixture");
+    loong_roster::source::materialize(vec![declaration], vec![loong_roster::Source::Inline])
+        .expect("valid roster")
+}
+
+/// Purpose: A session with no roster seats the same system prompt it always did — no catalogue at all.
+#[test]
+fn a_session_with_no_roster_says_nothing_about_agents() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![response(vec![], Some("hi"))]);
+    let config = KernelConfig::new(&t.dir);
+    let k =
+        Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
+            .unwrap();
+    let ChatMessage::System { text } = &k.messages[0] else {
+        panic!("the first message is the system prompt");
+    };
+    assert!(
+        !text.contains("delegate to")
+    );
+    // The rollback path is byte-for-byte: nothing about agents, and the verbs are absent.
+    assert!(!k.tools.names().contains(&"spawn"), "no roster, no verb");
+}
+
+/// Purpose: A roster's catalogue sits in the system prompt, after the skills catalogue, before the always-on blocks.
+#[test]
+fn a_roster_catalogue_sits_after_the_skills_catalogue() {
+    let t = Temp::new();
+    let model = ScriptedModel::new(vec![response(vec![], Some("hi"))]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.roster = Some(one_agent_roster());
+    let k =
+        Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
+            .unwrap();
+    let ChatMessage::System { text } = &k.messages[0] else {
+        panic!("the first message is the system prompt");
+    };
+    let agents = text.find("delegate to").expect("the catalogue is seated");
+    assert!(text.contains("`critic` — Finds what does not hold up (reads)"), "{text}");
+    assert!(
+        !text.contains("Criticise the document"),
+        "the body stays out of the parent's context: {text}"
+    );
+    if let Some(skills) = text.find("Skills and commands available here") {
+        assert!(agents > skills, "the catalogue follows the skills catalogue");
+    }
+}

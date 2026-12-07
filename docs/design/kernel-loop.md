@@ -10,8 +10,8 @@ the model for a completion, runs the tools the model asks for, feeds their outpu
 back, and repeats. It ends when the model answers without a tool call, when a tool
 call needs a human decision, when the person stops it, or when the step budget is
 spent. Every step and every tool call is an event ([ADR-0003](../decisions/0003-jsonl-truth-sqlite-index.md)).
-The ledger is the accounting path for everything the loop records; the one message
-that bypasses it, the nudge correction, is named in §4 ([ADR-0006](../decisions/0006-context-engine.md)).
+The ledger is the accounting path for everything the loop records, except the §4 nudge
+([ADR-0006](../decisions/0006-context-engine.md)).
 
 ## 1. What a turn takes in, and what it leaves behind
 
@@ -67,8 +67,8 @@ each renewal, so an approval resume still spends what the turn has left:
    the task card are seated once per turn, before the first request: they sit
    before the conversation, so moving them would invalidate the provider's cache.
 4. **Request.** `CompletionRequest { messages: self.messages.clone(), tools:
-   self.tool_specs() }`. `Kernel::tool_specs` adds `recall` only when there is a
-   memory behind it.
+   self.tool_specs() }`. `Kernel::tool_specs` adds `recall` only when a memory backs it,
+   and the four roster verbs only when a roster exists ([multi-agent.md](multi-agent.md) §3).
 5. **Route.** `Router::select` receives `Facts { context_tokens:
    self.ledger.total_tokens(), step }`. A rule may choose a model; a name this
    session does not have falls back to `selected_model`. A change appends
@@ -87,7 +87,9 @@ each renewal, so an approval resume still spends what the turn has left:
    `Kernel::dispatch` for each call in order. A dispatch that parks the turn returns
    `Dispatch::Pending`; the remaining calls get a `tool.call` and a `tool.result` saying
    they did not run — a provider requires one result per call, and a resume needs the
-   call to place that result.
+   call to place that result. `spawn`, `collect`, `message` and `finish` are answered by
+   the kernel before the registry lookup, beside `recall`, because they act on
+   sessions rather than through a `Tool`. Each writes `tool.call` then `tool.result`;
 
 If a segment runs out and the turn may not (or cannot usefully) renew, it
 appends one assistant `message.appended` with a "stopped after N steps" note and
@@ -104,18 +106,13 @@ returns with `steps = steps_taken`. That is the step-limit ending, not a stop.
 
 Inside one registry tool call the events normally run: `tool.call`, any
 `hook.fired` from a `pre_tool` hook, `policy.decided`, then `tool.result` and any
-`post_tool` `hook.fired`. The PDP decides before `tool.call`; the hooks may tighten
-the verdict, so `policy.decided` records the stricter one. An ask fires the
-`permission_requested` hooks and then writes `approval.requested` in place of the
-result. A `/yolo` or `/god` ask records the relaxation as a second `policy.decided`
-before it executes; it does not write a second `tool.call`, because one call is one event
-and a repeat would hand a resumed session two calls with one id, which strict
-providers reject. A `recall` call is the exception: it is answered from the
-session's own record and skips both the registry and the PDP, so it writes
-`tool.call` then `tool.result`.
-
-Hooks can tighten a ruling but never widen one (`tighten` in `turn/hooks.rs`), so
-the verdict in `policy.decided` is the stricter of the PDP's and the hooks'.
+`post_tool` `hook.fired`. The PDP decides before `tool.call`; hooks can tighten a
+verdict but never widen one (`tighten` in `turn/hooks.rs`), so `policy.decided` records
+the stricter of the two. An ask fires the `permission_requested` hooks and then writes
+`approval.requested` in place of the result. A `/yolo` or `/god` ask records the
+relaxation as a second `policy.decided` before it executes; it does not write a second
+`tool.call`, because one call is one event and a repeat would hand a resumed session
+two calls with one id, which strict providers reject.
 
 ## 4. The step budget and the nudge
 
@@ -138,11 +135,10 @@ A clearing pass can loop without repeating a call: it frees a little, the next
 step refills it, and the pass fires again. `Kernel.compaction_steps` records the
 step and the tokens each pass freed; three passes inside a five-step window **that
 each freed under 5% or left the context over its ceiling** end the turn with a
-*compaction thrash* note instead of paying for the same clear-then-refill again.
-A pass that frees real room is ordinary aging, even three times in a row. The note
-names `budget_tokens`; it does not name `keep_newest_tokens`, which cannot help — a
-larger window keeps more verbatim and frees less. With the stub rung in place the
-stop should be rare: it now means even stubbing cannot free anything.
+*compaction thrash* note instead of paying for the same clear-then-refill again. A pass
+that frees real room is ordinary aging, even three times in a row. The note names
+`budget_tokens`, not `keep_newest_tokens`, which cannot help — a larger window keeps more
+verbatim and frees less. With the stub rung in place the stop should be rare.
 
 The leading `System` messages — the operator's prompt, the instruction files and
 the L4 map — are not exchanges. `Kernel::drop_oldest_exchange` skips every one of
@@ -184,8 +180,8 @@ appends `approval.requested` with an id (`appr-N`) and returns `Dispatch::Pendin
 `permission_decided` hooks, and then either runs the call and records `tool.result`
 (plus the `post_tool` hooks) or records a failed result saying the user denied it.
 It then calls `Kernel::run` again with the caller's delta sink
-(`respond_to_approval_with`), so the surface that answered watches the rest of the
-turn. An id mismatch, or an answer with nothing pending, is
+(`respond_to_approval_with`), so the surface that answered watches the rest of the turn.
+An id mismatch, or an answer with nothing pending, is
 `KernelError::OutOfOrder`. An id is unique in the **log**, not just in the
 process: `Kernel::build` seeds `Kernel.approvals` from the index's count of
 `approval.requested`, so a resumed session continues at `appr-10` instead of
@@ -213,8 +209,11 @@ that missed its turn ([ADR-0023](../decisions/0023-steer-rides-the-control-chann
 **Session resume is not approval resume.** `Kernel::open` rebuilds the conversation with
 `Kernel::replay_history`, so the next turn sees the history it had. The parked `PendingCall` lives
 only in memory (`Kernel.pending`), so a restarted process does not resume an unanswered approval;
-the person starts a new turn. The end-to-end flow is [turn-lifecycle.md](flows/turn-lifecycle.md)
-(this document owns the loop, not the whole lifecycle).
+the person starts a new turn. **A child agent never parks**: it has no human, so an ask
+is refused, `policy.decided { verdict: deny, rule: "no-human" }` is recorded, and its
+turn continues ([multi-agent.md](multi-agent.md) §5). The end-to-end flow is
+[turn-lifecycle.md](flows/turn-lifecycle.md) (this document owns the loop, not the whole
+lifecycle).
 
 ## 6. How a turn ends
 
@@ -226,6 +225,7 @@ the person starts a new turn. The end-to-end flow is [turn-lifecycle.md](flows/t
 | **Stalled** | An assistant `message.appended` with the stall-guard note | `final_text` = the note, `steps` = the calls already taken |
 | **Compaction thrash** | An assistant `message.appended` with the thrash note, after three `compaction.applied` events inside five steps | `final_text` = the note, `steps` = the calls already taken |
 | **Step limit** | An assistant `message.appended` with the limit note | `final_text` = the note, `steps` = `steps_taken` |
+| **Capped by a roster limit** | The same note, and the artifact records `stopped_by` | `final_text` = the note, and `stopped_by` names the cap — a turn stopped by a cap never reads like one that concluded |
 | **Refused before the loop** | `skill.invoked` with an `error`, or a tightening `hook.fired` from `user_prompt_submit` | `refused`, `steps` = 0 |
 | **Error** | The events written before the failure are still in the log | `Err(KernelError)`: `Model`, `Log`, `Encode`, or `OutOfOrder` |
 

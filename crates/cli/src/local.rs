@@ -1788,6 +1788,7 @@ mod tests {
             port: 0,
             stdio: false,
             control_fd: None,
+            roster: None,
             budget: None,
             keep_newest: None,
             max_steps: None,

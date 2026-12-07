@@ -58,16 +58,16 @@ follows the kind, never the value's shape:
 | Kind | Keys | Rule |
 |---|---|---|
 | **free-override** | `model`, `base_url`, `profile`, `models`, `router.default`, `router.rules`, `context_engine`, `control.profile` | most local wins |
-| **narrow-only** | `budget_tokens`, `keep_newest_tokens`, `max_steps`, `compact_at_percent`, `max_context_size`, `reserved_context_size`, every `context_engine.*`, `permissions` | strictest wins, whatever the order |
-| **add-only** | `skill_dirs`, `disable_skills` | union; a lower layer may switch an entry off by identity |
+| **narrow-only** | `budget_tokens`, `keep_newest_tokens`, `max_steps`, `compact_at_percent`, `max_context_size`, `reserved_context_size`, `rosters`, every `context_engine.*`, `permissions` | strictest wins, whatever the order |
+| **add-only** | `skill_dirs`, `agent_dirs`, `disable_skills` | union; a lower layer may switch an entry off by identity |
 | **reference** | `api_key` | like free-override, but the value must be a reference (`env:NAME`, `file:PATH#KEY`, `keychain:…`, `gateway:…`); a literal is refused |
 
-For narrow-only, numbers are strictest when **smallest** — a smaller budget, fewer steps —
-except `reserved_context_size`, where **largest** is stricter because more room for the answer
-is the conservative choice. Verdicts rank `allow < ask < deny`. The `enabled` switches travel
-as 0/1 numbers, so `0` (off) is stricter and a firm can force a facility off. `models.*` is
-free-override, but its `budget_tokens` and `max_context_size` merge by minimum, so a local
-redefinition cannot widen what an organisation declared.
+For narrow-only, numbers are strictest when **smallest** — a smaller budget, fewer steps — except
+`reserved_context_size`, where **largest** is stricter because more room for the answer is the
+conservative choice. Verdicts rank `allow < ask < deny`. The `enabled` switches, `rosters`
+included, travel as 0/1 numbers, so `0` (off) is stricter and a firm can force a facility off.
+`models.*` is free-override, but its `budget_tokens` and `max_context_size` merge by minimum,
+so a local redefinition cannot widen what an organisation declared.
 
 A key set by the `control` layer is **locked** against every lower layer: changing a
 free-override or reference key is an error naming the pack, while a narrow-only key may still
@@ -76,15 +76,15 @@ be narrowed and an add-only one added to. That is what makes
 
 Every resolved key carries provenance: the winning layer, the artifact (`<defaults>`, a file
 path, or the pack's issuer/version), and the layers that lost. `config show` and `config
-explain` print it; the PDP uses the same row for its rule (`permission_with_source` →
-`builtin` or `profile:<layer>`). An unknown key is an error, not a silent no-op, and every
-profile struct is `deny_unknown_fields`.
+explain` print it; the PDP uses the same row for its rule (`permission_with_source` → `builtin`
+or `profile:<layer>`). An unknown key is an error; every profile struct is `deny_unknown_fields`.
 
 ## 3. The project layer and the mode guard
 
 The project layer is the one a repository controls, so it may not set `model`, `base_url`,
 `api_key`, and may not define `[[models]]` — a repository must not choose where prompts go
-or whether an install is managed. Its `skill_dirs` must resolve inside the workspace.
+or whether an install is managed. Its `skill_dirs` and `agent_dirs` must resolve inside the
+workspace.
 
 The memory's own section needs no endpoint rule any more: there is no summariser model to
 point anywhere (ADR-0024). `[context_engine]` carries the master switch and the three ladder

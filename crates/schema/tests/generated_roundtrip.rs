@@ -230,6 +230,48 @@ fn roundtrip_session_forked() {
 }
 
 #[test]
+fn roundtrip_roster_agent() {
+    roundtrip::<g::RosterAgent>(
+        r#"{"name": "<string>","description": "<string>","tools": ["<string>"],"writes": true,"model": "<string>"}"#,
+    );
+}
+
+#[test]
+fn roundtrip_roster_materialized() {
+    roundtrip::<g::RosterMaterialized>(
+        r#"{"roster_id": "<string>","fingerprint": "<string>","sources": ["<string>"],"agents": [{"name": "<string>","description": "<string>","tools": ["<string>"],"writes": true,"model": "<string>"}]}"#,
+    );
+}
+
+#[test]
+fn roundtrip_artifact() {
+    roundtrip::<g::Artifact>(
+        r#"{"summary": "<string>","files": ["<string>"],"open_items": ["<string>"]}"#,
+    );
+}
+
+#[test]
+fn roundtrip_agent_spawned() {
+    roundtrip::<g::AgentSpawned>(
+        r#"{"child_session": "<string>","agent": "<string>","roster_id": "<string>","task": "<string>","write_slot": true}"#,
+    );
+}
+
+#[test]
+fn roundtrip_agent_messaged() {
+    roundtrip::<g::AgentMessaged>(
+        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","text": "<string>"}"#,
+    );
+}
+
+#[test]
+fn roundtrip_agent_finished() {
+    roundtrip::<g::AgentFinished>(
+        r#"{"agent": "<string>","child_session": "<string>","artifact": {"summary": "<string>","files": ["<string>"],"open_items": ["<string>"]},"stopped_by": "<string>","derived": true}"#,
+    );
+}
+
+#[test]
 fn roundtrip_turn_interrupted() {
     roundtrip::<g::TurnInterrupted>(r#"{"reason": "<string>"}"#);
 }
@@ -317,6 +359,10 @@ fn declared_events_match_the_envelope_table() {
     assert_eq!(g::is_ignorable_event("turn.interrupted"), Some(false));
     assert_eq!(g::is_ignorable_event("permissions.relaxed"), Some(false));
     assert_eq!(g::is_ignorable_event("session.forked"), Some(false));
+    assert_eq!(g::is_ignorable_event("roster.materialized"), Some(false));
+    assert_eq!(g::is_ignorable_event("agent.spawned"), Some(false));
+    assert_eq!(g::is_ignorable_event("agent.messaged"), Some(false));
+    assert_eq!(g::is_ignorable_event("agent.finished"), Some(false));
     assert_eq!(g::is_ignorable_event("message.appended"), Some(false));
     assert_eq!(g::is_ignorable_event("tool.call"), Some(false));
     assert_eq!(g::is_ignorable_event("tool.result"), Some(false));
@@ -348,6 +394,18 @@ fn every_event_payload_roundtrips() {
     );
     roundtrip::<g::SessionForked>(
         r#"{"origin": "<string>","parent_session": "<string>","parent_seq": 1}"#,
+    );
+    roundtrip::<g::RosterMaterialized>(
+        r#"{"roster_id": "<string>","fingerprint": "<string>","sources": ["<string>"],"agents": [{"name": "<string>","description": "<string>","tools": ["<string>"],"writes": true,"model": "<string>"}]}"#,
+    );
+    roundtrip::<g::AgentSpawned>(
+        r#"{"child_session": "<string>","agent": "<string>","roster_id": "<string>","task": "<string>","write_slot": true}"#,
+    );
+    roundtrip::<g::AgentMessaged>(
+        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","text": "<string>"}"#,
+    );
+    roundtrip::<g::AgentFinished>(
+        r#"{"agent": "<string>","child_session": "<string>","artifact": {"summary": "<string>","files": ["<string>"],"open_items": ["<string>"]},"stopped_by": "<string>","derived": true}"#,
     );
     roundtrip::<g::MessageAppended>(r#"{"role": "user","text": "<string>"}"#);
     roundtrip::<g::ToolCall>(

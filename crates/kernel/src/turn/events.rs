@@ -178,7 +178,7 @@ impl Kernel {
     /// Watch events as they are recorded. Scoped by the caller (the server installs one
     /// for the duration of a turn and clears it afterwards), because a sink that
     /// outlives its transport would write into nothing.
-    pub fn set_event_sink(&mut self, sink: Option<Box<dyn FnMut(&gen::EventEnvelope)>>) {
+    pub fn set_event_sink(&mut self, sink: Option<Box<dyn FnMut(&gen::EventEnvelope) + Send>>) {
         self.event_sink = sink;
     }
 }

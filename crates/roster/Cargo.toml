@@ -1,0 +1,10 @@
+[package]
+name = "loong-roster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The multi-agent roster format: parse, validate, fingerprint (ADR-0025)"
+
+[dependencies]
+sha2.workspace = true
+hex.workspace = true

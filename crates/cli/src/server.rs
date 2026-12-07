@@ -396,12 +396,100 @@ fn build_kernel(
     config.settings.skill_dirs.extend(plugins.skill_dirs());
     config.bootstrap_skills = plugins.bootstrap_skills();
     config.bootstrap_notes = plugins.bootstrap_notes();
-    if path.exists() {
+    // Multi-agent (ADR-0025): a roster, if one is named or reachable, and the factory a
+    // child needs. Both are wired here so every path that builds a kernel — the first
+    // session and every `session.new` — offers the same capability.
+    config.roster = load_roster(args, settings)?;
+    let factory = model_factory(settings, &args.profile_base());
+    let kernel = if path.exists() {
         Kernel::open_with_models(path, config, models)
     } else {
         Kernel::create_with_models(path, config, models)
     }
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(kernel.with_model_factory(factory))
+}
+
+/// Purpose: Build the factory a child agent's model comes from, by name, from the profile.
+///
+/// Serves: `build_kernel`, and through it `spawn`.
+/// Design: `docs/design/multi-agent.md` §6.
+/// Up: `build_kernel`.
+/// Down: `build_model_from_spec`, so a child uses exactly the endpoint its profile names.
+/// Verify: `cargo test -p loongagent`.
+fn model_factory(
+    settings: &loong_config::Profile,
+    base: &Path,
+) -> loong_kernel::turn::ModelFactory {
+    let specs = settings.models.clone();
+    let base = base.to_path_buf();
+    std::sync::Arc::new(move |name: &str| {
+        if let Some(spec) = specs.iter().find(|s| s.name == name) {
+            return build_model_from_spec(spec, &base);
+        }
+        if name == "default" || specs.is_empty() {
+            // The same double a fresh checkout runs on, so a roster works before anyone
+            // has configured a provider.
+            return Ok(Box::new(UnconfiguredModel) as Box<dyn Model>);
+        }
+        Err(format!(
+            "no model named `{name}` in the profile; it offers {}",
+            if specs.is_empty() {
+                "none".to_string()
+            } else {
+                specs
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ))
+    })
+}
+
+/// Purpose: Read the roster this session runs under: `--roster` first, then `agent_dirs`.
+///
+/// Serves: `build_kernel`, and the `agents` command that prints the same roster.
+/// Design: `docs/design/multi-agent.md` §2.
+/// Up: `build_kernel`.
+/// Down: `loong_roster::source::load_roots`, which validates before anything is spawned.
+/// Verify: `cargo test -p loongagent`.
+fn load_roster(
+    args: &Args,
+    settings: &loong_config::Profile,
+) -> Result<Option<loong_roster::Roster>, String> {
+    let roots: Vec<(std::path::PathBuf, loong_roster::Source)> = match &args.roster {
+        // The flag wins outright: a person who names a roster means that roster, not that
+        // one plus whatever the profile happens to point at.
+        Some(path) => {
+            let path = if path.is_absolute() {
+                path.clone()
+            } else {
+                args.cwd.join(path)
+            };
+            vec![(path.clone(), loong_roster::Source::Path(path))]
+        }
+        None => settings
+            .agent_dirs
+            .iter()
+            .map(|dir| (dir.clone(), loong_roster::Source::Path(dir.clone())))
+            .collect(),
+    };
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    loong_roster::source::load_roots(&roots)
+        .map(Some)
+        .map_err(|errors| {
+            // A structural problem fails the roster, and a failed roster fails the start:
+            // a typo that quietly yields a weaker agent is the failure this refuses.
+            let detail = errors
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            format!("the roster is not usable:\n  {detail}")
+        })
 }
 
 /// Purpose: Build every model the profile offers, or the one adapter a `--model` flag names.
@@ -760,5 +848,93 @@ mod instruction_wiring_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    /// Purpose: A directory with one declaration in it, and an `Args` that points at it.
+    /// Serves: `a_named_roster_is_loaded_and_a_broken_one_is_refused`.
+    /// Design: `docs/design/multi-agent.md` §2.
+    /// Up: the test below.
+    /// Down: `Args`, written field by field so a new field breaks this loudly.
+    /// Verify: `cargo test -p loongagent roster_tests`.
+    fn args_for(dir: &Path, roster: Option<PathBuf>) -> Args {
+        Args {
+            session: None,
+            session_spec: None,
+            new_session: false,
+            session_source: crate::SessionSource::Created,
+            cwd: dir.to_path_buf(),
+            model: None,
+            profile: None,
+            local: true,
+            centered: false,
+            local_explicit: true,
+            bind: "127.0.0.1:0".to_string(),
+            control_url: None,
+            control_key: None,
+            control_token: None,
+            control_system: false,
+            port: 0,
+            stdio: true,
+            control_fd: None,
+            roster,
+            budget: None,
+            keep_newest: None,
+            max_steps: None,
+            debug_model: false,
+            name: None,
+            git_ref: None,
+            project: false,
+            user: false,
+            skills: None,
+            bootstrap: Vec::new(),
+            force: false,
+            auto: false,
+            reverse_dir: None,
+            session_drawer: None,
+            positional: Vec::new(),
+        }
+    }
+
+    /// Purpose: Pins that `--roster` is read and validated, and that a broken declaration stops the start with its file named.
+    #[test]
+    fn a_named_roster_is_loaded_and_a_broken_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("loong-roster-cli-{}", std::process::id()));
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("critic.md"),
+            "---\nversion: 1\nname: critic\ndescription: finds what does not hold up\ntools: [read_file]\n---\nCriticise the document.\n",
+        )
+        .unwrap();
+
+        let settings = loong_config::Profile::default();
+        let args = args_for(&dir, Some(PathBuf::from("agents")));
+        let roster = load_roster(&args, &settings)
+            .expect("a good roster loads")
+            .expect("Some");
+        assert_eq!(roster.names(), vec!["critic"]);
+
+        // No flag and no `agent_dirs` means no roster at all, which is the default: the
+        // feature costs nothing when nobody asked for it.
+        let none = load_roster(&args_for(&dir, None), &settings).expect("nothing to load");
+        assert!(none.is_none());
+
+        // A typo in a declaration is not a weaker agent, it is a refusal.
+        std::fs::write(
+            agents.join("critic.md"),
+            "---\nversion: 1\nname: critic\ndescription: d\ntool: [read_file]\n---\nbody\n",
+        )
+        .unwrap();
+        let err = load_roster(&args_for(&dir, Some(PathBuf::from("agents"))), &settings)
+            .expect_err("an unknown field is fatal")
+            .to_string();
+        assert!(err.contains("critic.md") && err.contains("tool"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

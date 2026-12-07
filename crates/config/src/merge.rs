@@ -368,6 +368,12 @@ fn merge(layers: &[LayerValues]) -> Result<Profile, ConfigError> {
                 profile.skill_dirs = items.iter().map(PathBuf::from).collect()
             }
             ("disable_skills", Value::List(items)) => profile.disable_skills = items.clone(),
+            ("agent_dirs", Value::List(items)) => {
+                profile.agent_dirs = items.iter().map(PathBuf::from).collect()
+            }
+            // Multi-agent (ADR-0025). Narrow-only, so the strictest value survived the
+            // merge: `0` is "off" and it is the one a repository may not undo.
+            ("rosters", Value::Number(n)) => profile.rosters = Some(*n != 0),
             (other, Value::Verdict(verdict)) => {
                 if let Some(class) = other.strip_prefix("permissions.").and_then(parse_class) {
                     profile.permissions.push((class, *verdict));

@@ -56,6 +56,7 @@ pub type PermissionRequestSlot = std::sync::Arc<std::sync::Mutex<Option<Permissi
 /// Verify: `cargo test -p loong-kernel turn::tests::a_steer_reaches_the_model_inside_the_running_turn`.
 pub type SteerQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
+pub mod agent;
 mod build;
 mod compaction;
 mod confinement;
@@ -67,6 +68,10 @@ mod memory_block;
 mod model;
 mod nudge;
 mod recall;
+
+pub(crate) use self::r#loop::Dispatch;
+pub use agent::{AgentInbox, AgentMessage, Child, Handle, ModelFactory};
+mod roster_prompt;
 mod session;
 mod summary;
 mod task_card;
@@ -410,6 +415,33 @@ pub struct KernelConfig {
     /// rollback path: a session with no blocks behaves exactly as it did before the
     /// feature existed.
     pub instructions: Vec<InstructionBlock>,
+    /// The roster this session may delegate to (ADR-0025), or `None` for a session with
+    /// no multi-agent capability at all.
+    ///
+    /// `None` is the default and the rollback path: the four verbs are not in the tool
+    /// list, the catalogue is not in the system prompt, and the loop behaves exactly as
+    /// it did before the feature existed.
+    pub roster: Option<loong_roster::Roster>,
+    /// The tools this agent may call, when it is a child running under a declaration.
+    ///
+    /// Enforced in `Kernel::dispatch`, not merely in the tool list: a model that names a
+    /// tool it was not given gets `unknown tool` and a recorded result, which is what a
+    /// model that never saw the tool would get.
+    pub allowed_tools: Option<Vec<String>>,
+    /// The read roots this agent's file tools are confined to, when a declaration said so.
+    ///
+    /// Enforced in `Kernel::dispatch` for the file tools; `shell` is stated as the limit
+    /// rather than pretending a prefix check stops it (ADR-0025 §5).
+    pub knowledge: Option<Vec<std::path::PathBuf>>,
+    /// True for a child agent: no person is attached, so a call that would ask is refused
+    /// and recorded instead of parking the turn (ADR-0025 §8.4).
+    pub no_human: bool,
+    /// True for a child agent: its tools are adopted from the parent's registry, so
+    /// `Kernel::build` must not attach MCP servers a second time.
+    pub no_mcp: bool,
+    /// The declared name this kernel runs under, when it is a child agent. `None` is
+    /// the parent, which is the only agent that spawns and reports to the person.
+    pub agent_name: Option<String>,
 }
 
 impl KernelConfig {
@@ -435,6 +467,12 @@ impl KernelConfig {
             bootstrap_skills: Vec::new(),
             bootstrap_notes: Vec::new(),
             instructions: Vec::new(),
+            roster: None,
+            allowed_tools: None,
+            knowledge: None,
+            no_human: false,
+            no_mcp: false,
+            agent_name: None,
         }
     }
 
@@ -535,7 +573,11 @@ pub struct Kernel {
     /// construction: every mutation goes through `record_*`.
     messages: Vec<ChatMessage>,
     /// Called for every event the moment it is written (the server's liveness hook).
-    event_sink: Option<Box<dyn FnMut(&gen::EventEnvelope)>>,
+    ///
+    /// `+ Send` because a child agent runs on its own thread and is a `Kernel` too
+    /// (ADR-0025 §6): this is the only field that stopped `Kernel: Send`, and a probe
+    /// confirmed it before the bound was added.
+    event_sink: Option<Box<dyn FnMut(&gen::EventEnvelope) + Send>>,
     /// How much autonomy this session has been granted, and the only place that
     /// decides it (ADR-0007 §5: an opt-out is a visible event; ADR-0022: three
     /// stops). The sandbox is a different axis and is untouched: an out-of-bounds
@@ -555,6 +597,23 @@ pub struct Kernel {
     /// turn takes them at its next step boundary, where no tool call is waiting for a
     /// result, and records them as an ordinary user message.
     steer_request: SteerQueue,
+    /// Builds one model by name for a child agent (ADR-0025 §6).
+    ///
+    /// A surface installs this during build: `Box<dyn Model>` is neither `Clone` nor
+    /// `Sync`, and the parent is inside its own turn when a child starts, so the only
+    /// way to give a child a model is to ask someone who can build one.
+    model_factory: Option<ModelFactory>,
+    /// The children this session started and has not forgotten (ADR-0025 §6).
+    children: Vec<Child>,
+    /// Messages another agent sent into this kernel, taken at the next step boundary.
+    ///
+    /// True once this kernel recorded an `agent.finished` for itself, by `finish` or by
+    /// derivation: one ending per child, and the chosen one wins.
+    finished: bool,
+    /// A second queue rather than the person's `steer_request` because an agent message
+    /// is recorded on the log when it arrives (`agent.messaged`), and a plain `String`
+    /// cannot carry who said it. Delivery is at the same boundary, by the same code.
+    agent_inbox: AgentInbox,
     /// Ledger entry per message, in lockstep with `messages` (ADR-0006: the
     /// ledger decides, the wire view follows).
     entry_of: Vec<Option<u64>>,
@@ -1071,6 +1130,19 @@ impl Kernel {
                 description: RECALL_DESCRIPTION.to_string(),
                 parameters: recall_parameters(),
             });
+        }
+        // A child's declaration is what its model sees, not just what it may call: a tool
+        // absent from the declaration is absent from the list, so the model never plans
+        // around a capability it would be refused anyway (ADR-0025 §6).
+        if let Some(allow) = &self.config.allowed_tools {
+            specs.retain(|s| allow.iter().any(|t| t == &s.name));
+        }
+        // The roster's verbs, and nothing when there is no roster: a model cannot call a
+        // capability that is not in its tool list, and a session pays nothing for it.
+        let is_child = self.config.agent_name.is_some();
+        let has_roster = self.config.roster.is_some();
+        if has_roster || is_child {
+            specs.extend(agent::verb_specs(has_roster, is_child));
         }
         specs
     }

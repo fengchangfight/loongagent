@@ -1291,3 +1291,58 @@ fn layer_paths_used_to_be_where_they_claim_to_be() {
     assert_eq!(paths[1].1, ws.join(".loongagent/profile.toml"));
     assert_eq!(paths[3].1, PathBuf::from("/tmp/session.toml"));
 }
+
+#[test]
+/// Purpose: Pin that `agent_dirs` unions like `skill_dirs`, and that a project layer may not reach outside the tree.
+fn agent_dirs_union_and_stay_inside_the_workspace() {
+    let ws = workspace();
+    std::fs::create_dir_all(ws.join("agents")).unwrap();
+    let project = write(&ws, "p.toml", "agent_dirs = [\"./agents\"]\n");
+    let user = write(&ws, "u.toml", "agent_dirs = [\"/home/someone/agents\"]\n");
+    let profile = resolve(&[(Layer::Project, project), (Layer::User, user)], &ws).unwrap();
+    assert_eq!(profile.agent_dirs.len(), 2, "{:?}", profile.agent_dirs);
+    assert_eq!(profile.explain("agent_dirs").unwrap().kind, Kind::AddOnly);
+
+    // The same threat as `skill_dirs`: a repository adds agents from its own tree.
+    let outside = write(&ws, "p2.toml", "agent_dirs = [\"/etc/agents\"]\n");
+    let err = resolve(&[(Layer::Project, outside)], &ws)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must stay inside the workspace"), "{err}");
+}
+
+#[test]
+/// Purpose: Pin that a roster is off unless declarations are reachable, and that an explicit `off` wins everywhere.
+fn rosters_are_on_only_when_something_is_reachable() {
+    let ws = workspace();
+    // Nothing said, nothing reachable: off, because with no declaration there is
+    // nothing to spawn and the four verbs must not exist.
+    let profile = resolve(&[], &ws).unwrap();
+    assert!(!profile.rosters_enabled(false));
+    assert!(profile.rosters_enabled(true));
+
+    // A layer may forbid it outright, and then reachability does not matter.
+    let off = write(&ws, "p.toml", "rosters = \"off\"\n");
+    let profile = resolve(&[(Layer::Project, off)], &ws).unwrap();
+    assert!(!profile.rosters_enabled(true));
+}
+
+#[test]
+/// Purpose: Pin that `rosters` is narrow-only, so a repository cannot re-enable what a standing layer forbade.
+fn rosters_narrow_only() {
+    let ws = workspace();
+    let org = write(&ws, "o.toml", "rosters = \"off\"\n");
+    let project = write(&ws, "p.toml", "rosters = \"on\"\n");
+    let profile = resolve(&[(Layer::Org, org), (Layer::Project, project)], &ws).unwrap();
+    // Narrow-only: "off" is the stricter value, so it wins and the loser is recorded.
+    assert_eq!(profile.rosters, Some(false));
+    let row = profile.explain("rosters").unwrap();
+    assert_eq!(row.layer, Layer::Org);
+    assert!(!row.overridden.is_empty(), "the losing layer is recorded");
+
+    // A value nobody implements reads as "on", which is the direction this key must
+    // never fail in — so it is refused instead.
+    let bad = write(&ws, "b.toml", "rosters = \"sometimes\"\n");
+    let err = resolve(&[(Layer::User, bad)], &ws).unwrap_err().to_string();
+    assert!(err.contains("rosters"), "{err}");
+}

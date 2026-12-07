@@ -520,6 +520,10 @@ impl Kernel {
             router,
             selected_model,
             config,
+            model_factory: None,
+            children: Vec::new(),
+            finished: false,
+            agent_inbox: Kernel::new_agent_inbox(),
             messages: Vec::new(),
             mode: loong_schema::PermissionMode::Ask,
             event_sink: None,
@@ -757,6 +761,11 @@ impl Kernel {
         // first turn rather than behind a description (ADR-0018). It is appended to the
         // same pinned entry, so it is as inspectable — and as un-evictable — as the
         // catalogue it sits under.
+        // The roster catalogue goes after the skills catalogue and before the always-on
+        // blocks, and only when a roster exists: with none, this changes nothing.
+        if let Some(roster) = &self.config.roster {
+            body.push_str(&super::roster_prompt::catalogue(roster));
+        }
         if !self.bootstrap.is_empty() {
             body.push_str(
                 "\n\nThe skills below are loaded in full because an installed plugin asks for \

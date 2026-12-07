@@ -70,7 +70,7 @@ fn is_scratch_path(path: &str, cwd: &std::path::Path) -> bool {
 /// Up: `Kernel::dispatch` returns it; `Kernel::run_inner` matches it.
 /// Down: `PendingCall`, `Kernel::respond_to_approval`.
 /// Verify: `cargo test -p loong-kernel turn::tests::an_out_of_bounds_write_asks_then_resumes_on_the_answer`.
-enum Dispatch {
+pub(crate) enum Dispatch {
     /// The call finished; every sequence it appended is already in `events`.
     Done,
     Pending(PendingCall),
@@ -1146,6 +1146,27 @@ impl Kernel {
             events.push(self.record_tool_result(&call.call_id, reply.ok, &reply.output)?);
             return Ok(Dispatch::Done);
         }
+        // The roster's verbs are answered here too, beside `recall` and for the same
+        // reason: they act on sessions rather than through a `Tool`, and the roster is
+        // their authorisation (ADR-0025 §3). Without a roster none of them is a verb.
+        if let Some(done) = self.roster_verb(call, events)? {
+            return Ok(done);
+        }
+        // A child's declaration is an allowlist in fact, not a suggestion: a tool it was
+        // not given is refused here, before the registry is consulted, so the answer is
+        // the same one a model that never saw the tool would get.
+        if self.outside_allowlist(&call.tool) {
+            events.push(self.record_tool_result(
+                &call.call_id,
+                false,
+                "this agent's declaration does not allow that tool",
+            )?);
+            return Ok(Dispatch::Done);
+        }
+        if let Some(refusal) = self.outside_knowledge(&call.tool, &call.args) {
+            events.push(self.record_tool_result(&call.call_id, false, &refusal)?);
+            return Ok(Dispatch::Done);
+        }
         let Some(tool) = self.tools.get(&call.tool) else {
             events.push(self.record_tool_result(
                 &call.call_id,
@@ -1268,6 +1289,32 @@ impl Kernel {
                 Ok(Dispatch::Done)
             }
             Verdict::Ask => {
+                // A child agent has no person attached, so an ask is a refusal with a
+                // name, recorded as one: parking the turn would hang until the person
+                // killed the session (ADR-0025 §5). The parent may widen the declaration
+                // and spawn again, which is a decision a person can see.
+                if self.config.no_human {
+                    events.push(self.append(
+                        gen::event::POLICY_DECIDED,
+                        &json!({
+                            "verdict": Verdict::Deny,
+                            "rule": "no-human",
+                            "tool": tool_name,
+                        }),
+                    )?);
+                    let output = format!(
+                        "refused: no person is attached to this agent, so nothing can be approved \
+                         ({}: {})",
+                        ruling.rule, ruling.reason
+                    );
+                    events.push(self.record_tool_result(&call.call_id, false, &output)?);
+                    self.fire_hooks(
+                        HookEvent::PostTool,
+                        json!({"tool": tool_name, "call_id": call.call_id, "ok": false, "output": output}),
+                        events,
+                    )?;
+                    return Ok(Dispatch::Done);
+                }
                 // A command the person already approved this session, in this
                 // exact shape, does not ask again. Only the irreversible class
                 // reaches here unrelaxed (YOLO covers the rest above), and only
@@ -1621,6 +1668,9 @@ impl Kernel {
             }
             events.push(self.record_user(&text)?);
         }
+        // An agent's message travels the same boundary as a person's steer, and only
+        // that: it can never land inside a tool call (ADR-0025 §6).
+        self.drain_agent_inbox(events)?;
         Ok(())
     }
 

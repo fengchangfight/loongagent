@@ -213,6 +213,11 @@ struct Args {
     /// (`--control-fd N`). Only a surface that spawns the server passes it; a person
     /// running `server --stdio` by hand does not need one.
     control_fd: Option<i32>,
+    /// `--roster PATH`: the declarations this session may delegate to (ADR-0025).
+    ///
+    /// A path rather than a switch, and a file or a directory rather than a config key,
+    /// because a roster is a document a person writes: `docs/design/multi-agent.md` §2.
+    roster: Option<PathBuf>,
     /// Context budget in tokens; 0 means unbounded.
     budget: Option<u64>,
     /// Newest context left verbatim when compaction runs.
@@ -307,6 +312,7 @@ impl Args {
             port: 8737,
             stdio: false,
             control_fd: None,
+            roster: None,
             budget: None,
             keep_newest: None,
             max_steps: None,
@@ -418,6 +424,13 @@ impl Args {
                         .ok_or("--port needs a number")?
                         .parse()
                         .map_err(|_| "--port must be a number".to_string())?;
+                }
+                "--roster" => {
+                    i += 1;
+                    args.roster = Some(PathBuf::from(
+                        rest.get(i)
+                            .ok_or("--roster needs a path to a file or a directory")?,
+                    ));
                 }
                 "--budget" => {
                     i += 1;

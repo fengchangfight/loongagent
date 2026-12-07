@@ -69,7 +69,9 @@ substituted, and arguments are appended rather than dropped when the body names 
 
 The frontmatter is YAML (ADR-0008 §3), so a description may be one line, a `>` folded
 block, a `|` literal block, or a plain value wrapped over indented lines. The reader
-accepts those shapes; it is not a general YAML parser.
+accepts those shapes; it is not a general YAML parser. The **roster declaration** is the
+second and last user of this shape — same syntax, its own strict reader, because a
+declaration must refuse an unknown field ([multi-agent.md](multi-agent.md) §1).
 
 `SkillSet::load_in` reads the workspace's `.agents/skills/<name>/SKILL.md` and
 `.loongagent/commands/<name>.md`, then every extra root a profile contributes through

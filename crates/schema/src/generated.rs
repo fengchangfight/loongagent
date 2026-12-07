@@ -413,6 +413,79 @@ pub struct SessionForked {
     pub parent_seq: u64,
 }
 
+/// One agent a materialized roster offers, as the parent sees it: the two facts that let a model choose it, and whether it may write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RosterAgent {
+    pub name: String,
+    /// the only part of a declaration that enters the parent's context
+    pub description: String,
+    pub tools: Vec<String>,
+    /// derived from `tools`: anything outside the read-only set counts, so an unknown tool is treated as a writer
+    pub writes: bool,
+    /// absent means the session's own model
+    pub model: Option<String>,
+}
+
+/// The roster this session runs under, recorded before anything can use it: the log's first mention of a roster precedes its use (ADR-0025 §6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RosterMaterialized {
+    /// `roster-<fingerprint prefix>`, cited by every agent.spawned
+    pub roster_id: String,
+    /// hex digest of the normalized declarations; one human nod covers one fingerprint
+    pub fingerprint: String,
+    /// the layers it was assembled from, lowest first
+    pub sources: Vec<String>,
+    pub agents: Vec<RosterAgent>,
+}
+
+/// What a child hands back: an answer, not a transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub summary: String,
+    /// the files the child wrote, as its own tool.call events named them
+    pub files: Vec<String>,
+    /// what it could not finish: data for the parent to judge, with no stop policy attached
+    pub open_items: Vec<String>,
+}
+
+/// The parent created a child session with a task. The child's log opens with its own session.forked carrying origin `delegation` and this parent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSpawned {
+    pub child_session: String,
+    /// the declared name; the roster was validated first, so it exists
+    pub agent: String,
+    pub roster_id: String,
+    /// what the parent asked for, verbatim
+    pub task: String,
+    /// whether this child took the workspace write lease
+    pub write_slot: bool,
+}
+
+/// One agent addressed another. Written on both logs with the same body reference, so a conversation is never one-sided in the record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessaged {
+    pub from: String,
+    pub to: String,
+    /// the session the message was delivered into
+    pub child_session: String,
+    /// the seq of the sender's own copy, so both logs point at one canonical event
+    pub body_ref: String,
+    /// what was said; repeated in the recipient's copy so its log stands alone
+    pub text: String,
+}
+
+/// A child ended, with what it produced. The parent copies it after reading the child's own log, so the parent is never trusted about the result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentFinished {
+    pub agent: String,
+    pub child_session: String,
+    pub artifact: Artifact,
+    /// tokens | steps | messages | panicked; absent means the child concluded
+    pub stopped_by: Option<String>,
+    /// true when the artifact was read out of the log rather than recorded by a finish call
+    pub derived: bool,
+}
+
 /// The person stopped the turn. Recorded rather than merely reported: why a session has no answer is part of the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnInterrupted {
@@ -578,6 +651,10 @@ pub mod event {
     pub const TURN_INTERRUPTED: &str = "turn.interrupted";
     pub const PERMISSIONS_RELAXED: &str = "permissions.relaxed";
     pub const SESSION_FORKED: &str = "session.forked";
+    pub const ROSTER_MATERIALIZED: &str = "roster.materialized";
+    pub const AGENT_SPAWNED: &str = "agent.spawned";
+    pub const AGENT_MESSAGED: &str = "agent.messaged";
+    pub const AGENT_FINISHED: &str = "agent.finished";
     pub const MESSAGE_APPENDED: &str = "message.appended";
     pub const TOOL_CALL: &str = "tool.call";
     pub const TOOL_RESULT: &str = "tool.result";
@@ -615,6 +692,10 @@ pub const EVENT_KINDS: &[(&str, bool)] = &[
     ("turn.interrupted", false),
     ("permissions.relaxed", false),
     ("session.forked", false),
+    ("roster.materialized", false),
+    ("agent.spawned", false),
+    ("agent.messaged", false),
+    ("agent.finished", false),
     ("message.appended", false),
     ("tool.call", false),
     ("tool.result", false),

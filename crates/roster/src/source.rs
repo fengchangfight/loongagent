@@ -50,7 +50,11 @@ pub fn fingerprint(declarations: &[Declaration]) -> String {
         hasher.update(format!("name={}\n", d.name).as_bytes());
         hasher.update(format!("description={}\n", d.description).as_bytes());
         hasher.update(format!("tools={}\n", d.tools.join(",")).as_bytes());
-        let knowledge: Vec<String> = d.knowledge.iter().map(|p| p.display().to_string()).collect();
+        let knowledge: Vec<String> = d
+            .knowledge
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         hasher.update(format!("knowledge={}\n", knowledge.join(",")).as_bytes());
         hasher.update(format!("model={}\n", d.model.clone().unwrap_or_default()).as_bytes());
         hasher.update(

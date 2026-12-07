@@ -137,7 +137,10 @@ mod tests {
         validate::declaration(text, "<test>").unwrap_or_else(|e| {
             panic!(
                 "fixture refused: {}",
-                e.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" | ")
+                e.iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             )
         })
     }
@@ -159,13 +162,25 @@ mod tests {
     #[test]
     fn the_catalogue_is_one_line_per_agent() {
         let text = catalogue(&roster());
-        assert!(text.contains("`critic` — Finds what does not hold up (reads)"), "{text}");
-        assert!(text.contains("`writer` — Rewrites what does not hold up (writes)"), "{text}");
+        assert!(
+            text.contains("`critic` — Finds what does not hold up (reads)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`writer` — Rewrites what does not hold up (writes)"),
+            "{text}"
+        );
         assert!(text.contains("spawn"), "the verb is named: {text}");
         // The disclosure rule: a body would spend the parent's context on work it will
         // not do, so it must not be here.
-        assert!(!text.contains("Criticise the document"), "no body in the catalogue: {text}");
-        assert!(!text.contains("read_file"), "no tool list in the catalogue: {text}");
+        assert!(
+            !text.contains("Criticise the document"),
+            "no body in the catalogue: {text}"
+        );
+        assert!(
+            !text.contains("read_file"),
+            "no tool list in the catalogue: {text}"
+        );
     }
 
     /// Purpose: Pins that a child's prompt carries its identity, task, limits and rules, and no room to delegate.
@@ -178,10 +193,22 @@ mod tests {
 
         assert!(text.contains("`critic`"), "{text}");
         assert!(text.contains("Finds what does not hold up"), "{text}");
-        assert!(text.contains("Criticise the document named in the task."), "{text}");
-        assert!(text.contains("`docs/`"), "the knowledge root is named: {text}");
-        assert!(text.contains("`read_file`"), "the allowed tools are named: {text}");
-        assert!(text.contains("40000 tokens") && text.contains("20 steps"), "{text}");
+        assert!(
+            text.contains("Criticise the document named in the task."),
+            "{text}"
+        );
+        assert!(
+            text.contains("`docs/`"),
+            "the knowledge root is named: {text}"
+        );
+        assert!(
+            text.contains("`read_file`"),
+            "the allowed tools are named: {text}"
+        );
+        assert!(
+            text.contains("40000 tokens") && text.contains("20 steps"),
+            "{text}"
+        );
         assert!(text.contains("review docs/design/multi-agent.md"), "{text}");
         assert!(text.contains("`finish`"), "{text}");
         assert!(
@@ -189,15 +216,17 @@ mod tests {
             "a child must know it cannot delegate and cannot ask: {text}"
         );
         // A cap it was not given must not be invented.
-        assert!(!text.contains("messages"), "no message cap was declared: {text}");
+        assert!(
+            !text.contains("messages"),
+            "no message cap was declared: {text}"
+        );
     }
 
     /// Purpose: Pins that an uncapped declaration says so, rather than quoting zero caps.
     #[test]
     fn an_uncapped_declaration_says_there_is_no_budget() {
-        let child = declaration(
-            "---\nversion: 1\nname: critic\ndescription: d\ntools: []\n---\nbody\n",
-        );
+        let child =
+            declaration("---\nversion: 1\nname: critic\ndescription: d\ntools: []\n---\nbody\n");
         let text = compose(&child, "t");
         assert!(text.contains("no fixed budget"), "{text}");
         assert!(text.contains("You may read: the whole workspace"), "{text}");

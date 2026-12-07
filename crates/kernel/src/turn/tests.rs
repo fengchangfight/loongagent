@@ -7696,15 +7696,12 @@ fn a_session_with_no_roster_says_nothing_about_agents() {
     let t = Temp::new();
     let model = ScriptedModel::new(vec![response(vec![], Some("hi"))]);
     let config = KernelConfig::new(&t.dir);
-    let k =
-        Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
-            .unwrap();
+    let k = Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
+        .unwrap();
     let ChatMessage::System { text } = &k.messages[0] else {
         panic!("the first message is the system prompt");
     };
-    assert!(
-        !text.contains("delegate to")
-    );
+    assert!(!text.contains("delegate to"));
     // The rollback path is byte-for-byte: nothing about agents, and the verbs are absent.
     assert!(!k.tools.names().contains(&"spawn"), "no roster, no verb");
 }
@@ -7716,19 +7713,24 @@ fn a_roster_catalogue_sits_after_the_skills_catalogue() {
     let model = ScriptedModel::new(vec![response(vec![], Some("hi"))]);
     let mut config = KernelConfig::new(&t.dir);
     config.roster = Some(one_agent_roster());
-    let k =
-        Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
-            .unwrap();
+    let k = Kernel::create_with_models(&t.log, config, vec![("only".to_string(), Box::new(model))])
+        .unwrap();
     let ChatMessage::System { text } = &k.messages[0] else {
         panic!("the first message is the system prompt");
     };
     let agents = text.find("delegate to").expect("the catalogue is seated");
-    assert!(text.contains("`critic` — Finds what does not hold up (reads)"), "{text}");
+    assert!(
+        text.contains("`critic` — Finds what does not hold up (reads)"),
+        "{text}"
+    );
     assert!(
         !text.contains("Criticise the document"),
         "the body stays out of the parent's context: {text}"
     );
     if let Some(skills) = text.find("Skills and commands available here") {
-        assert!(agents > skills, "the catalogue follows the skills catalogue");
+        assert!(
+            agents > skills,
+            "the catalogue follows the skills catalogue"
+        );
     }
 }

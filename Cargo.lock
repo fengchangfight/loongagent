@@ -2266,6 +2266,7 @@ dependencies = [
  "loong-index",
  "loong-mcp",
  "loong-providers",
+ "loong-roster",
  "loong-sandbox",
  "loong-schema",
  "loong-skills",
@@ -2509,6 +2510,14 @@ version = "0.0.1"
 dependencies = [
  "loong-web",
  "tempfile",
+]
+
+[[package]]
+name = "loong-roster"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "sha2",
 ]
 
 [[package]]

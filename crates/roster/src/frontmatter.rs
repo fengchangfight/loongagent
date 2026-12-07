@@ -138,7 +138,11 @@ pub fn parse(yaml: &str) -> Result<Vec<(String, Value)>, Error> {
         })?;
         let key = key.trim().to_string();
         if key.is_empty() {
-            return Err(Error::new("<inline>", None, format!("line {}: empty key", index + 2)));
+            return Err(Error::new(
+                "<inline>",
+                None,
+                format!("line {}: empty key", index + 2),
+            ));
         }
         if out.iter().any(|(k, _)| *k == key) {
             return Err(Error::new(
@@ -180,10 +184,7 @@ fn split_items(inner: &str) -> Vec<String> {
     if inner.trim().is_empty() {
         return Vec::new();
     }
-    inner
-        .split(',')
-        .map(|item| unquote(item.trim()))
-        .collect()
+    inner.split(',').map(|item| unquote(item.trim())).collect()
 }
 
 /// Purpose: Strip one matched pair of quotes, and leave anything else alone.
@@ -191,7 +192,10 @@ fn split_items(inner: &str) -> Vec<String> {
 fn unquote(raw: &str) -> String {
     let trimmed = raw.trim();
     for quote in ['"', '\''] {
-        if let Some(inner) = trimmed.strip_prefix(quote).and_then(|r| r.strip_suffix(quote)) {
+        if let Some(inner) = trimmed
+            .strip_prefix(quote)
+            .and_then(|r| r.strip_suffix(quote))
+        {
             return inner.to_string();
         }
     }

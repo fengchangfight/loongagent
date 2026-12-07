@@ -94,7 +94,12 @@ pub fn declaration(text: &str, origin: &str) -> Result<Declaration, Vec<Error>> 
         }
     }
 
-    let description = text_field(origin, "description", get(&pairs, "description"), &mut errors);
+    let description = text_field(
+        origin,
+        "description",
+        get(&pairs, "description"),
+        &mut errors,
+    );
 
     let tools = match get(&pairs, "tools") {
         Some(Value::List(items)) => {
@@ -127,11 +132,19 @@ pub fn declaration(text: &str, origin: &str) -> Result<Declaration, Vec<Error>> 
     let model = match get(&pairs, "model") {
         Some(Value::Scalar(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(Value::Scalar(_)) => {
-            errors.push(Error::new(origin, Some("model"), "empty; omit the field instead"));
+            errors.push(Error::new(
+                origin,
+                Some("model"),
+                "empty; omit the field instead",
+            ));
             None
         }
         Some(_) => {
-            errors.push(Error::new(origin, Some("model"), "a single name, not a list"));
+            errors.push(Error::new(
+                origin,
+                Some("model"),
+                "a single name, not a list",
+            ));
             None
         }
         None => None,
@@ -139,7 +152,12 @@ pub fn declaration(text: &str, origin: &str) -> Result<Declaration, Vec<Error>> 
 
     let limits = limits(origin, get(&pairs, "limits"), &mut errors);
 
-    let mut may_message = list_field(origin, "may_message", get(&pairs, "may_message"), &mut errors);
+    let mut may_message = list_field(
+        origin,
+        "may_message",
+        get(&pairs, "may_message"),
+        &mut errors,
+    );
     for peer in &may_message {
         if peer.is_empty() {
             errors.push(Error::new(origin, Some("may_message"), "an empty name"));
@@ -272,8 +290,17 @@ fn text_field(origin: &str, key: &str, value: Option<&Value>, errors: &mut Vec<E
 }
 
 /// Purpose: An optional list of strings, recorded as an error when mistyped.
-/// Contract: `docs/design/multi-agent.md` §1.
-fn list_field(origin: &str, key: &str, value: Option<&Value>, errors: &mut Vec<Error>) -> Vec<String> {
+/// Serves: `declaration`, for `tools`, `knowledge` and `may_message`.
+/// Design: `docs/design/multi-agent.md` §1.
+/// Up: one frontmatter value.
+/// Down: the `Declaration` field, or one more `Error`.
+/// Verify: `cargo test -p loong-roster`.
+fn list_field(
+    origin: &str,
+    key: &str,
+    value: Option<&Value>,
+    errors: &mut Vec<Error>,
+) -> Vec<String> {
     match value {
         None => Vec::new(),
         Some(Value::List(items)) => items.clone(),
@@ -289,9 +316,11 @@ fn list_field(origin: &str, key: &str, value: Option<&Value>, errors: &mut Vec<E
 fn integer(origin: &str, key: &str, value: Option<&Value>) -> Result<Option<u64>, Error> {
     match value {
         None => Ok(None),
-        Some(Value::Scalar(s)) => s.trim().parse::<u64>().map(Some).map_err(|_| {
-            Error::new(origin, Some(key), format!("`{s}` is not a whole number"))
-        }),
+        Some(Value::Scalar(s)) => s
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| Error::new(origin, Some(key), format!("`{s}` is not a whole number"))),
         Some(_) => Err(Error::new(origin, Some(key), "a single whole number")),
     }
 }

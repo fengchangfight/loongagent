@@ -185,7 +185,10 @@ fn a_one_way_edge_names_both_agents() {
     roster.declarations[1].may_message = vec!["main".to_string()];
     let errors = validate::roster(&mut roster).expect_err("a one-way edge must be refused");
     let text = messages(&errors);
-    assert!(text.contains("critic") && text.contains("writer"), "got {text}");
+    assert!(
+        text.contains("critic") && text.contains("writer"),
+        "got {text}"
+    );
 }
 
 /// Purpose: An edge to a name that was never declared is refused.
@@ -199,7 +202,11 @@ fn an_edge_to_an_undeclared_name_is_refused() {
     };
     roster.declarations[0].may_message = vec!["main".to_string(), "ghost".to_string()];
     let errors = validate::roster(&mut roster).expect_err("an undeclared peer must be refused");
-    assert!(messages(&errors).contains("ghost"), "got {}", messages(&errors));
+    assert!(
+        messages(&errors).contains("ghost"),
+        "got {}",
+        messages(&errors)
+    );
 }
 
 /// Purpose: Two declarations with one name are refused, so a spawn is never ambiguous.
@@ -214,7 +221,11 @@ fn a_duplicate_name_is_refused() {
         fingerprint: String::new(),
     };
     let errors = validate::roster(&mut roster).expect_err("a duplicate name must be refused");
-    assert!(messages(&errors).contains("critic"), "got {}", messages(&errors));
+    assert!(
+        messages(&errors).contains("critic"),
+        "got {}",
+        messages(&errors)
+    );
 }
 
 /// Purpose: A roster's declarations come out sorted by name, whatever order they were read in.
@@ -269,20 +280,18 @@ fn writes_is_derived_from_the_tools() {
     let reader = parse(&good("may_message: [main]\n"));
     assert!(!Roster::writes(&reader), "read_file and grep do not write");
 
-    let writer = parse(
-        "---\nversion: 1\nname: writer\ndescription: w\ntools: [read_file, edit]\n---\nw\n",
-    );
+    let writer =
+        parse("---\nversion: 1\nname: writer\ndescription: w\ntools: [read_file, edit]\n---\nw\n");
     assert!(Roster::writes(&writer), "edit writes");
 
-    let shell = parse(
-        "---\nversion: 1\nname: runner\ndescription: r\ntools: [shell]\n---\nr\n",
-    );
+    let shell = parse("---\nversion: 1\nname: runner\ndescription: r\ntools: [shell]\n---\nr\n");
     assert!(Roster::writes(&shell), "shell can write anything");
 
-    let unknown = parse(
-        "---\nversion: 1\nname: odd\ndescription: o\ntools: [mcp__x__y]\n---\no\n",
+    let unknown = parse("---\nversion: 1\nname: odd\ndescription: o\ntools: [mcp__x__y]\n---\no\n");
+    assert!(
+        Roster::writes(&unknown),
+        "an unknown tool is treated as a writer"
     );
-    assert!(Roster::writes(&unknown), "an unknown tool is treated as a writer");
 }
 
 /// Purpose: A directory loads one declaration per file, and a higher layer replaces by name.
@@ -310,7 +319,10 @@ fn a_directory_layer_replaces_a_lower_one() {
     ])
     .expect("a replacing layer is legal");
     assert_eq!(roster.declarations.len(), 1);
-    assert_eq!(roster.get("critic").map(|d| d.description.as_str()), Some("from high"));
+    assert_eq!(
+        roster.get("critic").map(|d| d.description.as_str()),
+        Some("from high")
+    );
     assert_eq!(roster.sources.len(), 2, "the layers it read are recorded");
 
     std::fs::remove_dir_all(&root).ok();

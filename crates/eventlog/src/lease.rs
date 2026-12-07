@@ -54,7 +54,11 @@ pub enum LeaseError {
 
 impl std::fmt::Display for LeaseError {
     /// Purpose: Render a refusal as the sentence a child or a person reads.
-    /// Contract: `docs/design/multi-agent.md` §5.
+    /// Serves: the tool result of a refused write, and the parent reading it.
+    /// Design: `docs/design/multi-agent.md` §5.
+    /// Up: `LeaseError`.
+    /// Down: the message in `tool.result`.
+    /// Verify: `cargo test -p loong-eventlog lease`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LeaseError::Held { holder: Some(who) } => write!(
@@ -62,7 +66,10 @@ impl std::fmt::Display for LeaseError {
                 "the workspace write lease is held by {who}; only one agent writes at a time"
             ),
             LeaseError::Held { holder: None } => {
-                write!(f, "the workspace write lease is held; only one agent writes at a time")
+                write!(
+                    f,
+                    "the workspace write lease is held; only one agent writes at a time"
+                )
             }
             LeaseError::Io(e) => write!(f, "the workspace write lease could not be taken: {e}"),
         }
@@ -205,6 +212,11 @@ mod tests {
     use super::*;
 
     /// Purpose: A workspace directory whose lease is a private file, removed when the test ends.
+    /// Serves: every lease test, so one test's holder cannot leak into another's.
+    /// Design: `docs/design/multi-agent.md` §5.
+    /// Up: the tests in this module.
+    /// Down: `Temp::new` and `Temp::drop`; the tests' `.0` path.
+    /// Verify: `cargo test -p loong-eventlog lease`.
     struct Temp(PathBuf);
 
     impl Temp {

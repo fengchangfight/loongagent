@@ -796,7 +796,11 @@ mod tests {
         .unwrap();
 
         let r = replay(t.path()).unwrap();
-        assert!(r.skipped.is_empty(), "every roster event must decode: {:?}", r.skipped);
+        assert!(
+            r.skipped.is_empty(),
+            "every roster event must decode: {:?}",
+            r.skipped
+        );
         let finished = r
             .events
             .iter()

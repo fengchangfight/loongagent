@@ -2622,6 +2622,7 @@ dependencies = [
  "loong-plugin",
  "loong-providers",
  "loong-reverse-ui",
+ "loong-roster",
  "loong-sandbox",
  "loong-schema",
  "loong-server",

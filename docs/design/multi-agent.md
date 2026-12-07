@@ -41,9 +41,10 @@ only agent that spawns, and the only one that reports to the person.
 
 ## 2. Where a roster comes from
 
-The source is a loader detail; the validator is not. Directory sources follow the
-skills precedent (`extra_dirs`): a higher layer replaces a lower one by name, and
-the replacement is recorded. A roster composed at run time (`generated`) needs one
+The source is a loader detail; the validator is not. `--roster PATH` names a file or a
+directory and wins outright; without it the profile's `agent_dirs` are read in layer order,
+and with neither there is no roster. Directory sources follow the skills precedent
+(`extra_dirs`): a higher layer replaces a lower one by name, and the replacement is recorded. A roster composed at run time (`generated`) needs one
 human approval per fingerprint, remembered for the session, and a declined roster
 means no roster. The label and the fingerprint of every materialized roster are in
 `roster.materialized`.

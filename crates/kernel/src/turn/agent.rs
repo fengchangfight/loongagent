@@ -962,7 +962,11 @@ mod tests {
 
     impl Temp {
         /// Purpose: Create a fresh directory and a session-log path inside it.
-        /// Contract: `agent` test fixtures.
+        /// Serves: every test in this module.
+        /// Design: `docs/design/multi-agent.md` §6.
+        /// Up: `guest_temp`, and the tests that make their own `Temp`.
+        /// Down: the tests' `dir` and `log` fields.
+        /// Verify: `cargo test -p loong-kernel turn::agent`.
         pub(super) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "loong-agent-{}-{}",
@@ -985,7 +989,11 @@ mod tests {
     }
 
     /// Purpose: One declaration, as text, with the fields a test cares about.
-    /// Contract: `agent` test fixtures.
+    /// Serves: `roster_of` and `roster_single`.
+    /// Design: `docs/design/multi-agent.md` §1-§3.
+    /// Up: `roster_of` and `roster_single`.
+    /// Down: `loong_roster::validate::declaration`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     fn declaration_text(name: &str, tools: &str, extra: &str) -> String {
         format!(
             "---\nversion: 1\nname: {name}\ndescription: {name} does one job\ntools: [{tools}]\n{extra}---\nYou are {name}; do the task and finish.\n"
@@ -993,13 +1001,21 @@ mod tests {
     }
 
     /// Purpose: A roster of one agent, materialized through the real validator.
-    /// Contract: `agent` test fixtures.
+    /// Serves: the agent tests and the failure tests.
+    /// Design: `docs/design/multi-agent.md` §1-§3.
+    /// Up: the agent tests and the failure tests.
+    /// Down: `roster_of`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn roster_single(name: &str, tools: &str, extra: &str) -> Roster {
         roster_of(&[declaration_text(name, tools, extra)])
     }
 
     /// Purpose: Materialize a roster out of declaration texts.
-    /// Contract: `agent` test fixtures.
+    /// Serves: `roster_single`, and any test that needs a pair.
+    /// Design: `docs/design/multi-agent.md` §1-§3.
+    /// Up: `roster_single`, and any test that needs a pair.
+    /// Down: `loong_roster::source::materialize`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn roster_of(declarations: &[String]) -> Roster {
         let parsed = declarations
             .iter()
@@ -1010,7 +1026,11 @@ mod tests {
     }
 
     /// Purpose: A response with a tool call and no text.
-    /// Contract: `agent` test fixtures.
+    /// Serves: the spawn tests that script a child's first step.
+    /// Design: `docs/design/multi-agent.md` §1-§3.
+    /// Up: the spawn tests that script a child's first step.
+    /// Down: `CompletionResponse` and `ScriptedModel`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     fn calls(calls: Vec<ToolCallRequest>) -> CompletionResponse {
         CompletionResponse {
             text: None,
@@ -1020,7 +1040,11 @@ mod tests {
     }
 
     /// Purpose: A tool call as the model would emit it.
-    /// Contract: `agent` test fixtures.
+    /// Serves: every test that scripts what the child or the parent asks for.
+    /// Design: `docs/design/multi-agent.md` §3.
+    /// Up: the tests in this module.
+    /// Down: `ToolCallRequest`, consumed by `Kernel::dispatch`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn tool_call(id: &str, tool: &str, args: serde_json::Value) -> ToolCallRequest {
         ToolCallRequest {
             call_id: id.to_string(),
@@ -1030,7 +1054,11 @@ mod tests {
     }
 
     /// Purpose: A parent kernel with a roster and a factory that builds children from a list of responses.
-    /// Contract: `agent` test fixtures.
+    /// Serves: every spawn test that only cares about the parent side.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: the tests in this module.
+    /// Down: `parent_with_factory` and `factory_of`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn parent_with(
         t: &Temp,
         roster: Roster,
@@ -1040,7 +1068,11 @@ mod tests {
     }
 
     /// Purpose: The same parent, with a factory the caller chooses — for a child that misbehaves.
-    /// Contract: `agent` test fixtures.
+    /// Serves: `parent_with`, and the panic test that needs a model which panics.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `parent_with` and `failure_tests`.
+    /// Down: `Kernel::create_with_models` and `Kernel::with_model_factory`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn parent_with_factory(t: &Temp, roster: Roster, factory: ModelFactory) -> Kernel {
         let mut config = KernelConfig::new(&t.dir);
         config.roster = Some(roster);
@@ -1059,7 +1091,11 @@ mod tests {
     }
 
     /// Purpose: A factory that hands out one scripted child, and refuses to make a second.
-    /// Contract: `agent` test fixtures.
+    /// Serves: `parent_with`, and the spawn tests that script what the child says.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `parent_with`.
+    /// Down: `ScriptedModel::new`, one response per child.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn factory_of(child_responses: Vec<CompletionResponse>) -> ModelFactory {
         let responses = Arc::new(Mutex::new(Some(child_responses)));
         Arc::new(move |_name: &str| {
@@ -1073,7 +1109,11 @@ mod tests {
     }
 
     /// Purpose: A fresh workspace and log, named for the caller that just needs one.
-    /// Contract: `agent` test fixtures.
+    /// Serves: the failure tests, which only need somewhere to put a log.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `failure_tests`.
+    /// Down: `Temp::new`.
+    /// Verify: `cargo test -p loong-kernel turn::agent`.
     pub(super) fn guest_temp() -> Temp {
         Temp::new()
     }

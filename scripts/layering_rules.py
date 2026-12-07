@@ -35,6 +35,9 @@ ALLOWED = {
     "loong-hooks": {"loong-schema", "loong-http", "loong-proc", "loong-manifest"},
     "loong-mcp": {"loong-schema", "loong-protocol", "loong-http", "loong-tools", "loong-manifest"},
     "loong-skills": {"loong-schema", "loong-tools"},
+    # a roster declaration is a document, not a setting: it parses and validates on
+    # its own so that a format error is caught before any agent exists (ADR-0025)
+    "loong-roster": set(),
     "loong-config": {"loong-schema"},
     # plugins are content bundles: they install a repository's skills and read the
     # paths configuration defines, but know nothing about the kernel (ADR-0018)
@@ -45,7 +48,7 @@ ALLOWED = {
     # disposable; it must never learn about the kernel (ADR-0017)
     "loong-context": {"loong-schema", "loong-eventlog", "loong-http"},
     # the fixed kernel calls its edges through traits; it never knows adapters
-    "loong-kernel": {"loong-schema", "loong-eventlog", "loong-index", "loong-context", "loong-providers", "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-config"},
+    "loong-kernel": {"loong-schema", "loong-eventlog", "loong-index", "loong-context", "loong-providers", "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-roster", "loong-config"},
     # surfaces
     "loong-server": {"loong-schema", "loong-protocol", "loong-eventlog", "loong-kernel"},
     "loong-tui": {"loong-schema", "loong-protocol"},
@@ -77,7 +80,7 @@ ALLOWED = {
     # the one binary that ties faces together
     "loongagent": {
         "loong-schema", "loong-protocol", "loong-eventlog", "loong-http", "loong-proc", "loong-manifest", "loong-providers",
-        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-kb", "loong-reverse-ui", "loong-control", "loong-pack",
+        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-kb", "loong-reverse-ui", "loong-control", "loong-pack", "loong-roster",
     },
 }
 

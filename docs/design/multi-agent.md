@@ -2,7 +2,7 @@
 
 - **Up:** [design/README.md](README.md) · [04 System overview](../04-system-overview.md)
 - **Authority:** [ADR-0025](../decisions/0025-multi-agent-roster.md) · [ADR-0011](../decisions/0011-local-parallelism.md) · [ADR-0015](../decisions/0015-two-tree-levels.md)
-- **Code:** `crates/kernel/src/turn.rs`, `crates/kernel/src/turn/loop.rs`, `crates/schema/protocol.toml`, `crates/config/src/`, `crates/tools/src/lib.rs`
+- **Code:** `crates/roster/src/lib.rs`, `crates/kernel/src/turn.rs`, `crates/kernel/src/turn/loop.rs`, `crates/schema/protocol.toml`, `crates/config/src/`, `crates/tools/src/lib.rs`
 - **Verify:** `cargo test -p loong-kernel` · `./scripts/check.sh`
 
 A session runs several agents only because a **roster** said so. The roster is a

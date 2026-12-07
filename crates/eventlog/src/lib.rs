@@ -23,6 +23,8 @@
 //! The SQLite index lives in a later crate; this one stays dependency-light so
 //! the truth is readable by `cat` and by any tool.
 
+pub mod lease;
+
 use loong_schema::generated::{is_ignorable_event, EventEnvelope, Json, Seq};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};

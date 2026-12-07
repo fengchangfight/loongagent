@@ -132,6 +132,7 @@ mod tests {
     use loong_roster::{validate, Source};
 
     /// Purpose: A validator-refused declaration panics in a test, so a broken fixture is loud.
+    /// Contract: `roster_prompt` test fixtures.
     fn declaration(text: &str) -> Declaration {
         validate::declaration(text, "<test>").unwrap_or_else(|e| {
             panic!(
@@ -142,6 +143,7 @@ mod tests {
     }
 
     /// Purpose: One reader and one writer, the pair the catalogue's access column is about.
+    /// Contract: `roster_prompt` test fixtures.
     fn roster() -> Roster {
         let reader = declaration(
             "---\nversion: 1\nname: critic\ndescription: Finds what does not hold up\ntools: [read_file]\nmay_message: [writer, main]\n---\nCriticise the document named in the task.\n",

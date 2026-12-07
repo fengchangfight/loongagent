@@ -743,6 +743,70 @@ mod tests {
         }
     }
 
+    /// Purpose: Pins the four roster events (ADR-0025) as known kinds that survive a replay, an absent `stopped_by` included.
+    #[test]
+    fn the_roster_events_roundtrip() {
+        let t = Temp::new();
+        let mut log = SessionLog::create(t.path()).unwrap();
+        log.append(
+            "roster.materialized",
+            json!({
+                "roster_id": "roster-abc123def456",
+                "fingerprint": "abc123def456",
+                "sources": ["workspace:agents"],
+                "agents": [{
+                    "name": "critic",
+                    "description": "finds what does not hold up",
+                    "tools": ["read_file"],
+                    "writes": false,
+                    "model": null
+                }],
+            }),
+        )
+        .unwrap();
+        log.append(
+            "agent.spawned",
+            json!({
+                "child_session": "child-1",
+                "agent": "critic",
+                "roster_id": "roster-abc123def456",
+                "task": "review docs/design/multi-agent.md",
+                "write_slot": false
+            }),
+        )
+        .unwrap();
+        log.append(
+            "agent.messaged",
+            json!({"from": "main", "to": "critic", "child_session": "child-1", "body_ref": "evt-9", "turn": 2}),
+        )
+        .unwrap();
+        // No `stopped_by`: the child concluded rather than being stopped, so the
+        // field is absent and reads back as None.
+        log.append(
+            "agent.finished",
+            json!({
+                "agent": "critic",
+                "child_session": "child-1",
+                "artifact": {"summary": "two gaps", "files": [], "open_items": ["the lease has no test"]},
+                "derived": true
+            }),
+        )
+        .unwrap();
+
+        let r = replay(t.path()).unwrap();
+        assert!(r.skipped.is_empty(), "every roster event must decode: {:?}", r.skipped);
+        let finished = r
+            .events
+            .iter()
+            .find(|e| e.kind == "agent.finished")
+            .expect("the finish was recorded");
+        let decoded: loong_schema::generated::AgentFinished =
+            serde_json::from_value(finished.data.clone()).expect("decodes as the schema type");
+        assert_eq!(decoded.stopped_by, None);
+        assert!(decoded.derived);
+        assert_eq!(decoded.artifact.open_items.len(), 1);
+    }
+
     /// Purpose: Pins that appended events replay in order with contiguous sequence numbers.
     #[test]
     fn append_then_replay_roundtrips() {

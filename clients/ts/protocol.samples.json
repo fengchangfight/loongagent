@@ -237,6 +237,71 @@
       "parent_session": "<string>",
       "parent_seq": 1
     },
+    "RosterAgent": {
+      "name": "<string>",
+      "description": "<string>",
+      "tools": [
+        "<string>"
+      ],
+      "writes": true,
+      "model": "<string>"
+    },
+    "RosterMaterialized": {
+      "roster_id": "<string>",
+      "fingerprint": "<string>",
+      "sources": [
+        "<string>"
+      ],
+      "agents": [
+        {
+          "name": "<string>",
+          "description": "<string>",
+          "tools": [
+            "<string>"
+          ],
+          "writes": true,
+          "model": "<string>"
+        }
+      ]
+    },
+    "Artifact": {
+      "summary": "<string>",
+      "files": [
+        "<string>"
+      ],
+      "open_items": [
+        "<string>"
+      ]
+    },
+    "AgentSpawned": {
+      "child_session": "<string>",
+      "agent": "<string>",
+      "roster_id": "<string>",
+      "task": "<string>",
+      "write_slot": true
+    },
+    "AgentMessaged": {
+      "from": "<string>",
+      "to": "<string>",
+      "child_session": "<string>",
+      "body_ref": "<string>",
+      "turn": 1
+    },
+    "AgentFinished": {
+      "agent": "<string>",
+      "child_session": "<string>",
+      "artifact": {
+        "summary": "<string>",
+        "files": [
+          "<string>"
+        ],
+        "open_items": [
+          "<string>"
+        ]
+      },
+      "stopped_by": "<string>",
+      "derived": true
+    },
     "TurnInterrupted": {
       "reason": "<string>"
     },
@@ -384,6 +449,26 @@
     {
       "name": "session.forked",
       "payload": "SessionForked",
+      "ignorable": false
+    },
+    {
+      "name": "roster.materialized",
+      "payload": "RosterMaterialized",
+      "ignorable": false
+    },
+    {
+      "name": "agent.spawned",
+      "payload": "AgentSpawned",
+      "ignorable": false
+    },
+    {
+      "name": "agent.messaged",
+      "payload": "AgentMessaged",
+      "ignorable": false
+    },
+    {
+      "name": "agent.finished",
+      "payload": "AgentFinished",
       "ignorable": false
     },
     {

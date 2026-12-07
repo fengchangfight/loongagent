@@ -516,6 +516,75 @@ fields = [
 ]
 
 [[types]]
+name = "RosterAgent"
+kind = "struct"
+doc = "One agent a materialized roster offers, as the parent sees it: the two facts that let a model choose it, and whether it may write."
+fields = [
+  { name = "name", type = "string" },
+  { name = "description", type = "string", doc = "the only part of a declaration that enters the parent's context" },
+  { name = "tools", type = "string", list = true },
+  { name = "writes", type = "bool", doc = "derived from `tools`: anything outside the read-only set counts, so an unknown tool is treated as a writer" },
+  { name = "model", type = "string", optional = true, doc = "absent means the session's own model" },
+]
+
+[[types]]
+name = "RosterMaterialized"
+kind = "struct"
+doc = "The roster this session runs under, recorded before anything can use it: the log's first mention of a roster precedes its use (ADR-0025 §6)."
+fields = [
+  { name = "roster_id", type = "string", doc = "`roster-<fingerprint prefix>`, cited by every agent.spawned" },
+  { name = "fingerprint", type = "string", doc = "hex digest of the normalized declarations; one human nod covers one fingerprint" },
+  { name = "sources", type = "string", list = true, doc = "the layers it was assembled from, lowest first" },
+  { name = "agents", type = "RosterAgent", list = true },
+]
+
+[[types]]
+name = "Artifact"
+kind = "struct"
+doc = "What a child hands back: an answer, not a transcript."
+fields = [
+  { name = "summary", type = "string" },
+  { name = "files", type = "string", list = true, doc = "the files the child wrote, as its own tool.call events named them" },
+  { name = "open_items", type = "string", list = true, doc = "what it could not finish: data for the parent to judge, with no stop policy attached" },
+]
+
+[[types]]
+name = "AgentSpawned"
+kind = "struct"
+doc = "The parent created a child session with a task. The child's log opens with its own session.forked carrying origin `delegation` and this parent."
+fields = [
+  { name = "child_session", type = "string" },
+  { name = "agent", type = "string", doc = "the declared name; the roster was validated first, so it exists" },
+  { name = "roster_id", type = "string" },
+  { name = "task", type = "string", doc = "what the parent asked for, verbatim" },
+  { name = "write_slot", type = "bool", doc = "whether this child took the workspace write lease" },
+]
+
+[[types]]
+name = "AgentMessaged"
+kind = "struct"
+doc = "One agent addressed another. Written on both logs with the same body reference, so a conversation is never one-sided in the record."
+fields = [
+  { name = "from", type = "string" },
+  { name = "to", type = "string" },
+  { name = "child_session", type = "string", doc = "the session the message was delivered into" },
+  { name = "body_ref", type = "string", doc = "the id of the event carrying the text; the text itself is not copied twice" },
+  { name = "turn", type = "u64", doc = "the recipient's turn the message was queued for" },
+]
+
+[[types]]
+name = "AgentFinished"
+kind = "struct"
+doc = "A child ended, with what it produced. The parent copies it after reading the child's own log, so the parent is never trusted about the result."
+fields = [
+  { name = "agent", type = "string" },
+  { name = "child_session", type = "string" },
+  { name = "artifact", type = "Artifact" },
+  { name = "stopped_by", type = "string", optional = true, doc = "tokens | steps | messages | panicked; absent means the child concluded" },
+  { name = "derived", type = "bool", doc = "true when the artifact was read out of the log rather than recorded by a finish call" },
+]
+
+[[types]]
 name = "TurnInterrupted"
 kind = "struct"
 doc = "The person stopped the turn. Recorded rather than merely reported: why a session has no answer is part of the session."
@@ -546,6 +615,26 @@ ignorable = false
 [[events]]
 name = "session.forked"
 payload = "SessionForked"
+ignorable = false
+
+[[events]]
+name = "roster.materialized"
+payload = "RosterMaterialized"
+ignorable = false
+
+[[events]]
+name = "agent.spawned"
+payload = "AgentSpawned"
+ignorable = false
+
+[[events]]
+name = "agent.messaged"
+payload = "AgentMessaged"
+ignorable = false
+
+[[events]]
+name = "agent.finished"
+payload = "AgentFinished"
 ignorable = false
 
 [[events]]

@@ -153,29 +153,29 @@ flowchart LR
 
 **Level 1 — the event tree inside a session.** `EventEnvelope.parent_id` exists,
 `SessionLog::append_with_parent` validates and stores it, and `Index::children` can read a
-parent's children. Nothing in production sets it: the kernel's `append` always passes `None`,
-and the only callers of `append_with_parent` are tests. A **path** (a root-to-leaf chain) and
+parent's children. Nothing in production sets it: the kernel's `append` passes `None`, and only
+tests call `append_with_parent`. A **path** (a root-to-leaf chain) and
 a **head** (the path being continued) are vocabulary with no implementation; `fork --at`
 selects a sequence number, not a path.
 
 **Level 2 — session lineage.** A child session's first event is
-`session.forked {origin, parent_session, parent_seq}`. Only `origin: "fork"` is produced
-today; the schema also names `delegation` and `import`, which nothing writes. `parent_seq` is
-inclusive: the child continues from that event. A child lives beside its parent, in the same
-project directory, so the reference is a file name: `dir/<id>.jsonl`, with the legacy
-`session.jsonl` answering to `default`.
+`session.forked {origin, parent_session, parent_seq}`: `fork` from the command line, `delegation`
+from an agent spawn (ADR-0025); the schema also names `import`, which nothing writes.
+`parent_seq` is inclusive. A child lives beside its parent, in the same project directory, so
+the reference is a file name: `dir/<id>.jsonl`, with the legacy `session.jsonl` answering to
+`default`. The roster's four events — `roster.materialized`, `agent.spawned`,
+`agent.messaged` (on both logs), `agent.finished` — are [multi-agent.md](multi-agent.md) §6's;
+none carries a transcript.
 
-`Kernel::lineage` walks that chain, oldest ancestor first. A missing ancestor is refused with
-the whole chain named; a cycle is refused with the session that repeated, though not the chain.
-Either way a child without its prefix is not merely unexplained, it is inoperable.
+`Kernel::lineage` walks that chain, oldest ancestor first. A missing ancestor is refused with the
+whole chain named; a cycle with the session that repeated, though not the chain. Either way a
+child without its prefix is inoperable, not merely unexplained.
 `Kernel::replay_history` replays the ancestor prefix up to `parent_seq`, then the session's own
 events. Only inherited user messages keep a label (`user from <ancestor>`); replayed assistant
-and tool entries are ordinary history. One assistant turn absorbs the `tool.call` events that
-follow it, and a call id that the turn names more than once is kept once: a log written by an
-older `/yolo` recorded the relaxed call twice, and replaying both would send a provider two
-calls with one id. `loongagent delete` removes the whole branch for the same
-reason: a surviving child would refuse to open.
-
+and tool entries are ordinary history. One assistant turn absorbs the `tool.call` events after
+it, and a call id the turn names twice is kept once: an older `/yolo` recorded the relaxed call
+twice, and replaying both would hand a provider two calls with one id, so `loongagent delete`
+removes the whole branch: a surviving child would refuse to open.
 ## 6. The envelope and `ignorable`
 
 `EventEnvelope` is the record's only shape: `seq`, `id`, `parent_id?`, `kind`, `ignorable`,

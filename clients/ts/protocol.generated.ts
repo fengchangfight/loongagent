@@ -336,6 +336,73 @@ export interface SessionForked {
   parent_seq: number;
 }
 
+/** One agent a materialized roster offers, as the parent sees it: the two facts that let a model choose it, and whether it may write. */
+export interface RosterAgent {
+  name: string;
+  /** the only part of a declaration that enters the parent's context */
+  description: string;
+  tools: string[];
+  /** derived from `tools`: anything outside the read-only set counts, so an unknown tool is treated as a writer */
+  writes: boolean;
+  /** absent means the session's own model */
+  model?: string;
+}
+
+/** The roster this session runs under, recorded before anything can use it: the log's first mention of a roster precedes its use (ADR-0025 §6). */
+export interface RosterMaterialized {
+  /** `roster-<fingerprint prefix>`, cited by every agent.spawned */
+  roster_id: string;
+  /** hex digest of the normalized declarations; one human nod covers one fingerprint */
+  fingerprint: string;
+  /** the layers it was assembled from, lowest first */
+  sources: string[];
+  agents: RosterAgent[];
+}
+
+/** What a child hands back: an answer, not a transcript. */
+export interface Artifact {
+  summary: string;
+  /** the files the child wrote, as its own tool.call events named them */
+  files: string[];
+  /** what it could not finish: data for the parent to judge, with no stop policy attached */
+  open_items: string[];
+}
+
+/** The parent created a child session with a task. The child's log opens with its own session.forked carrying origin `delegation` and this parent. */
+export interface AgentSpawned {
+  child_session: string;
+  /** the declared name; the roster was validated first, so it exists */
+  agent: string;
+  roster_id: string;
+  /** what the parent asked for, verbatim */
+  task: string;
+  /** whether this child took the workspace write lease */
+  write_slot: boolean;
+}
+
+/** One agent addressed another. Written on both logs with the same body reference, so a conversation is never one-sided in the record. */
+export interface AgentMessaged {
+  from: string;
+  to: string;
+  /** the session the message was delivered into */
+  child_session: string;
+  /** the id of the event carrying the text; the text itself is not copied twice */
+  body_ref: string;
+  /** the recipient's turn the message was queued for */
+  turn: number;
+}
+
+/** A child ended, with what it produced. The parent copies it after reading the child's own log, so the parent is never trusted about the result. */
+export interface AgentFinished {
+  agent: string;
+  child_session: string;
+  artifact: Artifact;
+  /** tokens | steps | messages | panicked; absent means the child concluded */
+  stopped_by?: string;
+  /** true when the artifact was read out of the log rather than recorded by a finish call */
+  derived: boolean;
+}
+
 /** The person stopped the turn. Recorded rather than merely reported: why a session has no answer is part of the session. */
 export interface TurnInterrupted {
   /** interrupted | budget | steps (the limits that end a turn early) */
@@ -475,6 +542,10 @@ export const EVENTS = {
   turnInterrupted: "turn.interrupted",
   permissionsRelaxed: "permissions.relaxed",
   sessionForked: "session.forked",
+  rosterMaterialized: "roster.materialized",
+  agentSpawned: "agent.spawned",
+  agentMessaged: "agent.messaged",
+  agentFinished: "agent.finished",
   messageAppended: "message.appended",
   toolCall: "tool.call",
   toolResult: "tool.result",

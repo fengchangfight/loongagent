@@ -285,7 +285,7 @@
       "to": "<string>",
       "child_session": "<string>",
       "body_ref": "<string>",
-      "turn": 1
+      "text": "<string>"
     },
     "AgentFinished": {
       "agent": "<string>",

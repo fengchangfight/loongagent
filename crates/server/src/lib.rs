@@ -21,9 +21,9 @@ use loong_protocol::{codes, Notification, Request, Response};
 use loong_schema::generated as gen;
 use loong_schema::PermissionMode;
 use serde_json::Value;
-use std::cell::RefCell;
 use std::io::{BufRead, Write};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Purpose: The outbound side of one connection, shareable so work in progress can write to it.
 /// Serves: `handle_line_streaming`, `run_stdio`, the event sink and the delta callback.
@@ -35,7 +35,7 @@ use std::rc::Rc;
 /// to it. A turn runs inside a single call, so a sink borrowed for that call cannot reach
 /// the wire; this can, because it is a handle rather than a borrow.
 #[derive(Clone)]
-pub struct Out(Rc<RefCell<Box<dyn Write>>>);
+pub struct Out(Arc<Mutex<Box<dyn Write + Send>>>);
 
 impl Out {
     /// Purpose: The process's real stdout as a connection.
@@ -45,7 +45,7 @@ impl Out {
     /// Down: `std::io::stdout`; no further call.
     /// Verify: `cargo test -p loong-server`.
     pub fn stdout() -> Self {
-        Self(Rc::new(RefCell::new(Box::new(std::io::stdout()))))
+        Self(Arc::new(Mutex::new(Box::new(std::io::stdout()))))
     }
 
     /// Purpose: A connection that keeps complete lines, for tests and collecting callers.
@@ -56,15 +56,15 @@ impl Out {
     /// Verify: `cargo test -p loong-server`.
     /// A connection that keeps what was written, for tests and for callers that would
     /// rather collect than stream.
-    pub fn memory() -> (Self, Rc<RefCell<Vec<String>>>) {
-        let collected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    pub fn memory() -> (Self, Arc<Mutex<Vec<String>>>) {
+        let collected: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         /// Purpose: The writer behind `Out::memory`: bytes in, complete lines collected.
         /// Serves: `Out::memory`.
         /// Design: `docs/design/surfaces.md` §7.
         /// Up: `Out::memory` constructs it.
         /// Down: its `write` and `flush` impls, and the shared line buffer.
         /// Verify: `cargo test -p loong-server`.
-        struct Lines(Rc<RefCell<Vec<String>>>, String);
+        struct Lines(Arc<Mutex<Vec<String>>>, String);
         impl Write for Lines {
             /// Purpose: Buffer bytes and push each complete line into the collector.
             /// Contract: the `Write` impl of `Lines`, driven by `writeln!` in `Out::line`.
@@ -73,7 +73,9 @@ impl Out {
                 while let Some(index) = self.1.find('\n') {
                     let line = self.1[..index].to_string();
                     self.1.drain(..=index);
-                    self.0.borrow_mut().push(line);
+                    if let Ok(mut collected) = self.0.lock() {
+                        collected.push(line);
+                    }
                 }
                 Ok(buf.len())
             }
@@ -83,8 +85,8 @@ impl Out {
                 Ok(())
             }
         }
-        let out = Self(Rc::new(RefCell::new(Box::new(Lines(
-            Rc::clone(&collected),
+        let out = Self(Arc::new(Mutex::new(Box::new(Lines(
+            Arc::clone(&collected),
             String::new(),
         )))));
         (out, collected)
@@ -99,7 +101,9 @@ impl Out {
     /// One line, on the wire now. Flushing matters more than batching here: the point of
     /// streaming is that a person watching sees it before the turn ends.
     pub fn line(&self, line: &str) {
-        let mut writer = self.0.borrow_mut();
+        let Ok(mut writer) = self.0.lock() else {
+            return;
+        };
         let _ = writeln!(writer, "{line}");
         let _ = writer.flush();
     }
@@ -426,7 +430,7 @@ impl Server {
         // last, as this API has always promised. Streaming callers use the method below.
         let (out, collected) = Out::memory();
         let mut responses = self.handle_line_streaming(line, &out);
-        let mut lines = collected.borrow().clone();
+        let mut lines = collected.lock().expect("the collector").clone();
         lines.append(&mut responses);
         lines
     }
@@ -808,17 +812,17 @@ impl Server {
         turn_id: u64,
         run: impl FnOnce(&mut Kernel, &mut dyn FnMut(&str)) -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
-        let sent = Rc::new(std::cell::Cell::new(self.last_sent));
+        let sent = Arc::new(AtomicU64::new(self.last_sent));
         {
             let out = self.connection.clone().unwrap_or_else(|| Out::memory().0);
-            let sent = Rc::clone(&sent);
+            let sent = Arc::clone(&sent);
             self.kernel
                 .set_event_sink(Some(Box::new(move |event: &gen::EventEnvelope| {
                     match serde_json::to_value(event) {
                         Ok(value) => out.line(&Notification::event(&value).to_line()),
                         Err(_) => return,
                     }
-                    sent.set(sent.get().max(event.seq));
+                    sent.fetch_max(event.seq, Ordering::Relaxed);
                 })));
         }
         let deltas = self.connection.clone().unwrap_or_else(|| Out::memory().0);
@@ -831,7 +835,7 @@ impl Server {
         };
         let result = run(&mut self.kernel, &mut on_delta);
         self.kernel.set_event_sink(None);
-        self.last_sent = self.last_sent.max(sent.get());
+        self.last_sent = self.last_sent.max(sent.load(Ordering::Relaxed));
         result
     }
 
@@ -1140,7 +1144,9 @@ mod tests {
         Usage,
     };
     use serde_json::json;
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static N: AtomicU64 = AtomicU64::new(0);
@@ -1973,7 +1979,7 @@ mod tests {
             .to_line(),
             &out,
         );
-        let lines = written.borrow().clone();
+        let lines = written.lock().expect("the collector").clone();
         let kinds: Vec<String> = lines
             .iter()
             .filter(|line| line.contains("\"method\":\"event\""))
@@ -2175,7 +2181,7 @@ mod tests {
         );
 
         // The deltas reached the connection, in order, as `model.delta` notifications.
-        let streamed = streamed.borrow().clone();
+        let streamed = streamed.lock().expect("the collector").clone();
         let deltas: Vec<Value> = streamed
             .iter()
             .map(|line| serde_json::from_str(line).expect("JSON"))

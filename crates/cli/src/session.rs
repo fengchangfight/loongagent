@@ -303,30 +303,9 @@ pub(crate) fn new_session_id_in(root: &Path, cwd: &Path) -> String {
 /// The same, for a directory named directly: `fork` puts the child beside its parent,
 /// which may be a project other than the one this command was run in.
 fn new_session_id_in_dir(dir: &Path) -> String {
-    const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
-    for attempt in 0..256u64 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(std::process::id()) ^ attempt;
-        for byte in nanos
-            .to_le_bytes()
-            .iter()
-            .chain(std::process::id().to_le_bytes().iter())
-        {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let id: String = (0..8)
-            .map(|i| ALPHABET[((hash >> (i * 5)) % ALPHABET.len() as u64) as usize] as char)
-            .collect();
-        if !dir.join(format!("{id}.jsonl")).exists() {
-            return id;
-        }
-    }
-    // Asking the clock harder is not a plan; this cannot collide with a base32 id.
-    format!("p{}", std::process::id())
+    // The generator lives with the log file naming it is about, because the kernel
+    // mints a child's id in its own directory too (ADR-0025 §6).
+    loong_eventlog::new_session_id_in_dir(dir)
 }
 
 /// Purpose: What a session looks like from outside, read from its own log rather than an index.

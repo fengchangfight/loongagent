@@ -1202,3 +1202,60 @@ mod tests {
         writeln!(f, "{line}").unwrap();
     }
 }
+
+/// Purpose: Mint a session id that no log in `dir` already uses, so two sessions never share a file.
+///
+/// Serves: the CLI's new-session path and `Kernel::spawn_child`, which names a child's log
+/// in the parent's own directory.
+/// Design: `docs/design/sessions-lineage.md` §1.
+/// Up: `crates/cli/src/session.rs`'s `new_session_id_in_dir`, which now delegates here, and
+/// `crates/kernel/src/turn/agent.rs`.
+/// Down: nothing — it reads the directory and returns a name.
+/// Verify: `cargo test -p loong-eventlog a_minted_id_is_not_taken`.
+pub fn new_session_id_in_dir(dir: &Path) -> String {
+    const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+    for attempt in 0..256u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(std::process::id()) ^ attempt;
+        for byte in nanos
+            .to_le_bytes()
+            .iter()
+            .chain(std::process::id().to_le_bytes().iter())
+        {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let id: String = (0..8)
+            .map(|i| ALPHABET[((hash >> (i * 5)) % ALPHABET.len() as u64) as usize] as char)
+            .collect();
+        if !dir.join(format!("{id}.jsonl")).exists() {
+            return id;
+        }
+    }
+    // Asking the clock harder is not a plan; this cannot collide with a base32 id.
+    format!("p{}", std::process::id())
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::*;
+
+    /// Purpose: Pins that a minted id is not one the directory already holds, so a new session never overwrites a log.
+    #[test]
+    fn a_minted_id_is_not_taken() {
+        let dir = std::env::temp_dir().join(format!("loong-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = new_session_id_in_dir(&dir);
+        std::fs::write(dir.join(format!("{first}.jsonl")), b"").unwrap();
+        let second = new_session_id_in_dir(&dir);
+        assert_ne!(first, second, "a taken id is skipped rather than reused");
+        assert!(
+            second.chars().all(|c| c.is_ascii_alphanumeric()),
+            "{second}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

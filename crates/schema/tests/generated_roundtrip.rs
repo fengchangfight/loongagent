@@ -260,7 +260,7 @@ fn roundtrip_agent_spawned() {
 #[test]
 fn roundtrip_agent_messaged() {
     roundtrip::<g::AgentMessaged>(
-        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","turn": 1}"#,
+        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","text": "<string>"}"#,
     );
 }
 
@@ -402,7 +402,7 @@ fn every_event_payload_roundtrips() {
         r#"{"child_session": "<string>","agent": "<string>","roster_id": "<string>","task": "<string>","write_slot": true}"#,
     );
     roundtrip::<g::AgentMessaged>(
-        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","turn": 1}"#,
+        r#"{"from": "<string>","to": "<string>","child_session": "<string>","body_ref": "<string>","text": "<string>"}"#,
     );
     roundtrip::<g::AgentFinished>(
         r#"{"agent": "<string>","child_session": "<string>","artifact": {"summary": "<string>","files": ["<string>"],"open_items": ["<string>"]},"stopped_by": "<string>","derived": true}"#,

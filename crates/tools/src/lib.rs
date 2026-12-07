@@ -144,7 +144,10 @@ pub trait Tool: Send + Sync {
 /// Down: `with_builtins`, `register`, `register_deferred`, `get`, `names` and `specs`.
 /// Verify: `cargo test -p loong-tools`.
 pub struct Registry {
-    tools: BTreeMap<String, Box<dyn Tool>>,
+    /// `Arc` rather than `Box` so a second registry can hold the *same* tool rather
+    /// than a copy (ADR-0025 §6): a child agent shares its parent's MCP and skill
+    /// tools, so a roster costs no second MCP server process.
+    tools: BTreeMap<String, Arc<dyn Tool>>,
     /// Tools that exist but are not shown until `tool_search` reveals them. Shared
     /// with `tool_search`, so a refresh is visible to the next search without a
     /// rebuild.
@@ -190,7 +193,57 @@ impl Registry {
     /// Down: `Tool::name` and the map insert.
     /// Verify: `cargo test -p loong-tools`.
     pub fn register(&mut self, tool: impl Tool + 'static) {
-        self.tools.insert(tool.name().to_string(), Box::new(tool));
+        self.tools.insert(tool.name().to_string(), Arc::new(tool));
+    }
+
+    /// Purpose: Put a tool somebody else owns into this registry, sharing it rather than copying it.
+    /// Serves: `Kernel::spawn_child`, whose child registry is a narrowed view of the parent's.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `Kernel::adopt_tools`.
+    /// Down: the tool map; `self.tools` keeps the `Arc` alive for as long as the child lives.
+    /// Verify: `cargo test -p loong-tools`.
+    pub fn register_shared(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.insert(tool.name().to_string(), tool);
+    }
+
+    /// Purpose: A handle to one registered tool, for a registry that must share it.
+    /// Serves: `Kernel::adopt_tools`, which names the tools a declaration allows.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `Kernel::adopt_tools`.
+    /// Down: `register_shared` on the other registry.
+    /// Verify: `cargo test -p loong-tools`.
+    pub fn shared(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+
+    /// Purpose: The shared deferred-tool maps, so a child's `tool_search` sees what the parent's does.
+    /// Serves: `Kernel::adopt_tools`, which copies both sets by `Arc`.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `Kernel::adopt_tools`.
+    /// Down: `Registry::adopt_deferred`.
+    /// Verify: `cargo test -p loong-tools`.
+    pub fn deferred_sets(
+        &self,
+    ) -> (
+        Arc<Mutex<BTreeMap<String, DeferredTool>>>,
+        Arc<Mutex<BTreeSet<String>>>,
+    ) {
+        (Arc::clone(&self.deferred), Arc::clone(&self.active))
+    }
+
+    /// Purpose: Take the same deferred maps another registry uses, so the two agree about what is hidden.
+    /// Serves: `Kernel::adopt_tools`, for a child that shares deferred MCP tools.
+    /// Design: `docs/design/multi-agent.md` §6.
+    /// Up: `Kernel::adopt_tools`, from `deferred_sets`.
+    /// Down: `self.deferred` and `self.active`.
+    /// Verify: `cargo test -p loong-tools`.
+    pub fn adopt_deferred(
+        &mut self,
+        deferred: Arc<Mutex<BTreeMap<String, DeferredTool>>>,
+        active: Arc<Mutex<BTreeSet<String>>>,
+    ) {
+        self.deferred = deferred;
+        self.active = active;
     }
 
     /// Register a tool that exists but is not shown until `tool_search` reveals
@@ -2076,5 +2129,37 @@ mod tests {
             segment_key(&segs[0]),
             Some(("rm".to_string(), vec![".smoke".to_string()]))
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_sharing_tests {
+    use super::*;
+
+    /// Purpose: Pins that a second registry shares the tool rather than copying it, so a child agent costs no new MCP client.
+    #[test]
+    fn a_shared_tool_is_the_same_tool() {
+        let parent = Registry::with_builtins();
+        let handle = parent
+            .shared("read_file")
+            .expect("the parent has read_file");
+        let same = Arc::clone(&handle);
+        assert_eq!(handle.name(), same.name());
+
+        let mut child = Registry::new();
+        child.register_shared(handle);
+        assert_eq!(child.names(), vec!["read_file"]);
+        assert!(
+            parent.shared("write_file").is_some() && child.shared("write_file").is_none(),
+            "the child holds only what it adopted"
+        );
+        assert!(child.shared("shell").is_none(), "nothing else leaked in");
+    }
+
+    /// Purpose: Pins that a registry with no such tool hands out nothing, so an unknown name is refused rather than invented.
+    #[test]
+    fn an_absent_tool_shares_nothing() {
+        let parent = Registry::with_builtins();
+        assert!(parent.shared("mcp__nothing__here").is_none());
     }
 }

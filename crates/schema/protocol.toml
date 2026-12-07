@@ -568,8 +568,8 @@ fields = [
   { name = "from", type = "string" },
   { name = "to", type = "string" },
   { name = "child_session", type = "string", doc = "the session the message was delivered into" },
-  { name = "body_ref", type = "string", doc = "the id of the event carrying the text; the text itself is not copied twice" },
-  { name = "turn", type = "u64", doc = "the recipient's turn the message was queued for" },
+  { name = "body_ref", type = "string", doc = "the seq of the sender's own copy, so both logs point at one canonical event" },
+  { name = "text", type = "string", doc = "what was said; repeated in the recipient's copy so its log stands alone" },
 ]
 
 [[types]]

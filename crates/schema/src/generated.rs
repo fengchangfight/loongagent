@@ -468,10 +468,10 @@ pub struct AgentMessaged {
     pub to: String,
     /// the session the message was delivered into
     pub child_session: String,
-    /// the id of the event carrying the text; the text itself is not copied twice
+    /// the seq of the sender's own copy, so both logs point at one canonical event
     pub body_ref: String,
-    /// the recipient's turn the message was queued for
-    pub turn: u64,
+    /// what was said; repeated in the recipient's copy so its log stands alone
+    pub text: String,
 }
 
 /// A child ended, with what it produced. The parent copies it after reading the child's own log, so the parent is never trusted about the result.

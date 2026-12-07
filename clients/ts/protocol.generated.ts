@@ -386,10 +386,10 @@ export interface AgentMessaged {
   to: string;
   /** the session the message was delivered into */
   child_session: string;
-  /** the id of the event carrying the text; the text itself is not copied twice */
+  /** the seq of the sender's own copy, so both logs point at one canonical event */
   body_ref: string;
-  /** the recipient's turn the message was queued for */
-  turn: number;
+  /** what was said; repeated in the recipient's copy so its log stands alone */
+  text: string;
 }
 
 /** A child ended, with what it produced. The parent copies it after reading the child's own log, so the parent is never trusted about the result. */

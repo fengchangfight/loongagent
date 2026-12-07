@@ -7734,3 +7734,12 @@ fn a_roster_catalogue_sits_after_the_skills_catalogue() {
         );
     }
 }
+
+/// Purpose: Compile-time proof that a `Kernel` may run on its own thread, which is what a child agent is.
+#[test]
+fn a_kernel_is_send() {
+    /// Purpose: The bound itself; a type that is not `Send` fails to compile here.
+    /// Contract: `agent` test fixtures.
+    fn assert_send<T: Send>() {}
+    assert_send::<Kernel>();
+}

@@ -19,7 +19,7 @@
 //! |---|---|---|
 //! | **free-override** | `model`, `base_url`, `profile` | the most local layer that sets it wins |
 //! | **narrow-only** | `budget_tokens`, `keep_newest_tokens`, `max_steps`, `compact_at_percent`, `max_context_size`, `reserved_context_size`, `[permissions]` | strictest wins; a lower layer may only narrow |
-//! | **add-only** | `skill_dirs`, `disable_skills` | union across layers (a project layer may *disable* an entry by identity — content is advisory, not enforcement) |
+//! | **add-only** | `skill_dirs`, `disable_skills`, `agent_dirs` | union across layers (a project layer may *disable* an entry by identity — content is advisory, not enforcement) |
 //! | **reference** | `api_key` | names a source (`env:NAME`); a literal secret is refused outright |
 //!
 //! Two extra rules come from the threat model rather than the table, and both are
@@ -27,7 +27,7 @@
 //! or what instructions the agent reads from outside its own tree:
 //!
 //! * the **project layer may not set** `model`, `base_url` or `api_key` at all;
-//! * a **project layer's `skill_dirs` must stay inside the workspace**.
+//! * a **project layer's `skill_dirs` and `agent_dirs` must stay inside the workspace**.
 //!
 //! Every resolved key answers "why is this the value?" — the winning layer and the
 //! file it came from ([`Profile::explain`], `loongagent config explain`). That is
@@ -142,5 +142,10 @@ pub struct Profile {
     pub permissions: Vec<(ActionClass, Verdict)>,
     pub skill_dirs: Vec<PathBuf>,
     pub disable_skills: Vec<String>,
+    /// Where roster declarations are read from (ADR-0025). Add-only: every layer's
+    /// directories count, and only a project layer is held to the workspace.
+    pub agent_dirs: Vec<PathBuf>,
+    /// `Some(false)` when a layer forbade a roster outright; `None` means nobody said.
+    pub rosters: Option<bool>,
     provenance: BTreeMap<String, Provenance>,
 }

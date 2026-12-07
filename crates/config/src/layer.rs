@@ -127,7 +127,10 @@ pub fn kind_of(key: &str) -> Option<Kind> {
         | "context_engine.restructure_target_percent"
         | "context_engine.keep_verbatim_turns"
         | "permissions" => Kind::NarrowOnly,
-        "skill_dirs" | "disable_skills" => Kind::AddOnly,
+        "skill_dirs" | "disable_skills" | "agent_dirs" => Kind::AddOnly,
+        // Multi-agent (ADR-0025): a standing layer may forbid a roster for everyone,
+        // and "off" is the stricter value, so a repository cannot turn it back on.
+        "rosters" => Kind::NarrowOnly,
         "api_key" => Kind::Reference,
         _ => return None,
     })
@@ -386,6 +389,11 @@ struct RawProfile {
     skill_dirs: Vec<String>,
     #[serde(default)]
     disable_skills: Vec<String>,
+    /// Where roster declarations are read from (ADR-0025); add-only, like `skill_dirs`.
+    #[serde(default)]
+    agent_dirs: Vec<String>,
+    /// `"off"` or `"on"`: whether a roster may exist at all in this session.
+    rosters: Option<String>,
     #[serde(default)]
     permissions: BTreeMap<String, String>,
     #[serde(default)]
@@ -764,6 +772,48 @@ impl LayerValues {
         }
         for name in raw.disable_skills {
             values.push(("disable_skills".to_string(), Value::Text(name)));
+        }
+
+        // The roster's declarations live in their own files (ADR-0025 §2); this key
+        // says only where to look, which is why it is add-only like `skill_dirs`.
+        for dir in raw.agent_dirs {
+            let expanded = expand_home(&dir);
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                workspace.unwrap_or(Path::new(".")).join(expanded)
+            };
+            if layer == Layer::Project {
+                let inside = workspace
+                    .map(|ws| resolved.starts_with(ws))
+                    .unwrap_or(false);
+                if !inside {
+                    return Err(ConfigError::Invalid(format!(
+                        "{source}: the project layer's agent_dirs must stay inside the workspace \
+                         (got {})",
+                        resolved.display()
+                    )));
+                }
+            }
+            values.push((
+                "agent_dirs".to_string(),
+                Value::Text(resolved.display().to_string()),
+            ));
+        }
+
+        if let Some(rosters) = raw.rosters {
+            // A value nobody implements must not read as "on": that is the one
+            // direction this key cannot fail in.
+            let flag = match rosters.as_str() {
+                "off" => 0,
+                "on" => 1,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "{source}: `rosters` is {other:?}; the values that exist are \"off\" and \"on\""
+                    )))
+                }
+            };
+            values.push(("rosters".to_string(), Value::Number(flag)));
         }
 
         for (key, _) in &values {

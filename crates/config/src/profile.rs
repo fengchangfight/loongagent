@@ -422,6 +422,17 @@ impl Profile {
         }
     }
 
+    /// Purpose: Whether a roster may exist in this session, given what is reachable here.
+    /// Serves: the kernel's roster build and the CLI's `agents` command.
+    /// Design: `docs/design/multi-agent.md` §2 and §6.
+    /// Up: `resolve`'s merged `rosters` key.
+    /// Down: `None` (nobody said) reads as "on exactly when a declaration is reachable",
+    /// so an install with no agent files pays nothing for the feature.
+    /// Verify: `cargo test -p loong-config`.
+    pub fn rosters_enabled(&self, any_declaration_reachable: bool) -> bool {
+        self.rosters.unwrap_or(any_declaration_reachable)
+    }
+
     /// The answer to "why is this the value?" for one key.
     /// Purpose: The provenance row for one key: what won, from where, and what lost.
     /// Serves: `config show`/`config explain` and the mode guard.

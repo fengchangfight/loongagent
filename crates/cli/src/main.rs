@@ -46,6 +46,7 @@ mod headless;
 mod hooks;
 mod instructions;
 mod kb;
+mod challenge;
 mod local;
 mod mcp;
 mod plugin;
@@ -105,6 +106,12 @@ USAGE:
                             [--reindex] [--model NAME] [--expand-model NAME]
                             serve this directory's markdown as a knowledge base: index it,
                             chat with it on its own port (default 3310), answers cite the notes
+  loongagent challenge [<doc.md>] [--host ADDR] [--port N] [--max-rounds N]
+                            [--level weak|medium|strong] [--model NAME]
+                            [--user NAME --password PASS]
+                            debate one markdown design document into shape on its own
+                            port (default 3311): a challenger attacks its completeness,
+                            a designer rewrites it, you confirm every round
   loongagent reverse        [--cwd DIR] [--port N] [--bind IP]         a reverse-engineering study session:
                             serves the study tab (/reverse) beside the chat tab on one portal;
                             pick the target (a file or folder) at the top of that tab, and the
@@ -842,6 +849,7 @@ fn run() -> Result<(), String> {
         "repl" => repl(Args::parse(rest)?),
         "web" => web(Args::parse(rest)?),
         "kb" => crate::kb::run(rest),
+        "challenge" => crate::challenge::run(rest),
         "reverse" => {
             // No target on the command line: it is chosen in the study tab
             // (docs/design/reverse.md §4.1). A target given anyway only prefills it.

@@ -2168,6 +2168,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "loong-challenge"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "loong-config",
+ "loong-kernel",
+ "loong-providers",
+ "loong-roster",
+ "loong-schema",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "loong-config"
 version = "0.0.1"
 dependencies = [
@@ -2610,6 +2628,7 @@ version = "0.0.1"
 dependencies = [
  "embed-resource",
  "libc",
+ "loong-challenge",
  "loong-config",
  "loong-context",
  "loong-control",

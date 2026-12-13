@@ -123,6 +123,7 @@ file that does not exist yet.
 | [07-extending.md](07-extending.md) | Changing the machinery — entry to the four extension procedures | Living |
 | [extending/](extending/) | The four procedures in detail — built-in tool, event, hook, routing — each with its proof command | Living |
 | [design/](design/) | Subsystem design: one document per mechanism, one per flow; the layer between the overview and the code. | Living |
+| [design/challenge.md](design/challenge.md) | `loongagent challenge`: a dedicated web service that debates a design document into shape with two rostered agents, gated by the human after every half-round | Living |
 | [design/flows/](design/flows/) | End-to-end sequences: turn lifecycle, tool approval, resume/fork, context compaction, pack install — each names the functions and events, and links up to its subsystem. | Living |
 | [design/vscode-surface.md](design/vscode-surface.md) | The VS Code panel: an editor tab opened from the title icon, multi-session tabs/history, approvals with diffs, attachments and limits | Living |
 | [design/web-surface.md](design/web-surface.md) | The web portal: workspaces and sessions in the page, a per-workspace server child, and the panel that renders the event stream | Living |

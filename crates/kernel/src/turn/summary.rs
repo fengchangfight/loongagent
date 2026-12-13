@@ -103,6 +103,42 @@ fn push_once(list: &mut Vec<String>, value: &str) {
     list.push(value.to_string());
 }
 
+/// How many changed files a skeleton's title names before it stops counting them.
+///
+/// A skeleton exists for the turn the model did not summarise, so it is only worth
+/// writing if it is smaller than the turn it stands in for. Measured on a real session,
+/// joining every path a turn had read made one skeleton 79,527 characters — larger than
+/// the history it replaced, which is the opposite of a summary. The whole list stays in
+/// the sidecar row and the log; the title names a few and counts the rest.
+const SKELETON_MAX_FILES: usize = 5;
+
+/// Purpose: Name a turn in one bounded line, for the skeleton of a turn nobody summarised.
+///
+/// Serves: the fallback L1 — a turn the model did not account for still gets an address,
+/// but a small one, so replacing its text is always a net win.
+/// Design: `docs/superpowers/specs/2026-12-02-layered-memory-always-on-design.md` §10.
+/// Up: `Kernel::write_skeleton_summary`.
+/// Down: the skeleton row's `title`; the whole file list stays in the sidecar and the log.
+/// Verify: `cargo test -p loong-kernel turn::tests::a_turn_without_a_memory_block_still_gets_a_skeleton_row`.
+///
+/// Contract: names at most `SKELETON_MAX_FILES` paths and counts the remainder; an empty
+/// file list gives the bare turn number. Never guesses a conclusion.
+fn skeleton_title(turn: u64, files: &[String]) -> String {
+    if files.is_empty() {
+        return format!("第 {turn} 轮");
+    }
+    let shown: Vec<&str> = files
+        .iter()
+        .take(SKELETON_MAX_FILES)
+        .map(String::as_str)
+        .collect();
+    let listed = shown.join(" ");
+    match files.len() > SKELETON_MAX_FILES {
+        true => format!("第 {turn} 轮，动过 {listed} 等 {} 个文件", files.len()),
+        false => format!("第 {turn} 轮，动过 {listed}"),
+    }
+}
+
 impl Kernel {
     /// Purpose: Write this turn's summary — the model's words plus the counted facts — and
     /// announce it.
@@ -142,15 +178,7 @@ impl Kernel {
         if self.context_engine.is_none() || self.turn_facts.seq_from == 0 {
             return Ok(None);
         }
-        let title = if self.turn_facts.files.is_empty() {
-            format!("第 {} 轮", self.turn_facts.turn)
-        } else {
-            format!(
-                "第 {} 轮，动过 {}",
-                self.turn_facts.turn,
-                self.turn_facts.files.join(" ")
-            )
-        };
+        let title = skeleton_title(self.turn_facts.turn, &self.turn_facts.files);
         self.memory_degraded = Some("模型没写轮摘要，已按事件生成骨架".to_string());
         self.write_summary(
             TurnMemory {

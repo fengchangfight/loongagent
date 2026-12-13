@@ -751,6 +751,20 @@ impl Kernel {
              you to create or change a file, emit the tool call, then report what you did in one \
              or two sentences. A claim that you created a file must be true — the person can see \
              the workspace.\n\n\
+             End every reply with a memory block: the last thing you write is the literal tag \
+             <memory>, then these lines, then the literal tag </memory>.\n\
+             title: one line naming this turn's work\n\
+             did: what you changed and what you ran\n\
+             conclusion: what came of it, stated as a fact\n\
+             rejected: the approach you turned down and why\n\
+             open: what is still unfinished\n\
+             clues: extra search words, synonyms, English names\n\
+             Write the fields from what actually happened, not from what you meant to do. Leave \
+             out a field you have nothing true to say for instead of writing a blank or a \
+             guess. The person never sees this block — the client removes it before showing \
+             your reply — and it is what keeps a long conversation affordable: a turn older \
+             than a few rounds is later replaced, in your own context, by this one block. A \
+             turn with no block costs the person that turn's whole text.\n\n\
              Skills and commands available here are listed below as `/name — description`. They \
              are not loaded yet: call the `skill` tool with a name to load its full instructions \
              before doing work that matches it.\n\n{}",

@@ -5070,6 +5070,37 @@ fn the_system_prompt_names_the_printed_call_shape_too() {
     );
 }
 
+/// Purpose: The system prompt asks for a `<memory>` block at the end of every reply, so a turn's summary is the model's own words and not a skeleton.
+#[test]
+fn the_system_prompt_asks_for_a_memory_block() {
+    // The measured failure: eight turns in a row ended without a block, so every summary
+    // was a skeleton and the layered memory had no abstract to lift a turn into. The
+    // prompt is where that instruction has to be, because nothing else tells the model
+    // its last line is being collected.
+    let t = Temp::new();
+    let (model, _seen) = RecordingModel::new(vec![response(vec![], Some("ok"))]);
+    let k = Kernel::create(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    let prompt = match &k.messages()[0] {
+        ChatMessage::System { text } => text.clone(),
+        other => panic!("the first message is the system prompt: {other:?}"),
+    };
+    assert!(prompt.contains("<memory>"), "the block is named: {prompt}");
+    assert!(
+        prompt.contains("</memory>"),
+        "and so is the closing tag the client strips: {prompt}"
+    );
+    for field in ["title:", "did:", "conclusion:", "rejected:", "open:"] {
+        assert!(
+            prompt.contains(field),
+            "the field {field} is named, so the line can be written without guessing: {prompt}"
+        );
+    }
+    assert!(
+        prompt.contains("never sees this block"),
+        "and the model is told the person will not be shown it: {prompt}"
+    );
+}
+
 /// Purpose: A model that pastes a file gets one correction, then calls the tool and writes the file; the correction is not a user message in the log.
 #[test]
 fn a_model_that_pastes_a_file_gets_one_chance_to_actually_write_it() {
@@ -5790,7 +5821,10 @@ fn with_the_engine_on_a_long_session_never_drops_an_exchange() {
 #[test]
 fn a_nudge_before_a_stubbing_pass_keeps_the_ledger_in_step() {
     let t = Temp::new();
-    let filler = "x".repeat(2_000);
+    // Sized so the operator prompt is a small share of the budget: a fixture where the
+    // prompt alone is a quarter of it would let a single pass lift every turn and then
+    // forget the stub these assertions are looking for.
+    let filler = "x".repeat(8_000);
     let (model, _seen) = RecordingModel::new(vec![
         // The model prints a tool call as text: the loop objects once, and that
         // correction is a message with no recorded event. It must still occupy a
@@ -5809,7 +5843,7 @@ fn a_nudge_before_a_stubbing_pass_keeps_the_ledger_in_step() {
     ]);
     std::fs::write(t.dir.join("a.txt"), "content").unwrap();
     let mut config = KernelConfig::new(&t.dir);
-    config.budget_tokens = Some(1_200);
+    config.budget_tokens = Some(6_000);
     config.keep_newest_tokens = 200;
     // Three turns against the default three-verbatim window would lift nothing; this
     // test is about what a pass does, so it asks the pass to happen.
@@ -5858,7 +5892,7 @@ fn a_nudge_before_a_stubbing_pass_keeps_the_ledger_in_step() {
     assert!(ok, "{found}");
     assert!(
         found.contains("修一下 a.txt"),
-        "the address reads back the exchange it replaced: {found}"
+        "the address reads back the exchange it replaced: stub={stub} found={found}"
     );
 }
 
@@ -7075,6 +7109,48 @@ fn a_turn_without_a_memory_block_still_gets_a_skeleton_row() {
     );
 }
 
+/// Purpose: A skeleton names a few of the files a turn touched and counts the rest, so it is always smaller than the turn it stands in for.
+#[test]
+fn a_skeleton_names_a_few_files_and_counts_the_rest() {
+    // Measured on a real session: joining every path a turn had read made one skeleton
+    // 79,527 characters, larger than the history it replaced. A fallback summary that
+    // grows with the work it summarises is not a summary, and lifting a turn into it
+    // frees nothing.
+    let t = Temp::new();
+    let mut calls = Vec::new();
+    for at in 0..20 {
+        let name = format!("f{at}.txt");
+        std::fs::write(t.dir.join(&name), "x").unwrap();
+        calls.push(call(&format!("c{at}"), "read_file", json!({"path": name})));
+    }
+    let model = ScriptedModel::new(vec![
+        response(calls, None),
+        response(vec![], Some("读完了，但我没写摘要")),
+    ]);
+    let mut config = KernelConfig::new(&t.dir);
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    k.submit("把二十个文件都读一遍").unwrap();
+
+    let engine = k.context_engine.as_ref().unwrap();
+    let row = engine.turn_summary_of(1).expect("兜底也要有一行");
+    assert!(row.degraded, "没写摘要就是降级");
+    assert_eq!(row.files.len(), 20, "完整清单仍留在存储里，不丢事实");
+    assert!(
+        row.title.chars().count() < 200,
+        "标题只点几个文件，不能把二十个都列出来：{}",
+        row.title
+    );
+    assert!(
+        row.title.contains("20"),
+        "剩下的用个数交代，而不是省略掉：{}",
+        row.title
+    );
+}
+
 /// Purpose: 引擎关着时不写任何摘要行，也不发事件 —— 这是企业策略位的作用。
 #[test]
 fn no_engine_means_no_turn_summary() {
@@ -7242,6 +7318,65 @@ fn a_restructure_reports_where_it_started_and_which_rungs_ran() {
         report.data["forgotten"].as_u64().unwrap_or(1),
         0,
         "no rung deletes an original"
+    );
+}
+
+/// Purpose: A pass over the default three-verbatim window comes back to a tenth of the ceiling and leaves every lifted turn one recall away.
+#[test]
+fn a_pass_returns_the_context_to_a_tenth_of_its_ceiling() {
+    // The reported failure: the window fills to 100%, the pass runs, and the context
+    // stays at four fifths of the ceiling for the rest of the session. It stopped there
+    // because `keep_verbatim_turns` was treated as a wall the ladder could not pass, so a
+    // pass that found nothing liftable above it declared itself exhausted and quit above
+    // target. The promise is a tenth of the ceiling, so the ladder must be allowed to
+    // lower the verbatim window down to the one turn it may never lift — the turn being
+    // answered — and the turns it lifts must stay readable by address.
+    let t = Temp::new();
+    // Six thousand tokens a turn: the pass triggers near the sixteenth and, with the
+    // newest turn kept verbatim, the rest can only reach the target by being lifted.
+    let filler = "x".repeat(24_000);
+    let script: Vec<_> = (0..17)
+        .map(|n| response(vec![], Some(&format!("done {n}"))))
+        .collect();
+    let model = ScriptedModel::new(script);
+    let mut config = KernelConfig::new(&t.dir);
+    config.budget_tokens = Some(100_000);
+    config.keep_newest_tokens = 200;
+    config.context_engine = Some(crate::context_engine::ContextEngineConfig::new(
+        t.dir.join("session.context.db"),
+        t.log.clone(),
+    ));
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    for turn in 0..17 {
+        k.submit(&format!("任务 {turn} 处理一下 {filler}")).unwrap();
+    }
+
+    let events = loong_eventlog::replay(&t.log).unwrap().events;
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == ev::MEMORY_RESTRUCTURED)
+        .collect();
+    let report = reports.last().expect("a pass ran once the window filled");
+    let to = report.data["to_percent"].as_u64().unwrap_or(100);
+    assert!(
+        to <= 10,
+        "the pass comes back to a tenth of the ceiling, not {to}%: {}",
+        report.data
+    );
+
+    // The other half of the promise: what left the prompt is one recall away, and the
+    // stub names the range it replaced rather than only the file it touched.
+    let stub = k
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            ChatMessage::System { text } if text.contains("[stub ") => Some(text.clone()),
+            _ => None,
+        })
+        .expect("an old turn is a stub");
+    assert!(
+        stub.contains("recall seq"),
+        "the stub keeps the way back to the original: {stub}"
     );
 }
 
@@ -7588,7 +7723,11 @@ fn a_recall_answer_is_cut_at_the_expand_budget_and_says_so() {
 #[test]
 fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
     let t = Temp::new();
-    let filler = "x".repeat(2_000);
+    // One turn as large as the ceiling and the rest small: the pass then lifts that turn
+    // once, lands far under the ceiling, and the later turns start no pass of their own.
+    // Equal-sized turns cannot do this — with the turn being answered at a tenth of the
+    // ceiling or less, ten turns or more are needed before a pass can reach its target.
+    let filler = "x".repeat(40_000);
     // The first turn writes no `<memory>` block, so it has a skeleton summary: a
     // mechanical stub is all a pass can lift it into.
     let model = ScriptedModel::new(vec![
@@ -7598,7 +7737,7 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
         response(vec![], Some("第四轮答完")),
     ]);
     let mut config = KernelConfig::new(&t.dir);
-    config.budget_tokens = Some(1_200);
+    config.budget_tokens = Some(10_000);
     config.keep_newest_tokens = 200;
     let mut engine = crate::context_engine::ContextEngineConfig::new(
         t.dir.join("session.context.db"),
@@ -7609,8 +7748,8 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
     config.context_engine = Some(engine);
     let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
     k.submit(&format!("第一件事 {filler}")).unwrap();
-    k.submit(&format!("第二件事 {filler}")).unwrap();
-    k.submit(&format!("第三件事 {filler}")).unwrap();
+    k.submit("第二件事").unwrap();
+    k.submit("第三件事").unwrap();
 
     let (index, id) = k
         .messages()
@@ -7628,7 +7767,12 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
         other => panic!("a stub is a system message: {other:?}"),
     };
     let (from, to) = parse_stub_range(&message).expect("the stub names its span");
-    let entries_before = k.ledger().len();
+    let stubs_before = k
+        .ledger()
+        .entries()
+        .iter()
+        .filter(|entry| entry.category == crate::ledger::Category::Stub)
+        .count();
 
     // The account arrives late, as it does on a resumed session: the store gains a
     // real summary for the turn that the stub stands for.
@@ -7650,7 +7794,9 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
         .unwrap();
 
     // The next turn ends, which is when the kernel looks for stubs it can upgrade.
-    k.submit(&format!("第四件事 {filler}")).unwrap();
+    // It is deliberately small: a turn that crossed the ceiling would lift a stub of its
+    // own and grow the ledger, which is not what this test is measuring.
+    k.submit("第四件事").unwrap();
 
     let upgraded = match &k.messages[index] {
         ChatMessage::System { text } => text.clone(),
@@ -7673,10 +7819,15 @@ fn a_mechanical_stub_gains_its_line_once_the_summary_lands() {
         Some(id),
         "same ledger id — an upgrade, not a new entry"
     );
+    let stubs_after = k
+        .ledger()
+        .entries()
+        .iter()
+        .filter(|entry| entry.category == crate::ledger::Category::Stub)
+        .count();
     assert_eq!(
-        k.ledger().len(),
-        entries_before,
-        "the ledger did not grow: one address replaced one address"
+        stubs_after, stubs_before,
+        "one address replaced one address: an upgrade, not a new stub"
     );
 }
 

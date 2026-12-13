@@ -555,7 +555,7 @@ impl Kernel {
     /// Down: `restructure_trigger`, `restructure_target`, `Ledger::clear_tool_outputs`,
     ///   `lift_oldest_turn`, `merge_oldest_pair`, and `Kernel::append`
     ///   (`compaction.applied`, `memory.restructured`).
-    /// Verify: `cargo test -p loong-kernel turn::tests::one_restructure_takes_the_context_from_ninety_five_percent_to_ten`.
+    /// Verify: `cargo test -p loong-kernel turn::tests::a_pass_returns_the_context_to_a_tenth_of_its_ceiling`.
     ///
     /// The order is the point. Clearing stale tool output is nearly free and frees the
     /// most; lifting a turn to the line it already wrote keeps its meaning; merging two
@@ -563,6 +563,15 @@ impl Kernel {
     /// ladder has no lossy rung to fall back to. When no rung can move, the pass stops
     /// short of the target and says so (`exhausted`), which is a fact about the context,
     /// not a failure.
+    ///
+    /// `keep_verbatim_turns` is where the lift starts, not a floor it cannot pass. A pass
+    /// that stops there leaves the context above target whenever the newest turns are
+    /// large, which is how a real session sat at four fifths of its ceiling and never came
+    /// back down. When the ladder would otherwise stop short, it lowers the window one turn
+    /// at a time down to zero completed turns — the pinned layer plus the turn being
+    /// answered, which is the design's minimum request. Each step is one turn, so the pass
+    /// gives back only what the target needs, and every turn it lifts keeps its address:
+    /// going deeper costs words, never the original.
     ///
     /// A pass that changed nothing returns `None`: `memory.restructured` means the
     /// context is different now.
@@ -612,15 +621,29 @@ impl Kernel {
             rungs.push("clear");
         }
         let (mut lifted, mut merged, mut forgotten) = (0usize, 0usize, 0usize);
+        // `keep_verbatim_turns` is where R1 starts, not a wall. When the ladder would stop
+        // above target with rounds still liftable, the pass lowers the floor to the one
+        // round it may never lift — the turn being answered — and keeps going. This is the
+        // design's "minimal request" (spec §6) reached by addresses rather than by dropping
+        // words: the newest turns lose their text but keep `recall seq a-b`, which is the
+        // whole reason a lift is safe. Stopping at the configured floor is what left a real
+        // session pinned at 81% of its ceiling for the rest of its life.
+        let mut floor = verbatim;
         // One rung per iteration, in order of what it costs the reader. `lift` first
         // because it keeps a turn's own words; `merge` only when there is no turn left
         // that may be lifted.
         while self.ledger.total_tokens() > target {
-            if self.lift_oldest_turn(verbatim) > 0 {
+            if self.lift_oldest_turn(floor) > 0 {
                 lifted += 1;
                 if !rungs.contains(&"lift") {
                     rungs.push("lift");
                 }
+                continue;
+            }
+            if floor > 0 {
+                // One turn at a time, so the pass gives back only what the target needs:
+                // 3 → 2 → 1 → 0 completed turns, with the turn in flight never touched.
+                floor -= 1;
                 continue;
             }
             if self.merge_oldest_pair() {
@@ -716,8 +739,13 @@ impl Kernel {
             .iter()
             .take_while(|m| matches!(m, ChatMessage::System { .. }))
             .count();
+        // A correction is the harness talking, not the person: it rides in a `User` slot
+        // only so `messages` and `entry_of` stay aligned, and it owns no event. Cutting a
+        // round there gives the stub a title taken from the correction and an address that
+        // begins after the person's question, so the range reads back a tool call.
         let rounds: Vec<usize> = (start..self.messages.len())
             .filter(|index| matches!(self.messages[*index], ChatMessage::User { .. }))
+            .filter(|index| self.entry_of[*index].is_some())
             .collect();
         if rounds.len() <= keep_rounds {
             return 0;
@@ -763,8 +791,13 @@ impl Kernel {
     ///
     /// Contract: one turn per call, so the ladder can stop the moment it is under target.
     /// The newest `keep_verbatim_turns` **completed** turns stay verbatim, and the turn in
-    /// flight is never touched — `verbatim` is floored at 1 so that no setting can squeeze
-    /// the turn being answered, which is what made the old pass spin. A turn whose summary
+    /// flight is never touched. A floor of zero is legal when a round is in flight, because
+    /// that round is itself the protection: the design's minimum request is the pinned layer
+    /// plus the turn being answered, and a ladder that could not go below one completed turn
+    /// would stop above its target whenever the newest turns were large — which is exactly
+    /// what pinned a real session at four fifths of its ceiling for the rest of its life.
+    /// A session with no round in flight keeps at least one turn verbatim, so reopening a log
+    /// never shows its last exchange as a stub. A turn whose summary
     /// is missing becomes an explicit placeholder naming its interval; it never becomes a
     /// truncated title, because a line that looks like a summary and is not one is worse
     /// than a line that says so. Returns `1` when a turn was lifted and `0` when nothing
@@ -776,25 +809,39 @@ impl Kernel {
             .iter()
             .take_while(|m| matches!(m, ChatMessage::System { .. }))
             .count();
+        // A correction is the harness talking, not the person: it rides in a `User` slot
+        // only so `messages` and `entry_of` stay aligned, and it owns no event. Cutting a
+        // round there gives the stub a title taken from the correction and an address that
+        // begins after the person's question, so the range reads back a tool call.
         let rounds: Vec<usize> = (start..self.messages.len())
             .filter(|index| matches!(self.messages[*index], ChatMessage::User { .. }))
+            .filter(|index| self.entry_of[*index].is_some())
             .collect();
         // The newest completed turns stay verbatim; the turn in flight is never touched,
         // because it has no summary yet and lifting it would be the pass retrying
         // something it cannot do. A round is completed once an assistant reply follows
         // it, so the last round is the open one only when nothing was answered after it.
-        let verbatim = keep_verbatim_turns.max(1);
-        let completed = match rounds.last() {
-            Some(&last)
-                if !self.messages[last + 1..]
-                    .iter()
-                    .any(|m| matches!(m, ChatMessage::Assistant { .. })) =>
-            {
-                rounds.len() - 1
-            }
-            _ => rounds.len(),
+        let in_flight = match rounds.last() {
+            Some(&last) => !self.messages[last + 1..]
+                .iter()
+                .any(|m| matches!(m, ChatMessage::Assistant { .. })),
+            None => false,
         };
-        if completed <= verbatim {
+        let completed = if in_flight {
+            rounds.len().saturating_sub(1)
+        } else {
+            rounds.len()
+        };
+        // The floor protects the turn in flight when there is one, and the last answered
+        // turn when there is not — a session reopened from the log must still show its
+        // last exchange in full. Zero is therefore legal only with a round in flight,
+        // which is the design's minimum: the pinned layer plus the turn being answered.
+        let verbatim = if in_flight {
+            keep_verbatim_turns
+        } else {
+            keep_verbatim_turns.max(1)
+        };
+        if completed <= verbatim || rounds.len() < 2 {
             return 0;
         }
         let oldest = rounds[0];
@@ -842,7 +889,8 @@ impl Kernel {
     ///
     /// Contract: the summary must sit inside the interval — a row that merely overlaps
     /// another turn's events would mislabel what is being replaced, and a mislabelled lift
-    /// is worse than a placeholder.
+    /// is worse than a placeholder. A `degraded` row does not qualify: its line is a title,
+    /// while the mechanical stub keeps the turn's own opening words and the commands it ran.
     fn ridge_line(&self, from: u64, to: u64) -> Option<String> {
         let engine = self.context_engine.as_ref()?;
         engine

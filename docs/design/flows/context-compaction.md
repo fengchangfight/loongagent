@@ -80,7 +80,14 @@ context-ledger §4). Clearing is free and deterministic, so it always goes first
 line that turn wrote when it ended** (`[s118] 2026-12-01 修 config 层叠 — …;
 recall s118`). The line already exists in the sidecar, so lifting generates
 nothing: it moves a pointer one level up. `keep_verbatim_turns` (default 3) says
-how many completed turns stay verbatim. A turn still in flight is never lifted —
+how many completed turns stay verbatim *at first* — it is where the lift starts,
+not a wall. When the ladder would otherwise stop above the target with turns
+still liftable, the pass lowers that window one turn at a time, down to zero
+completed turns: the pinned layer plus the turn being answered, which is the
+design's minimum request. Each step lifts one turn, so the pass gives back only
+what the target needs, and every lifted turn keeps its address. Stopping at the
+configured window instead is what left a real session at four fifths of its
+ceiling for the rest of its life. A turn still in flight is never lifted —
 it has no summary yet, and squeezing it is what produced the 80-compaction thrash
 the design started from. A stub that was left while its turn had
 no summary yet (a skeleton summary, or a resumed session summing up its past) is
@@ -185,7 +192,10 @@ flowchart TD
     L -- yes --> R1{"a completed turn outside keep_verbatim_turns?"}
     R1 -- yes --> LIFT["R1 lift_oldest_turn: swap it for the line it already wrote"]
     LIFT --> L
-    R1 -- no --> R2{"two adjacent segments?"}
+    R1 -- no --> DF{"is the verbatim window above zero completed turns?"}
+    DF -- yes --> LOWER["lower it by one turn: R1 may go down to<br/>the pinned layer plus the turn being answered"]
+    LOWER --> L
+    DF -- no --> R2{"two adjacent segments?"}
     R2 -- yes --> MERGE["R2 merge_oldest_pair: one pair, no model"]
     MERGE --> L
     R2 -- no --> R3{"a segment with heat == 0,<br/>and the stubs cover the overshoot?"}

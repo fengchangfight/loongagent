@@ -476,11 +476,12 @@ pub(crate) fn full_screen(args: Args) -> Result<(), String> {
         } else {
             None
         };
+    let path = args.session_path();
     let closed = loong_tui_app::run(
         client,
         attached.session_id,
         attached.schema_version,
-        history_path(&args.cwd),
+        history_path(&path),
         save_order,
         notes,
         intro,

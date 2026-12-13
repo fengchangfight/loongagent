@@ -633,7 +633,7 @@ impl Args {
     /// Purpose: The session file this run will use.
     /// Contract: `main.rs` accessor; every command module reads it through `Args`.
     /// The session file: explicit if asked, otherwise the per-project default.
-    fn session_path(&self) -> PathBuf {
+    pub(crate) fn session_path(&self) -> PathBuf {
         self.session
             .clone()
             .unwrap_or_else(|| default_session_path(&self.cwd))

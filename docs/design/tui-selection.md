@@ -26,8 +26,11 @@ reaches the screen.
 - The page's last column is the exception: while the scroll bar is drawn there it is a
   control, not text. A left press on it takes the thumb and drags the page, and starts no
   selection; the rest of the row is still selectable, so the one column costs no wrap width.
-- The wheel still scrolls, and scrolling clears the selection. While a drag is in progress
-  the wheel is ignored so the rows the drag is anchored to do not move.
+- The wheel still scrolls during a drag and does not clear the selection. The pointer's
+  next drag event, or its release, selects against the page now on screen; the original
+  anchor stays on its transcript row. This lets a selection continue across screens even
+  when the pointer does not move between the last wheel notch and the release. Scrolling
+  does not enter prompt history or change the prompt's separate selection.
 - Output that arrives after a selection is complete does not change the selected text: the
   selection is anchored to transcript rows, not to screen cells.
 
@@ -48,9 +51,11 @@ on the status bar count the same fragments.
 
 On release the selected text — rows joined with `\n`, with no padding — takes the same road
 as `/copy`, and every road at once: the window system's clipboard when there is a display,
-OSC 52 for a terminal that honours it, and a session-named file that always works. The first
-is what makes copy work on GNOME Terminal, which silently discards OSC 52; the second is what
-reaches a remote session; the file is the honest fallback. The highlight stays after the
+OSC 52 for a terminal that honours it, and a session-named file that always works. The page
+selection reads the full body at the page's width, so rows that have scrolled out of view
+are copied too; the prompt keeps using its own input rows. The first clipboard road is what
+makes copy work on GNOME Terminal, which silently discards OSC 52; the second is what reaches
+a remote session; the file is the honest fallback. The highlight stays after the
 release as the feedback that something was copied; a right-click copies the same text again
 and drops it, the "done" a terminal gives. Nothing is added to the transcript, because a row
 saying "copied" is one more line to scroll past. An empty selection copies nothing.
@@ -62,6 +67,6 @@ prompt, which wraps its own text.
 
 ## 4. What it does not do
 
-No double-click word or line selection, no keyboard-extended selection, and no
-scroll-while-dragging. The terminal's own selection remains available through `/mouse` or
-Shift-drag.
+No double-click word or line selection, no keyboard-extended selection, and no automatic
+wheel while the pointer is held outside the window. The terminal's own selection remains
+available through `/mouse` or Shift-drag.

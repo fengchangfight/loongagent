@@ -793,7 +793,7 @@ struct Selection {
     anchor: (usize, u16),
     /// The row and display column under the pointer now.
     head: (usize, u16),
-    /// True between the press and the release, so a wheel event knows not to move the page.
+    /// True between the press and the release, including while the wheel scrolls the page.
     dragging: bool,
     /// Which region the drag began on. A drag never crosses from the conversation into
     /// the prompt or back: the two hold different text (the record vs. the draft), and
@@ -832,15 +832,13 @@ struct PageMap {
     /// The body index of the first body row, so a scrolled page still maps to the right row.
     /// A body index counts drawn rows, which is what `App::body_rows` makes of the record.
     body_base: usize,
-    /// The plain text of every body row on screen, top to bottom.
+    /// The plain text of every body row on screen, top to bottom. Transcript selection
+    /// copies through the full `body_rows` at this page's width, not only these visible rows.
     body: Vec<String>,
     /// Which body rows carry the prompt band, so `paint_selection` can keep the band under
     /// the selection's reverse video. Same coordinates as `body`: the band is about where
     /// a row sits, and scrolling the row away scrolls the band away.
     band: Vec<bool>,
-    /// Which body rows are the page's own wrapping of the row above, not a new line in the
-    /// record. A copy joins those without a newline, because the reader never typed one.
-    soft: Vec<bool>,
     /// The prompt's own map, or `None` before the first frame. Empty `rows` (an empty
     /// draft) mean there is nothing to select.
     input: Option<InputMap>,
@@ -3733,18 +3731,11 @@ impl App {
     /// Down: `App::scroll_fold`, `App::cell_at`, `App::clamp_cell` and `App::selection_text`.
     /// Verify: `cargo test -p loong-tui-app`.
     /// The wheel scrolls, and a left-drag selects the conversation and copies it when the
-    /// button comes up. A wheel notch during a drag is ignored: the rows the drag is
-    /// anchored to must not move under it.
+    /// button comes up. The wheel keeps a drag alive so the person can continue it on
+    /// another page. The next drag, or the release itself, supplies its endpoint in the
+    /// current page's coordinates.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Action {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
-        if self.select.as_ref().is_some_and(|select| select.dragging)
-            && matches!(
-                event.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            )
-        {
-            return Action::None;
-        }
         if let Some(action) = self.handle_bar_mouse(event) {
             return action;
         }
@@ -3758,11 +3749,9 @@ impl App {
                 self.scroll_fold(-3);
             }
             MouseEventKind::ScrollUp => {
-                self.select = None;
                 self.scroll = (self.scroll + 3).min(self.lines.len());
             }
             MouseEventKind::ScrollDown => {
-                self.select = None;
                 self.scroll = self.scroll.saturating_sub(3);
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -3798,6 +3787,15 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                // The wheel may have moved the page under a stationary pointer. Resolve
+                // the end against the latest frame, not the page where the drag began.
+                if self.select.as_ref().is_some_and(|select| select.dragging) {
+                    if let Some((at, column)) = self.clamp_cell(event.column, event.row) {
+                        if let Some(select) = self.select.as_mut() {
+                            select.head = (at, column);
+                        }
+                    }
+                }
                 let Some(select) = self.select.as_mut() else {
                     return Action::None;
                 };
@@ -3961,12 +3959,13 @@ impl App {
         Some((at as usize, column))
     }
 
-    /// Purpose: The selected text in reading order, a newline only where the record has one, clipped to the page's width.
-    /// Serves: `handle_mouse`'s Up arm.
-    /// Design: `docs/design/tui-selection.md` §3.
+    /// Purpose: The selected text in reading order, including transcript rows outside the current viewport.
+    /// Serves: `handle_mouse` release and right-click copy.
+    /// Design: `docs/design/tui-selection.md` §3 — the transcript is indexed by its absolute
+    /// body rows, so a selection remains valid after the wheel replaces the visible page.
     /// Up: `App::handle_mouse`.
-    /// Down: `slice_cells` and `PageMap::soft`.
-    /// Verify: `cargo test -p loong-tui-app`.
+    /// Down: `body_rows`, `slice_cells`, and the current `PageMap`.
+    /// Verify: `cargo test -p loong-tui-app a_drag_can_scroll_and_copy_text_outside_the_viewport`.
     fn selection_text(&self) -> String {
         let (Some(select), Some(page)) = (self.select.as_ref(), self.page.as_ref()) else {
             return String::new();
@@ -3976,6 +3975,8 @@ impl App {
         } else {
             (select.head, select.anchor)
         };
+        let transcript =
+            (select.area == SelectionArea::Page).then(|| self.body_rows(page.area.width));
         // A wrap is a soft break — the reader never typed a newline there — so those rows
         // join without one. That is true of the prompt, which wraps its own text, and of
         // the conversation's rows the page wrapped; a row that begins a record line keeps
@@ -3999,16 +4000,17 @@ impl App {
                     )
                 }
                 SelectionArea::Page => {
-                    let Some(index) = at.checked_sub(page.body_base) else {
+                    let Some(text) = transcript.as_ref().and_then(|rows| rows.get(at)) else {
                         continue;
                     };
-                    let Some(text) = page.body.get(index) else {
-                        continue;
-                    };
-                    let soft = page.soft.get(index).copied().unwrap_or(false);
                     (
-                        slice_cells(text, from as usize, to as usize, page.area.width as usize),
-                        soft,
+                        slice_cells(
+                            &line_text(&text.line),
+                            from as usize,
+                            to as usize,
+                            page.area.width as usize,
+                        ),
+                        text.soft,
                     )
                 }
             };
@@ -4641,7 +4643,6 @@ impl App {
             body_base: body_from - body_start,
             body: visible.iter().map(|row| line_text(&row.line)).collect(),
             band: visible.iter().map(|row| row.band).collect(),
-            soft: visible.iter().map(|row| row.soft).collect(),
             input: None,
             bar,
         });

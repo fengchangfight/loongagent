@@ -2474,7 +2474,158 @@ fn the_input_box_stops_growing_and_keeps_the_caret_on_screen() {
     );
 }
 
-/// Purpose: A wheel notch scrolls three lines, stops at the bottom, clears a selection and never walks the prompt history.
+/// Purpose: A drag may wheel to another page and copy transcript rows that are no longer visible.
+#[test]
+fn a_drag_can_scroll_and_copy_text_outside_the_viewport() {
+    let mut app = App::new("s", "v");
+    app.push_lines((1..=40).map(|i| format!("line {i}")));
+    let mut terminal = Terminal::new(TestBackend::new(30, 18)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let bottom = {
+        let page = app.page.as_ref().expect("the frame maps the page");
+        page.area.y + page.body_top + page.body.len() as u16 - 1
+    };
+    let last_text = app
+        .page
+        .as_ref()
+        .unwrap()
+        .body
+        .last()
+        .expect("the page has transcript rows")
+        .clone();
+
+    app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, bottom));
+    let anchor = app
+        .select
+        .as_ref()
+        .expect("the mouse-down starts a selection")
+        .anchor;
+    app.handle_mouse(mouse_at(
+        MouseEventKind::Drag(MouseButton::Left),
+        last_text.len() as u16,
+        bottom,
+    ));
+    let copied = app.handle_mouse(mouse_at(
+        MouseEventKind::Up(MouseButton::Left),
+        last_text.len() as u16,
+        bottom,
+    ));
+    let Action::CopyText(expected) = copied else {
+        panic!("releasing the mouse copies the selection, got {copied:?}");
+    };
+    assert_eq!(
+        expected, last_text,
+        "the initial drag selects its whole line"
+    );
+
+    app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, bottom));
+    app.handle_mouse(mouse_at(
+        MouseEventKind::Drag(MouseButton::Left),
+        last_text.len() as u16,
+        bottom,
+    ));
+    for _ in 0..10 {
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, 6, bottom));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+    let select = app
+        .select
+        .as_ref()
+        .expect("wheel scrolling keeps the selection");
+    assert!(select.dragging, "the wheel does not finish the drag");
+    assert_eq!(select.anchor, anchor, "scrolling keeps the original anchor");
+    assert!(app.scroll > 0, "the transcript actually moved");
+    let top = {
+        let page = app.page.as_ref().expect("the new frame maps the page");
+        page.area.y + page.body_top
+    };
+    app.handle_mouse(mouse_at(MouseEventKind::Drag(MouseButton::Left), 0, top));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .any(|cell| cell.style().add_modifier.contains(Modifier::REVERSED)),
+        "the visible part of the selection stays highlighted after scrolling and dragging"
+    );
+    let Action::CopyText(text) =
+        app.handle_mouse(mouse_at(MouseEventKind::Up(MouseButton::Left), 0, top))
+    else {
+        panic!("releasing the mouse copies the cross-page selection");
+    };
+    let expected = (1..=39).map(|i| format!("line {i}\n")).collect::<String>();
+    assert_eq!(
+        text, expected,
+        "the copy spans both screens without a partial last line"
+    );
+    assert!(
+        text.contains("line 39"),
+        "the original bottom row is included"
+    );
+    assert!(
+        text.contains("line 10"),
+        "a row scrolled out of view is included"
+    );
+    assert!(app.select.is_some(), "a completed copy keeps its highlight");
+
+    app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, top));
+    app.handle_mouse(mouse_at(MouseEventKind::Drag(MouseButton::Left), 5, top));
+    for _ in 0..10 {
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollDown, 6, bottom));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+    assert_eq!(app.scroll, 0, "the downward wheel reaches the bottom");
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::Up(MouseButton::Left), 6, bottom)),
+        Action::CopyText(format!("{expected}line 4")),
+        "scrolling down copies the rows that passed under the pointer"
+    );
+}
+
+/// Purpose: A prompt selection survives transcript wheel scrolling without crossing into the conversation.
+#[test]
+fn the_wheel_does_not_turn_a_prompt_selection_into_a_transcript_selection() {
+    let mut app = App::new("s", "v");
+    app.logo = false;
+    app.push_lines((1..=40).map(|i| format!("line {i}")));
+    type_text(&mut app, "prompt draft");
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let input = app
+        .page
+        .as_ref()
+        .unwrap()
+        .input
+        .clone()
+        .expect("the prompt has a map");
+    let start = (input.text_x, input.top);
+    app.handle_mouse(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        start.0,
+        start.1,
+    ));
+    app.handle_mouse(mouse_at(
+        MouseEventKind::Drag(MouseButton::Left),
+        start.0 + 5,
+        start.1,
+    ));
+    let before = app.select.clone();
+    app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, 10, 2));
+    assert!(app.scroll > 0, "the transcript still scrolls");
+    assert_eq!(
+        app.select, before,
+        "the prompt selection keeps its own rows"
+    );
+    assert_eq!(
+        app.select.as_ref().map(|select| select.area),
+        Some(SelectionArea::Input),
+        "the wheel never crosses into the transcript"
+    );
+}
+
+/// Purpose: A wheel notch scrolls three lines, stops at the bottom, keeps a selection and never walks the prompt history.
 #[test]
 fn the_wheel_scrolls_the_conversation() {
     let mut app = App::new("s", "v");
@@ -2493,7 +2644,7 @@ fn the_wheel_scrolls_the_conversation() {
         Action::None
     );
     assert_eq!(app.scroll, 3, "a wheel notch moves three lines");
-    assert!(app.select.is_none(), "the wheel lets go of the selection");
+    assert!(app.select.is_some(), "the wheel keeps the selection");
     assert_eq!(app.input, "a draft", "the wheel leaves the prompt alone");
     assert!(
         !app.history.is_browsing(),

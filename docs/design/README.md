@@ -124,6 +124,7 @@ set, crate by crate, is [`../crate-map.md`](../crate-map.md), generated from
 | [control-plane.md](control-plane.md) | The control plane: local, managed and unbuilt gateway modes; the pack endpoint; the pinned key; what is not built. | `crates/control/src/`, `crates/pack/src/lib.rs`, `crates/config/src/lib.rs` |
 | [security-trust.md](security-trust.md) | The trust boundaries: what is trusted, who signs or owns it, what enforces it, and the honest gaps. | `crates/sandbox/`, `crates/manifest/`, `crates/pack/`, `crates/config/src/secret.rs`, `crates/hooks/src/config.rs` |
 | [Flows](flows/) | End-to-end sequences: [turn lifecycle](flows/turn-lifecycle.md), [tool approval](flows/tool-approval.md), [resume and fork](flows/resume-fork.md), [context compaction](flows/context-compaction.md), [pack install](flows/pack-install.md). Each names the exact functions and events and links up to the owning subsystem. | — |
+| [Accepting challenge](flows/challenge-acceptance.md) | The manual acceptance walk for `loongagent challenge`: start with a document, drive rounds, accept the stop, download, resume. | — |
 
 A row is added by the task that writes the document; a mechanism with no row has no page in this layer to own it yet.
 

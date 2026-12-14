@@ -142,7 +142,9 @@ fn designer_body() -> &'static str {
 /// Purpose: The declaration markdown for one agent.
 /// Contract: the exact frontmatter + body `loong_roster::validate::declaration` accepts.
 fn declaration_md(name: &str, description: &str, tools: &str, body: &str) -> String {
-    format!("---\nversion: 1\nname: {name}\ndescription: {description}\ntools: [{tools}]\n---\n{body}")
+    // `model: <name>` lets the model factory tell the two agents apart — both would
+    // otherwise ask for the same default model and get the same adapter.
+    format!("---\nversion: 1\nname: {name}\ndescription: {description}\nmodel: {name}\ntools: [{tools}]\n---\n{body}")
 }
 
 /// Purpose: Write the session's two roster declarations into `dir`.

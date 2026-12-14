@@ -36,6 +36,9 @@ pub struct SessionOptions {
     pub document: Option<std::path::PathBuf>,
     /// `--user`/`--password` credentials; `None` on 127.0.0.1.
     pub auth: Option<(String, String)>,
+    /// Builds the model each spawned agent uses, by name; the CLI supplies the
+    /// profile's factory so the child uses exactly the endpoint the profile names.
+    pub model_factory: Option<loong_kernel::turn::ModelFactory>,
 }
 
 /// Purpose: Defaults matching the design's entry-point section.
@@ -49,6 +52,7 @@ impl Default for SessionOptions {
             model: None,
             document: None,
             auth: None,
+            model_factory: None,
         }
     }
 }
@@ -57,12 +61,39 @@ impl Default for SessionOptions {
 /// Serves: `crates/cli/src/challenge.rs::run`.
 /// Design: `docs/design/challenge.md`.
 /// Up: `crates/cli/src/challenge.rs`.
-/// Down: `web::serve` (wired in Task 5).
+/// Down: `store::Store::open`, `web::serve`.
 /// Verify: `cargo test -p loong-challenge`.
-pub fn run(_opts: SessionOptions) -> Result<(), String> {
-    // Real serving is wired in Task 5/6; this stub proves the CLI path builds.
-    eprintln!("challenge: service not yet wired (Task 5)");
-    Ok(())
+pub fn run(opts: SessionOptions) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the cwd: {e}"))?;
+    let store = std::sync::Arc::new(store::Store::open(cwd.join(".loongagent-challenge"))?);
+
+    // A document argument creates (and starts) a session up front, so the page
+    // opens on round one already running.
+    if let Some(document) = opts.document.as_ref() {
+        let session = store.create(store::Source::File(document.clone()))?;
+        eprintln!(
+            "challenge: opened {} as session {}",
+            document.display(),
+            session.meta.id
+        );
+    }
+
+    let factory = opts
+        .model_factory
+        .ok_or_else(|| "challenge: no model factory was supplied".to_string())?;
+    let driver: web::DriverFactory = std::sync::Arc::new(move |session, level| {
+        driver::Driver::new(session.clone(), level, Some(factory.clone()))
+    });
+
+    let state = web::AppState {
+        store,
+        driver,
+        level: opts.level,
+        max_rounds: opts.max_rounds,
+        auth: opts.auth.map(std::sync::Arc::new),
+        channels: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    };
+    web::serve(state, &opts.host, opts.port)
 }
 
 pub mod driver;

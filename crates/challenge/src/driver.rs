@@ -422,7 +422,9 @@ impl Driver {
     /// Down: `Kernel::spawn_child`, `Kernel::collect_child`, `unified_diff`.
     /// Verify: `cargo test -p loong-challenge driver`.
     pub fn run_designer(&mut self, challenge_text: &str) -> Result<DesignerOutcome, String> {
-        let round = next_round(&self.session);
+        // The designer answers the challenge just persisted, so it carries that round's
+        // number — `next_round` would already point past it.
+        let round = next_round(&self.session).saturating_sub(1).max(1);
         let before = std::fs::read_to_string(self.session.dir.join("design.md"))
             .map_err(|e| format!("cannot read design.md: {e}"))?;
         let task = format!(

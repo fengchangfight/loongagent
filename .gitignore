@@ -82,6 +82,11 @@ AGENTS.local.md
 # dropped and rebuilt at any time (`loongagent kb --reindex`).
 .loongagent-kb/
 
+# The challenge service's per-session working copies, round artifacts, and kernel
+# logs, created at the root `loongagent challenge` is started in. The original
+# document is never written; everything here is derived and re-creatable.
+.loongagent-challenge/
+
 # Harness session-memory scratch: a timestamp and a uuid, never a project file.
 *.ses
 

@@ -163,11 +163,41 @@ fn resolve_document(path: &std::path::Path) -> Result<std::path::PathBuf, String
         .map_err(|e| format!("challenge: cannot resolve {}: {e}", path.display()))
 }
 
+/// Purpose: Build the model factory both agents use, from the profile.
+/// Serves: `run`.
+/// Design: `docs/design/challenge.md` §The round loop.
+/// Up: `run`.
+/// Down: `loong_config::resolve`, `crate::server::build_model_from_spec`.
+/// Verify: `cargo test -p loongagent --test challenge_cmd`.
+fn build_factory(model: Option<String>) -> Result<loong_kernel::turn::ModelFactory, String> {
+    let root = std::env::current_dir().map_err(|e| format!("cannot read the cwd: {e}"))?;
+    let layers = loong_config::local_layer_paths(&root, None);
+    let settings = loong_config::resolve(&layers, &root).map_err(|e| e.to_string())?;
+    let base = crate::config_dir();
+    let specs = settings.models.clone();
+    let default = settings.router.default.clone();
+    let selected = model.or(default);
+    Ok(std::sync::Arc::new(move |name: &str| {
+        // Both agents are declared `model: <their own name>` so the factory can tell
+        // them apart; whichever agent asks, it gets the one model the session runs on:
+        // the `--model`/`[router].default` selection, else the profile's first entry.
+        let _agent = name;
+        let lookup = selected.clone().or_else(|| specs.first().map(|s| s.name.clone()));
+        let spec = lookup.and_then(|n| specs.iter().find(|s| s.name == n));
+        match spec {
+            Some(spec) => crate::server::build_model_from_spec(spec, &base),
+            None => Err(format!(
+                "no model configured for challenge; run `loongagent setup` or pass --model"
+            )),
+        }
+    }))
+}
+
 /// Purpose: Run `loongagent challenge`: serve the debate surface on its own port.
 /// Serves: `main`'s `"challenge"` arm via `challenge_parse`.
 /// Design: `docs/design/challenge.md`.
 /// Up: `challenge_parse`.
-/// Down: `loong_challenge::run`.
+/// Down: `loong_challenge::run`, `build_factory`.
 /// Verify: `cargo test -p loongagent --test challenge_cmd`.
 pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     let Some(args) = challenge_parse(rest)? else {
@@ -197,5 +227,6 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
         (None, None) => None,
         (user, password) => Some((user.unwrap_or_default().to_string(), password.unwrap_or_default().to_string())),
     };
+    opts.model_factory = Some(build_factory(opts.model.clone())?);
     loong_challenge::run(opts)
 }

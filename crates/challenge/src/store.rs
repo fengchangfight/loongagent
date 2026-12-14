@@ -102,8 +102,12 @@ pub struct Store {
     root: PathBuf,
 }
 
-/// Purpose: The RFC 3339 timestamp `session.json` stores.
-/// Contract: second precision, UTC; no I/O beyond the clock.
+/// Purpose: The RFC 3339 timestamp `session.json` stores; second precision, UTC.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn now_rfc3339() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -151,8 +155,12 @@ fn rand_u32() -> u32 {
     nanos ^ (std::process::id() << 16)
 }
 
-/// Purpose: The session title from the document or its source.
-/// Contract: the first `# ` heading's text, else the filename stem, else "untitled".
+/// Purpose: The session title: the first `# ` heading's text, else the filename stem, else "untitled".
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn title_of(markdown: &str, source: Option<&Path>) -> String {
     for line in markdown.lines() {
         let t = line.trim();
@@ -207,14 +215,9 @@ impl Store {
     pub fn create(&self, source: Source) -> Result<Session, String> {
         let (markdown, source_path, src_for_title) = match &source {
             Source::File(path) => {
-                let text = std::fs::read_to_string(path).map_err(|e| {
-                    format!("cannot read document {}: {e}", path.display())
-                })?;
-                (
-                    text,
-                    Some(path.display().to_string()),
-                    Some(path.as_path()),
-                )
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read document {}: {e}", path.display()))?;
+                (text, Some(path.display().to_string()), Some(path.as_path()))
             }
             Source::Paste(text) => (text.clone(), None, None),
         };
@@ -324,6 +327,8 @@ impl Store {
 mod tests {
     use super::*;
 
+    /// Purpose: A store over a fresh temp dir.
+    /// Contract: returns the TempDir guard with the opened Store.
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path().join(".loongagent-challenge")).unwrap();

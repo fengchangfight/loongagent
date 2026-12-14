@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, tokio, axum 0.8, serde_json, `similar` (diffs), the existing `loong-kernel` `spawn_child`/`collect_child` and `loong-roster` declaration format. No new external services; no Milvus.
 
-**Spec:** [docs/design/challenge.md](../design/challenge.md)
+**Spec:** [docs/design/challenge.md](../../design/challenge.md)
 
 ## Global Constraints
 

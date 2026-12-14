@@ -60,6 +60,10 @@ ALLOWED = {
     # of notes; it reads provider config and speaks to models, but knows nothing of
     # the kernel or the session protocol (docs/superpowers/specs/2026-11-28-knowledge-base-design.md)
     "loong-kb": {"loong-config", "loong-providers"},
+    # the debate-driven document-enhancement surface (docs/design/challenge.md):
+    # like kb it serves one page on its own port, but it drives the kernel's
+    # spawn/collect loop, so it reaches the kernel and the roster as well.
+    "loong-challenge": {"loong-config", "loong-providers", "loong-roster", "loong-kernel", "loong-schema"},
     # the study surface mounted inside the web portal (docs/design/reverse.md §4):
     # it depends on the portal it is mounted in, never on the kernel directly.
     "loong-reverse-ui": {"loong-web"},
@@ -80,7 +84,7 @@ ALLOWED = {
     # the one binary that ties faces together
     "loongagent": {
         "loong-schema", "loong-protocol", "loong-eventlog", "loong-http", "loong-proc", "loong-manifest", "loong-providers",
-        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-kb", "loong-reverse-ui", "loong-control", "loong-pack", "loong-roster",
+        "loong-sandbox", "loong-tools", "loong-hooks", "loong-mcp", "loong-skills", "loong-plugin", "loong-config", "loong-index", "loong-context", "loong-kernel", "loong-server", "loong-tui", "loong-tui-app", "loong-web", "loong-kb", "loong-challenge", "loong-reverse-ui", "loong-control", "loong-pack", "loong-roster",
     },
 }
 

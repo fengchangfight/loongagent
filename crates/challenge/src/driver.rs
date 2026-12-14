@@ -55,14 +55,12 @@ pub struct DesignerOutcome {
 /// Down: nothing.
 /// Verify: `cargo test -p loong-challenge driver`.
 pub fn parse_challenger(summary: &str, open_items: Vec<String>) -> ChallengerOutcome {
-    let score = summary
-        .lines()
-        .find_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix("completeness:")?;
-            let num = rest.trim().strip_suffix("/10").unwrap_or(rest.trim());
-            num.trim().parse::<u8>().ok()
-        });
+    let score = summary.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("completeness:")?;
+        let num = rest.trim().strip_suffix("/10").unwrap_or(rest.trim());
+        num.trim().parse::<u8>().ok()
+    });
     let signed_off = summary.contains("READY TO CLOSE");
     ChallengerOutcome {
         summary: summary.to_string(),
@@ -96,8 +94,12 @@ pub fn unified_diff(old: &str, new: &str) -> String {
     out
 }
 
-/// Purpose: The LCS lengths table over two line slices.
-/// Contract: table[i][j] = LCS length of old[i..], new[j..].
+/// Purpose: The LCS lengths table over two line slices; table[i][j] = LCS length of old[i..], new[j..].
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn lcs_table(old: &[&str], new: &[&str]) -> Vec<Vec<usize>> {
     let mut t = vec![vec![0; new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
@@ -112,8 +114,12 @@ fn lcs_table(old: &[&str], new: &[&str]) -> Vec<Vec<usize>> {
     t
 }
 
-/// Purpose: Walk the LCS table emitting one `@@` hunk per changed run.
-/// Contract: context lines are prefixed ' ', removals '-', additions '+'.
+/// Purpose: Walk the LCS table emitting one `@@` hunk per changed run; context ' ', removals '-', additions '+'.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn collect_hunks(
     t: &[Vec<usize>],
     old: &[&str],
@@ -150,7 +156,11 @@ fn collect_hunks(
                     break;
                 }
             }
-            let mut hunk = format!("@@ -{} +{} @@\n", i - removed.len() + 1, j - added.len() + 1);
+            let mut hunk = format!(
+                "@@ -{} +{} @@\n",
+                i - removed.len() + 1,
+                j - added.len() + 1
+            );
             for line in &removed {
                 hunk.push_str(&format!("-{line}\n"));
             }
@@ -226,7 +236,9 @@ mod tests {
     fn appended_line_is_an_addition() {
         let diff = unified_diff("one\n", "one\ntwo\n");
         assert!(diff.contains("+two"), "{diff}");
-        let removal = diff.lines().any(|l| l.starts_with('-') && !l.starts_with("---"));
+        let removal = diff
+            .lines()
+            .any(|l| l.starts_with('-') && !l.starts_with("---"));
         assert!(!removal, "no removal line expected: {diff}");
     }
 }
@@ -266,20 +278,21 @@ fn parent_config(session: &Session, roster: loong_roster::Roster) -> loong_kerne
 /// Up: `Driver::new`.
 /// Down: `crate::roster::write_roster`, `loong_roster::source`.
 /// Verify: `cargo test -p loong-challenge driver`.
-fn load_roster(session: &Session, level: crate::roster::Level) -> Result<loong_roster::Roster, String> {
+fn load_roster(
+    session: &Session,
+    level: crate::roster::Level,
+) -> Result<loong_roster::Roster, String> {
     let roster_dir = session.dir.join("roster");
     crate::roster::write_roster(&roster_dir, level, &session.dir.display().to_string())?;
-    let declarations = loong_roster::source::load_dir(
-        &roster_dir,
-        loong_roster::Source::Path(roster_dir.clone()),
-    )
-    .map_err(|errors| {
-        errors
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
+    let declarations =
+        loong_roster::source::load_dir(&roster_dir, loong_roster::Source::Path(roster_dir.clone()))
+            .map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
     let sources = vec![loong_roster::Source::Path(roster_dir)];
     loong_roster::source::materialize(declarations, sources).map_err(|errors| {
         errors
@@ -290,8 +303,12 @@ fn load_roster(session: &Session, level: crate::roster::Level) -> Result<loong_r
     })
 }
 
-/// Purpose: The next round number, from the challenge rounds already persisted.
-/// Contract: count of `rounds/*-challenge.json` plus one.
+/// Purpose: The next round number: the count of `rounds/*-challenge.json` plus one.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn next_round(session: &Session) -> u32 {
     let rounds = session.dir.join("rounds");
     let count = std::fs::read_dir(&rounds)
@@ -347,8 +364,8 @@ impl Driver {
         let config = parent_config(&session, roster);
         let log = session.dir.join("kernel/parent.jsonl");
         std::fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
-        let factory = factory_override
-            .ok_or_else(|| "no model factory wired yet (Task 5)".to_string())?;
+        let factory =
+            factory_override.ok_or_else(|| "no model factory wired yet (Task 5)".to_string())?;
         // The parent itself never talks to a model — it only spawns and collects —
         // but `create_with_models` wants a model set; the factory supplies it.
         let parent_model = factory("default")?;
@@ -442,7 +459,8 @@ impl Driver {
             .map_err(|e| format!("cannot read design.md: {e}"))?;
         let diff = unified_diff(&before, &after);
         let path = self.session.dir.join(format!("rounds/{round}-design.diff"));
-        std::fs::write(&path, &diff).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        std::fs::write(&path, &diff)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         log_event(
             &self.session,
             &serde_json::json!({

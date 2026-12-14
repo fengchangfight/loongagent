@@ -122,7 +122,9 @@ pub(crate) fn challenge_parse(rest: &[String]) -> Result<Option<ChallengeArgs>, 
                 args.password = Some(rest.get(i).ok_or("--password needs a value")?.clone());
             }
             flag if flag.starts_with('-') => {
-                return Err(format!("challenge: unknown flag {flag:?}\n{CHALLENGE_USAGE}"));
+                return Err(format!(
+                    "challenge: unknown flag {flag:?}\n{CHALLENGE_USAGE}"
+                ));
             }
             path => {
                 if args.document.is_some() {
@@ -182,7 +184,9 @@ fn build_factory(model: Option<String>) -> Result<loong_kernel::turn::ModelFacto
         // them apart; whichever agent asks, it gets the one model the session runs on:
         // the `--model`/`[router].default` selection, else the profile's first entry.
         let _agent = name;
-        let lookup = selected.clone().or_else(|| specs.first().map(|s| s.name.clone()));
+        let lookup = selected
+            .clone()
+            .or_else(|| specs.first().map(|s| s.name.clone()));
         let spec = lookup.and_then(|n| specs.iter().find(|s| s.name == n));
         match spec {
             Some(spec) => crate::server::build_model_from_spec(spec, &base),
@@ -225,7 +229,10 @@ pub(crate) fn run(rest: &[String]) -> Result<(), String> {
         .or_else(|| std::env::var("LOONG_CHALLENGE_PASSWORD").ok());
     opts.auth = match (args.user.as_deref(), password.as_deref()) {
         (None, None) => None,
-        (user, password) => Some((user.unwrap_or_default().to_string(), password.unwrap_or_default().to_string())),
+        (user, password) => Some((
+            user.unwrap_or_default().to_string(),
+            password.unwrap_or_default().to_string(),
+        )),
     };
     opts.model_factory = Some(build_factory(opts.model.clone())?);
     loong_challenge::run(opts)

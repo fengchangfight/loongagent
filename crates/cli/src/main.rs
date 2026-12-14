@@ -39,6 +39,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod browser;
+mod challenge;
 mod config_cmd;
 mod context;
 mod control;
@@ -46,7 +47,6 @@ mod headless;
 mod hooks;
 mod instructions;
 mod kb;
-mod challenge;
 mod local;
 mod mcp;
 mod plugin;
@@ -638,7 +638,11 @@ impl Args {
     }
 
     /// Purpose: The session file this run will use.
-    /// Contract: `main.rs` accessor; every command module reads it through `Args`.
+    /// Serves: every command module, which reads it through `Args`.
+    /// Design: `docs/design/surfaces.md`.
+    /// Up: the command modules.
+    /// Down: `default_session_path`.
+    /// Verify: `cargo test -p loongagent`.
     /// The session file: explicit if asked, otherwise the per-project default.
     pub(crate) fn session_path(&self) -> PathBuf {
         self.session

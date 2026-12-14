@@ -20,8 +20,7 @@ mod tests {
     fn write_roster_emits_parseable_pair() {
         let dir = tempfile::tempdir().unwrap();
         write_roster(dir.path(), Level::Strong, "/workspace").unwrap();
-        let challenger =
-            std::fs::read_to_string(dir.path().join("challenger.md")).unwrap();
+        let challenger = std::fs::read_to_string(dir.path().join("challenger.md")).unwrap();
         let designer = std::fs::read_to_string(dir.path().join("designer.md")).unwrap();
 
         let c = loong_roster::validate::declaration(&challenger, "challenger.md")
@@ -90,6 +89,11 @@ pub enum Level {
 /// Purpose: The lowercase token the CLI and prompts use.
 impl Level {
     /// Purpose: Parse a `--level` value; errors on anything but the three levels.
+    /// Serves: `crates/cli/src/challenge.rs` and `web`'s level override.
+    /// Design: `docs/design/challenge.md` §Entry points.
+    /// Up: the CLI and web create route.
+    /// Down: nothing.
+    /// Verify: `cargo test -p loong-challenge roster`.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "weak" => Ok(Self::Weak),
@@ -100,6 +104,11 @@ impl Level {
     }
 
     /// Purpose: The token written into the roster and session metadata.
+    /// Serves: `web`'s level override and `Store::create`'s default.
+    /// Design: `docs/design/challenge.md` §Entry points.
+    /// Up: `Store`, `web`.
+    /// Down: nothing.
+    /// Verify: `cargo test -p loong-challenge roster`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Weak => "weak",
@@ -109,8 +118,12 @@ impl Level {
     }
 }
 
-/// Purpose: The challenger's tone for a level.
-/// Contract: the sentence embedded in the challenger system prompt.
+/// Purpose: The challenger's tone for a level; the sentence embedded in its system prompt.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn tone(level: Level) -> &'static str {
     match level {
         Level::Weak => {

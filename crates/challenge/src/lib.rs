@@ -42,7 +42,14 @@ pub struct SessionOptions {
 }
 
 /// Purpose: Defaults matching the design's entry-point section.
+/// Serves: `crates/cli/src/challenge.rs`, which starts from these.
+/// Design: `docs/design/challenge.md` §Entry points.
+/// Up: `crates/cli/src/challenge.rs`.
+/// Down: nothing.
+/// Verify: `cargo test -p loong-challenge`.
 impl Default for SessionOptions {
+    /// Purpose: The defaults matching the design's entry-point section.
+    /// Contract: port 3311, host 127.0.0.1, 20 rounds, medium level.
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),

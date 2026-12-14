@@ -14,6 +14,7 @@ listed is a violation. The middle column is each crate's own `//!` header.
 
 | Crate | What it is | Allowed dependencies |
 |---|---|---|
+| `loong-challenge` | The debate-driven design-document enhancement service: `loongagent challenge`. | `loong-config`, `loong-kernel`, `loong-providers`, `loong-roster`, `loong-schema` |
 | `loong-config` | Configuration and profile layering: one stack, four merge kinds, and a secret path that is a reference (ADR-0008). | `loong-schema` |
 | `loong-context` | Layered, reversible context memory: a disposable derived store over the event log. | `loong-eventlog`, `loong-http`, `loong-schema` |
 | `loong-control` | The control-plane client and server: fetch and verify a profile pack, cache it, and serve it. | `loong-config`, `loong-http`, `loong-pack` |
@@ -50,4 +51,4 @@ listed is a violation. The middle column is each crate's own `//!` header.
 | `loong-tui` | The terminal client: render the server's event stream and send intents, holding no agent logic. | `loong-protocol`, `loong-schema` |
 | `loong-tui-app` | The full-screen terminal surface: the state machine, layout and palette behind ratatui's screen. | `loong-schema`, `loong-tui` |
 | `loong-web` | Serve the embedded browser page and bridge WebSocket lines to the same JSON-RPC server. | `loong-config`, `loong-schema` |
-| `loongagent` | The `loongagent` binary: parse the command line, resolve the one session and the one configuration, and dispatch. | `loong-config`, `loong-context`, `loong-control`, `loong-eventlog`, `loong-hooks`, `loong-http`, `loong-index`, `loong-kb`, `loong-kernel`, `loong-manifest`, `loong-mcp`, `loong-pack`, `loong-plugin`, `loong-proc`, `loong-protocol`, `loong-providers`, `loong-reverse-ui`, `loong-roster`, `loong-sandbox`, `loong-schema`, `loong-server`, `loong-skills`, `loong-tools`, `loong-tui`, `loong-tui-app`, `loong-web` |
+| `loongagent` | The `loongagent` binary: parse the command line, resolve the one session and the one configuration, and dispatch. | `loong-challenge`, `loong-config`, `loong-context`, `loong-control`, `loong-eventlog`, `loong-hooks`, `loong-http`, `loong-index`, `loong-kb`, `loong-kernel`, `loong-manifest`, `loong-mcp`, `loong-pack`, `loong-plugin`, `loong-proc`, `loong-protocol`, `loong-providers`, `loong-reverse-ui`, `loong-roster`, `loong-sandbox`, `loong-schema`, `loong-server`, `loong-skills`, `loong-tools`, `loong-tui`, `loong-tui-app`, `loong-web` |

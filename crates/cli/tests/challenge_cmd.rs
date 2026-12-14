@@ -75,5 +75,8 @@ fn non_markdown_document_errors() {
         .expect("the binary must run");
     assert!(!output.status.success(), "non-markdown document must fail");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("markdown"), "error must say markdown: {stderr}");
+    assert!(
+        stderr.contains("markdown"),
+        "error must say markdown: {stderr}"
+    );
 }

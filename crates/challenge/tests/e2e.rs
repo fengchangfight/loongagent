@@ -71,13 +71,16 @@ fn scripted_factory() -> loong_kernel::turn::ModelFactory {
 
 /// Purpose: A store and a driver factory over it.
 /// Contract: the factory builds a `Driver` whose children are scripted.
-fn fixture() -> (tempfile::TempDir, Arc<Store>, loong_challenge::web::DriverFactory) {
+fn fixture() -> (
+    tempfile::TempDir,
+    Arc<Store>,
+    loong_challenge::web::DriverFactory,
+) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path().join(".loongagent-challenge")).unwrap());
     let factory = scripted_factory();
-    let driver: loong_challenge::web::DriverFactory = Arc::new(move |session, level| {
-        Driver::new(session.clone(), level, Some(factory.clone()))
-    });
+    let driver: loong_challenge::web::DriverFactory =
+        Arc::new(move |session, level| Driver::new(session.clone(), level, Some(factory.clone())));
     (dir, store, driver)
 }
 
@@ -95,7 +98,9 @@ fn one_full_round() {
     let challenge = driver.run_challenger(None).unwrap();
     assert_eq!(challenge.score, Some(9));
     assert!(challenge.signed_off);
-    store.update_status(&session.meta.id, Status::AwaitingHuman).unwrap();
+    store
+        .update_status(&session.meta.id, Status::AwaitingHuman)
+        .unwrap();
 
     let text = {
         let mut t = challenge.summary.clone();
@@ -105,12 +110,19 @@ fn one_full_round() {
         t
     };
     let design = driver.run_designer(&text).unwrap();
-    assert!(design.diff.contains("+Added by the designer."), "{}", design.diff);
+    assert!(
+        design.diff.contains("+Added by the designer."),
+        "{}",
+        design.diff
+    );
 
     // The round artifacts landed.
     let challenge_json = session.dir.join("rounds/1-challenge.json");
     let design_diff = session.dir.join("rounds/1-design.diff");
-    assert!(challenge_json.exists(), "challenge artifact must be written");
+    assert!(
+        challenge_json.exists(),
+        "challenge artifact must be written"
+    );
     assert!(design_diff.exists(), "design diff must be written");
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&challenge_json).unwrap()).unwrap();

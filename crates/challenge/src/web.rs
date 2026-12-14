@@ -191,14 +191,21 @@ async fn require_login(
     } else {
         axum::response::Response::builder()
             .status(StatusCode::UNAUTHORIZED)
-            .header(axum::http::header::WWW_AUTHENTICATE, "Basic realm=\"challenge\"")
+            .header(
+                axum::http::header::WWW_AUTHENTICATE,
+                "Basic realm=\"challenge\"",
+            )
             .body(axum::body::Body::from(r#"{"error":"login required"}"#))
             .unwrap()
     }
 }
 
-/// Purpose: A minimal base64 decoder (no new dependency).
-/// Contract: standard alphabet; returns None on malformed input.
+/// Purpose: A minimal base64 decoder (no new dependency); standard alphabet, None on malformed input.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let table: Vec<u8> = (0..=255u8)
         .map(|c| match c {
@@ -270,7 +277,10 @@ fn emit(state: &AppState, id: &str, event: SseEvent) {
 async fn list_sessions(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::store::SessionMeta>>, (StatusCode, Json<serde_json::Value>)> {
-    let mut metas = state.store.list().map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut metas = state
+        .store
+        .list()
+        .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     for m in &mut metas {
         if m.status == Status::Running {
             m.status = Status::Interrupted;
@@ -292,7 +302,12 @@ async fn create_session(
     let source = match (req.path, req.paste) {
         (Some(path), None) => Source::File(PathBuf::from(path)),
         (None, Some(paste)) => Source::Paste(paste),
-        _ => return Err(refuse(StatusCode::BAD_REQUEST, "give exactly one of path or paste")),
+        _ => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "give exactly one of path or paste",
+            ))
+        }
     };
     let session = state
         .store
@@ -311,10 +326,15 @@ async fn create_session(
     // Persist the overrides before any worker reads the session.
     let session = {
         let dir = session.dir.clone();
-        let mut s = state.store.get(&meta.id).map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut s = state
+            .store
+            .get(&meta.id)
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         s.meta = meta.clone();
-        let body = serde_json::to_string_pretty(&s.meta).map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        std::fs::write(dir.join("session.json"), body).map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let body = serde_json::to_string_pretty(&s.meta)
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        std::fs::write(dir.join("session.json"), body)
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         s
     };
     spawn_challenger(state.clone(), session.meta.id.clone(), None);
@@ -549,8 +569,12 @@ fn challenge_text(challenge: &crate::driver::ChallengerOutcome) -> String {
     text
 }
 
-/// Purpose: The round number of the most recent persisted challenge.
-/// Contract: count of `rounds/*-challenge.json`.
+/// Purpose: The round number of the most recent persisted challenge; the count of `rounds/*-challenge.json`.
+/// Serves: its callers in this module.
+/// Design: `docs/design/challenge.md`.
+/// Up: the callers above.
+/// Down: the items it uses.
+/// Verify: `cargo test -p loong-challenge`.
 fn current_round(state: &AppState, id: &str) -> u32 {
     state
         .store
@@ -613,10 +637,9 @@ async fn sse_events(
                 let data = serde_json::to_string(&event).unwrap_or_default();
                 Some((Ok(Event::default().data(data)), rx))
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => Some((
-                Ok(Event::default().comment("lagged")),
-                rx,
-            )),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                Some((Ok(Event::default().comment("lagged")), rx))
+            }
             Err(broadcast::error::RecvError::Closed) => None,
         }
     });
@@ -641,7 +664,10 @@ async fn download_design(
         .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     axum::response::Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/markdown; charset=utf-8",
+        )
         .header(
             axum::http::header::CONTENT_DISPOSITION,
             "attachment; filename=\"design.md\"",
@@ -703,8 +729,12 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    /// Purpose: A state over a temp store with a scripted driver factory.
-    /// Contract: the factory builds a Driver whose models are ScriptedModel stubs.
+    /// Purpose: A state over a temp store with a scripted driver factory; the factory builds a Driver whose models are ScriptedModel stubs.
+    /// Serves: every web route test.
+    /// Design: `docs/design/challenge.md` §The page.
+    /// Up: the route tests.
+    /// Down: `scripted_factory`.
+    /// Verify: `cargo test -p loong-challenge web`.
     fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join(".loongagent-challenge")).unwrap());
@@ -724,11 +754,15 @@ mod tests {
         (dir, state)
     }
 
-    /// Purpose: A model factory that plays one challenger then one designer turn.
-    /// Contract: each child finishes immediately with a fixed artifact.
+    /// Purpose: A model factory that plays one challenger then one designer turn; each child finishes immediately with a fixed artifact.
+    /// Serves: `test_state`.
+    /// Design: `docs/design/challenge.md` §The round loop.
+    /// Up: `test_state`.
+    /// Down: `loong_providers::ScriptedModel`.
+    /// Verify: `cargo test -p loong-challenge web`.
     fn scripted_factory() -> loong_kernel::turn::ModelFactory {
-        use loong_providers::{CompletionResponse, Usage};
         use loong_providers::ToolCallRequest;
+        use loong_providers::{CompletionResponse, Usage};
         use std::sync::Mutex as StdMutex;
         let step = Arc::new(StdMutex::new(0usize));
         Arc::new(move |_name: &str| {
@@ -759,10 +793,13 @@ mod tests {
     }
 
     /// Purpose: issue a JSON request and return (status, body text).
+    /// Contract: drives the router with `oneshot`, reads the body to a string.
     async fn call(app: &Router, req: Request<Body>) -> (StatusCode, String) {
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, String::from_utf8_lossy(&bytes).to_string())
     }
 
@@ -789,7 +826,10 @@ mod tests {
         let (_t, state) = test_state();
         state.store.create(Source::Paste("# A".into())).unwrap();
         let app = app(state);
-        let req = Request::builder().uri("/api/sessions").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/api/sessions")
+            .body(Body::empty())
+            .unwrap();
         let (status, body) = call(&app, req).await;
         assert_eq!(status, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -841,7 +881,10 @@ mod tests {
         let (_t, mut state) = test_state();
         state.auth = Some(Arc::new(("u".to_string(), "p".to_string())));
         let app = app(state);
-        let req = Request::builder().uri("/api/sessions").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/api/sessions")
+            .body(Body::empty())
+            .unwrap();
         let (status, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }

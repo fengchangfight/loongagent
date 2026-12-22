@@ -285,6 +285,65 @@ pub fn serve_web_with_models(
     models: Arc<dyn ModelSetup>,
     stop: StopSignal,
 ) {
+    serve_web_with_full(
+        listener,
+        token,
+        home,
+        start_session,
+        models,
+        stop,
+        None,
+    );
+}
+
+/// Purpose: `serve_web_with_models` plus an optional Basic Auth gate for a public listener.
+///
+/// Serves: the cloud-host deployment, where the operator passes `--user` and
+/// `--password` and every request must present them (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Upstream: `serve_web`, `crates/cli/src/web.rs`.
+/// Downstream: `handle_web`, which turns the credentials away or lets them through.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+pub fn serve_web_with_auth(
+    listener: TcpListener,
+    token: String,
+    home: PathBuf,
+    start_session: Arc<
+        dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
+    >,
+    auth: Option<(String, String)>,
+) {
+    serve_web_with_full(
+        listener,
+        token,
+        home,
+        start_session,
+        Arc::new(NoModelSetup),
+        Arc::new(|_: u32| {}),
+        auth,
+    );
+}
+
+/// The one accept loop every `serve_web*` variant funnels into; `auth` is the only
+/// knob the narrower entry points do not expose.
+/// Purpose: Accept connections until the process ends, gating each on the optional credentials.
+///
+/// Serves: `serve_web*` variants — one loop behind them all (web-cloud-host.md D3).
+/// Design: `docs/design/web-surface.md` §§1–3.
+/// Up: `serve_web`, `serve_web_with_models`, `serve_web_with_auth`.
+/// Down: `handle_web` and `std::thread::spawn`.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+fn serve_web_with_full(
+    listener: TcpListener,
+    token: String,
+    home: PathBuf,
+    start_session: Arc<
+        dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
+    >,
+    models: Arc<dyn ModelSetup>,
+    stop: StopSignal,
+    auth: Option<(String, String)>,
+) {
     let state = Arc::new(Mutex::new(app::State::new()));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -294,8 +353,9 @@ pub fn serve_web_with_models(
         let start_session = Arc::clone(&start_session);
         let models = Arc::clone(&models);
         let stop = Arc::clone(&stop);
+        let auth = auth.clone();
         std::thread::spawn(move || {
-            if let Err(e) = handle_web(stream, state, token, home, start_session, models, stop) {
+            if let Err(e) = handle_web(stream, state, token, home, start_session, models, stop, auth) {
                 eprintln!("[web] {e}");
             }
         });
@@ -330,6 +390,65 @@ pub fn serve_with(
     }
 }
 
+/// Purpose: Decide whether one request may pass the Basic Auth gate.
+///
+/// `expected` is `Some((user, password))` when the operator passed `--user` and
+/// `--password`; `None` means the surface is loopback-only and the gate is open.
+/// The check reads the `Authorization: Basic <base64>` header and compares both
+/// halves in constant time, so a wrong username and a wrong password cost the
+/// same and tell the same.
+///
+/// Serves: the cloud-host deployment, where the listener is public and the page
+/// must not open to anyone who can reach the port (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_web`, `handle_routed`.
+/// Down: `base64` decode and a constant-time byte compare.
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn basic_auth(headers: &[&str], expected: Option<(&str, &str)>) -> bool {
+    let Some((user, password)) = expected else {
+        return true;
+    };
+    let Some(encoded) = headers.iter().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("authorization") {
+            value.trim().strip_prefix("Basic ")
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    use base64::Engine;
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return false;
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return false;
+    };
+    let Some((u, p)) = decoded.split_once(':') else {
+        return false;
+    };
+    constant_time_eq(u.as_bytes(), user.as_bytes()) & constant_time_eq(p.as_bytes(), password.as_bytes())
+}
+
+/// Purpose: Compare two byte strings without an early exit on the first difference.
+///
+/// Serves: `basic_auth`, so a wrong username and a wrong password are
+/// indistinguishable by timing.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `basic_auth`.
+/// Down: none.
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Purpose: Refuse a request whose token is missing or wrong.
 ///
 /// Serves: a loopback surface is not authorisation on its own (reverse.md §4.2).
@@ -350,6 +469,32 @@ fn refuse_without_token(mut stream: TcpStream) -> Result<(), String> {
     );
     stream
         .write_all(head.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Purpose: Refuse a request that fails the Basic Auth gate, inviting the browser's login box.
+///
+/// The `WWW-Authenticate` header is what turns a bare 401 into the browser's own
+/// username/password dialog, so the page needs no login form of its own.
+///
+/// Serves: every route on a public listener (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_web`'s auth gate.
+/// Down: `stream.write_all`.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+fn refuse_without_auth(mut stream: TcpStream) -> Result<(), String> {
+    // Drain like refuse_without_token does, so the client reads the 401 rather than a reset.
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    let body = "unauthorized";
+    let response = format!(
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"loongagent\"\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
         .and_then(|_| stream.flush())
         .map_err(|e| e.to_string())
 }
@@ -398,12 +543,19 @@ fn handle_web(
     >,
     models: Arc<dyn ModelSetup>,
     stop: StopSignal,
+    auth: Option<(String, String)>,
 ) -> Result<(), String> {
     // Peek (not read): the WebSocket handshake must see the request itself, while
     // a static request is ours to answer.
     let mut peek = [0u8; 4096];
     let peeked = stream.peek(&mut peek).map_err(|e| e.to_string())?;
     let head = String::from_utf8_lossy(&peek[..peeked]).to_string();
+    // The Basic Auth gate stands in front of every route, the page included: on a
+    // public listener even the HTML must not leak to someone who can only reach the
+    // port (web-cloud-host.md D3). `WWW-Authenticate` invites the browser's own box.
+    if !basic_auth(&head.lines().collect::<Vec<_>>(), auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) {
+        return refuse_without_auth(stream);
+    }
     let request_line = head.lines().next().unwrap_or_default().to_string();
     let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
     if request_line.contains("/ws") || is_upgrade {
@@ -966,6 +1118,104 @@ impl Session for Echo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Purpose: the auth gate is a no-op when no credentials are configured.
+    #[test]
+    fn auth_disabled_allows_everything() {
+        assert!(basic_auth(&[], None));
+        let header = format!(
+            "Authorization: Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:secret")
+        );
+        assert!(basic_auth(&[header.as_str()], None));
+    }
+
+    /// Purpose: a well-formed Basic header is accepted for the matching account.
+    #[test]
+    fn auth_accepts_matching_credentials() {
+        let header = format!(
+            "Authorization: Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:secret")
+        );
+        let headers = [header.as_str()];
+        assert!(basic_auth(&headers, Some(("alice", "secret"))));
+    }
+
+    /// Purpose: a wrong password, a missing header, or a malformed one is rejected.
+    #[test]
+    fn auth_rejects_wrong_missing_and_malformed() {
+        let expected = Some(("alice", "secret"));
+        let wrong = format!(
+            "Authorization: Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:wrong")
+        );
+        assert!(!basic_auth(&[wrong.as_str()], expected));
+        assert!(!basic_auth(&[], expected));
+        assert!(!basic_auth(&["Authorization: Bearer x"], expected));
+        assert!(!basic_auth(&["Authorization: Basic !!!"], expected));
+    }
+
+    /// Purpose: Pins that a server started with credentials refuses a request that
+    /// presents none or a wrong one, and serves the page to the matching one.
+    ///
+    /// Serves: the cloud-host deployment (web-cloud-host.md D3): a public listener
+    /// must not open the page to anyone who can reach the port.
+    #[test]
+    fn a_server_with_credentials_gates_the_page() {
+        let (listener, addr) = bind("127.0.0.1", 0).unwrap();
+        let token = random_token().unwrap();
+        let for_server = token.clone();
+        let home = std::env::temp_dir();
+        std::thread::spawn(move || {
+            serve_web_with_auth(
+                listener,
+                for_server,
+                home,
+                Arc::new(|_: &std::path::Path, session: Option<&str>| {
+                    let id = session.unwrap_or("echo").to_string();
+                    Ok(crate::Started {
+                        session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
+                        session_id: id,
+                        channel: None,
+                    })
+                }),
+                Some(("alice".to_string(), "secret".to_string())),
+            )
+        });
+
+        /// Purpose: Run one GET with an optional Basic Auth header and return the response.
+        fn get(addr: SocketAddr, auth: Option<(&str, &str)>) -> String {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let header = match auth {
+                Some((u, p)) => {
+                    use base64::Engine;
+                    let enc = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+                    format!("Authorization: Basic {enc}\r\n")
+                }
+                None => String::new(),
+            };
+            let request = format!("GET / HTTP/1.1\r\nHost: x\r\n{header}Connection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        }
+
+        let refused = get(addr, None);
+        assert!(refused.starts_with("HTTP/1.1 401"), "no credentials: {refused}");
+        assert!(
+            refused.contains("WWW-Authenticate"),
+            "the refusal invites the browser's own login box: {refused}"
+        );
+
+        let wrong = get(addr, Some(("alice", "wrong")));
+        assert!(wrong.starts_with("HTTP/1.1 401"), "wrong password: {wrong}");
+
+        let page = get(addr, Some(("alice", "secret")));
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "matching credentials: {page}");
+        assert!(page.contains("loongagent"), "{page}");
+    }
+
     use loong_schema::generated as gen;
     use tungstenite::client::IntoClientRequest;
 

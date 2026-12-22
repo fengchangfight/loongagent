@@ -324,13 +324,35 @@ pub fn serve_web_with_auth(
     );
 }
 
+/// Purpose: `serve_web_with_models` plus an optional Basic Auth gate for a public listener.
+///
+/// Serves: the cloud-host deployment, where the operator passes `--web-user` and
+/// `--web-password` and every request must present them (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Upstream: `crates/cli/src/web.rs`.
+/// Downstream: `serve_web_with_full`.
+/// Verify: `cargo test -p loongagent --test web_surface`.
+pub fn serve_web_with_models_auth(
+    listener: TcpListener,
+    token: String,
+    home: PathBuf,
+    start_session: Arc<
+        dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
+    >,
+    models: Arc<dyn ModelSetup>,
+    stop: StopSignal,
+    auth: Option<(String, String)>,
+) {
+    serve_web_with_full(listener, token, home, start_session, models, stop, auth);
+}
+
 /// The one accept loop every `serve_web*` variant funnels into; `auth` is the only
 /// knob the narrower entry points do not expose.
 /// Purpose: Accept connections until the process ends, gating each on the optional credentials.
 ///
 /// Serves: `serve_web*` variants — one loop behind them all (web-cloud-host.md D3).
 /// Design: `docs/design/web-surface.md` §§1–3.
-/// Up: `serve_web`, `serve_web_with_models`, `serve_web_with_auth`.
+/// Up: `serve_web`, `serve_web_with_models`, `serve_web_with_models_auth`, `serve_web_with_auth`.
 /// Down: `handle_web` and `std::thread::spawn`.
 /// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
 fn serve_web_with_full(

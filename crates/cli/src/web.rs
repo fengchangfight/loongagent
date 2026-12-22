@@ -1,10 +1,11 @@
 //! Purpose: The browser surface: the same JSON-RPC lines over a WebSocket, with a token on the handshake.
 //!
 //! # Contract
-//! - **Serves:** `loongagent web`, the localhost page a browser drives.
-//! - **Design:** `docs/design/surfaces.md` §4 and §7.
+//! - **Serves:** `loongagent web`, the page a browser drives — locally or, with `--web-user`
+//!   and `--web-password`, on a public host behind Basic Auth (web-cloud-host.md).
+//! - **Design:** `docs/design/surfaces.md` §4 and §7; `docs/superpowers/plans/2026-12-23-web-cloud-host.md`.
 //! - **Upstream:** `main.rs`'s `web` arm parses the flags and calls `web`.
-//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{random_token, bind, serve}` and `Profile::explain_all`.
+//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{random_token, bind, serve_web_with_models_auth}` and `Profile::explain_all`.
 //! - **Verify:** `cargo test -p loongagent --test web_surface` · `./scripts/check.sh`
 
 use super::*;
@@ -91,13 +92,34 @@ impl loong_web::Session for WebSession {
 /// Serves: `loongagent web`.
 /// Design: `docs/design/web-surface.md` §§1–3; `docs/design/surfaces.md` §4.
 /// Up: `main.rs`'s `web` arm; no other caller.
-/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{random_token, bind, serve_web}`,
-/// and `crate::browser::open_in_browser` for the printed URL.
+/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{random_token, bind, serve_web_with_models_auth}`.
+/// The URL is printed, not opened: on a cloud host there is no local browser to raise
+/// (web-cloud-host.md D1).
 /// Verify: `cargo test -p loongagent --test web_surface`.
 pub(crate) fn web(args: Args) -> Result<(), String> {
     let home = std::fs::canonicalize(&args.cwd).unwrap_or_else(|_| args.cwd.clone());
     let token = loong_web::random_token()?;
     let (listener, addr) = loong_web::bind(&args.bind, args.port)?;
+    // The optional Basic Auth gate for a public listener (web-cloud-host.md D3). A
+    // username without a password is refused, like `loongagent kb`; the password may
+    // come from `LOONG_WEB_PASSWORD` so it stays out of `ps`.
+    let auth = match &args.web_user {
+        Some(user) => {
+            let password = args
+                .web_password
+                .clone()
+                .or_else(|| std::env::var("LOONG_WEB_PASSWORD").ok())
+                .filter(|p| !p.is_empty())
+                .ok_or("a web username needs a password: --web-password or LOONG_WEB_PASSWORD")?;
+            Some((user.clone(), password))
+        }
+        None => {
+            if args.web_password.is_some() {
+                return Err("--web-password needs --web-user".to_string());
+            }
+            None
+        }
+    };
 
     // Echo the home workspace's resolved settings, as the single-workspace surface did.
     let local = args.is_local()?;
@@ -163,12 +185,17 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     println!();
     println!("  {url}");
     println!();
-    println!("The token is in the URL fragment: browsers never send it to a server, and");
-    println!("another page cannot open the socket without it. Bound to {addr}.");
+    if auth.is_some() {
+        println!("Basic Auth is on: the browser asks for the username and password once,");
+        println!("then every request carries them. Bound to {addr}.");
+    } else {
+        println!("The token is in the URL fragment: browsers never send it to a server, and");
+        println!("another page cannot open the socket without it. Bound to {addr}.");
+    }
     println!("Workspace: {}", home.display());
-    // The URL is printed first, so a machine without an opener still shows the way in.
-    crate::browser::open_in_browser(&url);
-    loong_web::serve_web_with_models(
+    // The URL is printed, not opened: on a cloud host there is no local browser to
+    // raise, and the operator copies the address into their own (web-cloud-host.md D1).
+    loong_web::serve_web_with_models_auth(
         listener,
         token,
         home.clone(),
@@ -190,6 +217,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
         // the turn ends in the kernel's own interrupt path rather than in a second
         // implementation of "cancel" (web-surface.md §4).
         std::sync::Arc::new(loong_tui::interrupt),
+        auth,
     );
     Ok(())
 }

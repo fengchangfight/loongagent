@@ -206,6 +206,11 @@ struct Args {
     /// The web surface's bind address and port (loopback by default: a browser on
     /// this machine, not the network).
     bind: String,
+    /// The web surface's optional Basic Auth credentials for a public listener
+    /// (web-cloud-host.md D3). `None` means loopback-only, no gate.
+    web_user: Option<String>,
+    /// `LOONG_WEB_PASSWORD` may stand in for the flag, keeping it out of `ps`.
+    web_password: Option<String>,
     /// `setup`: the control plane's address, its pinned public key, and a token
     /// reference. All three can be answered interactively instead.
     control_url: Option<String>,
@@ -312,6 +317,8 @@ impl Args {
             centered: false,
             local_explicit: false,
             bind: "127.0.0.1".to_string(),
+            web_user: None,
+            web_password: None,
             control_url: None,
             control_key: None,
             control_token: None,
@@ -431,6 +438,15 @@ impl Args {
                         .ok_or("--port needs a number")?
                         .parse()
                         .map_err(|_| "--port must be a number".to_string())?;
+                }
+                "--web-user" => {
+                    i += 1;
+                    args.web_user = Some(rest.get(i).ok_or("--web-user needs a name")?.clone());
+                }
+                "--web-password" => {
+                    i += 1;
+                    args.web_password =
+                        Some(rest.get(i).ok_or("--web-password needs a value")?.clone());
                 }
                 "--roster" => {
                     i += 1;

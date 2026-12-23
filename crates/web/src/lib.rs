@@ -140,6 +140,23 @@ pub trait Session: Send {
 /// Contract: the taxonomy is web-surface.md §6; the trait itself documents each answer.
 pub use loong_config::setup::ModelSetup;
 
+/// Purpose: The transport the web surface speaks to the browser: WebSocket, or SSE plus a
+/// POST back-channel (web-cloud-host.md D2).
+///
+/// Serves: `loongagent web --web-transport=sse` on a cloud host, where SSE clears proxies
+/// a WebSocket upgrade can trip on.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `serve_web_with_full` and `handle_web`.
+/// Down: the two route sets.
+/// Verify: `cargo test -p loong-web`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebTransport {
+    /// WebSocket: one bidirectional connection per tab, the default.
+    Websocket,
+    /// SSE: server→client push over `GET /events`, client→server over `POST /rpc`.
+    Sse,
+}
+
 /// The setup a surface without a model panel gets: it lists nothing and adds nothing.
 /// Purpose: The empty model setup, for a surface that offers no panel and for tests that do not
 /// exercise one.
@@ -293,6 +310,7 @@ pub fn serve_web_with_models(
         models,
         stop,
         None,
+        WebTransport::Websocket,
     );
 }
 
@@ -321,6 +339,7 @@ pub fn serve_web_with_auth(
         Arc::new(NoModelSetup),
         Arc::new(|_: u32| {}),
         auth,
+        WebTransport::Websocket,
     );
 }
 
@@ -343,7 +362,48 @@ pub fn serve_web_with_models_auth(
     stop: StopSignal,
     auth: Option<(String, String)>,
 ) {
-    serve_web_with_full(listener, token, home, start_session, models, stop, auth);
+    serve_web_with_full(
+        listener,
+        token,
+        home,
+        start_session,
+        models,
+        stop,
+        auth,
+        WebTransport::Websocket,
+    );
+}
+
+/// Purpose: `serve_web_with_models_auth` plus the transport choice: WebSocket or SSE.
+///
+/// Serves: `loongagent web --web-transport=sse`, the cloud-host deployment where SSE
+/// clears proxies a WebSocket upgrade can trip on (web-cloud-host.md D2).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `crates/cli/src/web.rs`.
+/// Down: `serve_web_with_full`.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+pub fn serve_web_with_transport(
+    listener: TcpListener,
+    token: String,
+    home: PathBuf,
+    start_session: Arc<
+        dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
+    >,
+    models: Arc<dyn ModelSetup>,
+    stop: StopSignal,
+    auth: Option<(String, String)>,
+    web_transport: WebTransport,
+) {
+    serve_web_with_full(
+        listener,
+        token,
+        home,
+        start_session,
+        models,
+        stop,
+        auth,
+        web_transport,
+    );
 }
 
 /// The one accept loop every `serve_web*` variant funnels into; `auth` is the only
@@ -365,8 +425,35 @@ fn serve_web_with_full(
     models: Arc<dyn ModelSetup>,
     stop: StopSignal,
     auth: Option<(String, String)>,
+    web_transport: WebTransport,
 ) {
     let state = Arc::new(Mutex::new(app::State::new()));
+    let sse_hub = app::SseHub::new();
+    let spawn_sse = {
+        let state = Arc::clone(&state);
+        let home = home.clone();
+        let start_session = Arc::clone(&start_session);
+        let models = Arc::clone(&models);
+        Arc::new(
+            move |client: std::sync::Arc<app::SseClient>,
+                  inbound: std::sync::mpsc::Receiver<String>| {
+                let state = Arc::clone(&state);
+                let home = home.clone();
+                let start_session = Arc::clone(&start_session);
+                let models = Arc::clone(&models);
+                std::thread::spawn(move || {
+                    let _ = app::run_sse(
+                        client,
+                        inbound,
+                        &state,
+                        &home,
+                        &*start_session,
+                        &*models,
+                    );
+                });
+            },
+        )
+    };
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let state = Arc::clone(&state);
@@ -376,8 +463,22 @@ fn serve_web_with_full(
         let models = Arc::clone(&models);
         let stop = Arc::clone(&stop);
         let auth = auth.clone();
+        let sse_hub = std::sync::Arc::clone(&sse_hub);
+        let spawn_sse = std::sync::Arc::clone(&spawn_sse);
         std::thread::spawn(move || {
-            if let Err(e) = handle_web(stream, state, token, home, start_session, models, stop, auth) {
+            if let Err(e) = handle_web(
+                stream,
+                state,
+                token,
+                home,
+                start_session,
+                models,
+                stop,
+                auth,
+                web_transport,
+                sse_hub,
+                spawn_sse,
+            ) {
                 eprintln!("[web] {e}");
             }
         });
@@ -556,7 +657,7 @@ fn presented_token(head: &str) -> Option<String> {
 /// Down: `websocket_web`, `static_page`, `icon`, `asset`, `browse`.
 /// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
 fn handle_web(
-    stream: TcpStream,
+    mut stream: TcpStream,
     state: Arc<Mutex<app::State>>,
     token: String,
     home: PathBuf,
@@ -566,6 +667,11 @@ fn handle_web(
     models: Arc<dyn ModelSetup>,
     stop: StopSignal,
     auth: Option<(String, String)>,
+    web_transport: WebTransport,
+    sse_hub: std::sync::Arc<app::SseHub>,
+    spawn_sse: std::sync::Arc<
+        dyn Fn(std::sync::Arc<app::SseClient>, std::sync::mpsc::Receiver<String>) + Send + Sync,
+    >,
 ) -> Result<(), String> {
     // Peek (not read): the WebSocket handshake must see the request itself, while
     // a static request is ours to answer.
@@ -586,6 +692,29 @@ fn handle_web(
     let asked = request_line.split_whitespace().nth(1).unwrap_or("");
     let bare = asked.split('?').next().unwrap_or(asked);
     match bare {
+        "/events" if web_transport == WebTransport::Sse => {
+            // SSE stream: the client opens this once per tab. Token check like /ws.
+            if presented_token(&head).as_deref() != Some(token.as_str()) {
+                return refuse_without_token(stream);
+            }
+            let id = query_value(asked, "id").unwrap_or_default();
+            if id.is_empty() {
+                return bad_request(stream, "missing ?id=");
+            }
+            return events_stream(stream, sse_hub, spawn_sse, &id);
+        }
+        "/rpc" if web_transport == WebTransport::Sse => {
+            // The back-channel: the client POSTs one JSON-RPC line here.
+            if presented_token(&head).as_deref() != Some(token.as_str()) {
+                return refuse_without_token(stream);
+            }
+            let id = query_value(asked, "id").unwrap_or_default();
+            if id.is_empty() {
+                return bad_request(stream, "missing ?id=");
+            }
+            let body = read_request_body(&mut stream)?;
+            return rpc_post(stream, sse_hub, spawn_sse, &id, body);
+        }
         "/app.js" => return asset(stream, APP_JS, "application/javascript; charset=utf-8"),
         "/style.css" => return asset(stream, STYLE_CSS, "text/css; charset=utf-8"),
         FAVICON_PATH | "/favicon.ico" => return icon(stream),
@@ -614,6 +743,18 @@ fn handle_web(
                 return refuse_without_token(stream);
             }
             return interrupt(stream, &state, &stop);
+        }
+        "/web-transport" => {
+            // The page asks which transport to open before it opens the socket.
+            // Same token check as the data routes: the answer is part of the surface.
+            if presented_token(&head).as_deref() != Some(token.as_str()) {
+                return refuse_without_token(stream);
+            }
+            let body = match web_transport {
+                WebTransport::Websocket => r#"{"transport":"websocket"}"#,
+                WebTransport::Sse => r#"{"transport":"sse"}"#,
+            };
+            return asset(stream, body, "application/json");
         }
         _ => static_page(stream),
     }
@@ -814,6 +955,106 @@ fn interrupt(
     stream
         .write_all(head.as_bytes())
         .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Purpose: Answer `GET /events` with an SSE stream that stays open and pushes lines as the
+/// client's dispatch loop produces them.
+///
+/// Serves: the browser's `EventSource` on a cloud host, where SSE clears proxies a WebSocket
+/// upgrade can trip on (web-cloud-host.md D2).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `handle_web`.
+/// Down: `SseHub::subscribe` and the TCP writes.
+/// Verify: `cargo test -p loong-web`.
+fn events_stream(
+    mut stream: TcpStream,
+    hub: std::sync::Arc<app::SseHub>,
+    spawn: std::sync::Arc<
+        dyn Fn(std::sync::Arc<app::SseClient>, std::sync::mpsc::Receiver<String>) + Send + Sync,
+    >,
+    id: &str,
+) -> Result<(), String> {
+    // Drain the request: an unread buffer makes the kernel answer RST instead of our bytes.
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    hub.subscribe(id, &*spawn, sender);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())?;
+    for line in receiver {
+        let frame = format!("data: {line}\n\n");
+        if stream
+            .write_all(frame.as_bytes())
+            .and_then(|_| stream.flush())
+            .is_err()
+        {
+            // The client went away; the loop's send to this subscriber will fail and
+            // it is dropped from the list.
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Purpose: Answer `POST /rpc` by queueing its body as one JSON-RPC line for the client's loop.
+///
+/// Serves: the browser's back-channel on a cloud host, where the chat box needs only
+/// server→client push plus a client POST (web-cloud-host.md D2).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `handle_web`.
+/// Down: `SseHub::post`.
+/// Verify: `cargo test -p loong-web`.
+fn rpc_post(
+    mut stream: TcpStream,
+    hub: std::sync::Arc<app::SseHub>,
+    spawn: std::sync::Arc<
+        dyn Fn(std::sync::Arc<app::SseClient>, std::sync::mpsc::Receiver<String>) + Send + Sync,
+    >,
+    id: &str,
+    body: String,
+) -> Result<(), String> {
+    // Drain the request head, then answer.
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    let (status, body_out) = match hub.post(id, &*spawn, body) {
+        Ok(()) => ("200 OK", String::new()),
+        Err(reason) => ("400 Bad Request", reason),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body_out.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body_out.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Purpose: Answer a malformed request with a 400 and a reason in words.
+///
+/// Serves: the SSE routes, so a missing `?id=` is a clear error rather than a hang.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `handle_web`.
+/// Down: the TCP writes.
+/// Verify: `cargo test -p loong-web`.
+fn bad_request(mut stream: TcpStream, reason: &str) -> Result<(), String> {
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    let head = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{reason}",
+        reason.len()
+    );
+    stream
+        .write_all(head.as_bytes())
         .and_then(|_| stream.flush())
         .map_err(|e| e.to_string())
 }

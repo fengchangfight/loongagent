@@ -15,6 +15,8 @@
 
 const state = {
   ws: null,              // the socket to the surface
+  es: null,              // the EventSource, when the surface speaks SSE
+  sseClientId: null,     // the id this tab mints for /events and /rpc
   seq: 0,                // next request id
   drawnTo: 0,            // the highest event seq this transcript already holds
   pending: new Map(),    // id → {resolve, reject}
@@ -202,6 +204,11 @@ function linkLost(why) {
 
 /* ── The socket ───────────────────────────────────────────────────────── */
 
+/* The transport the page speaks: WebSocket, or SSE plus a POST back-channel. The
+ * server tells us which by answering `/web-transport` at boot; SSE clears the
+ * proxies a WebSocket upgrade can trip on (web-cloud-host.md D2). */
+let webTransport = "websocket";
+
 function connect() {
   const token = (location.hash.match(/token=([0-9a-f]+)/) || [])[1];
   if (!token) {
@@ -209,8 +216,27 @@ function connect() {
     return;
   }
   state.token = token;
+  // Ask the surface which transport it speaks before opening the socket: a cloud host
+  // behind a proxy may answer SSE only.
+  fetch(`/web-transport?token=${encodeURIComponent(token)}`)
+    .then((res) => res.json())
+    .then((body) => {
+      webTransport = body.transport || "websocket";
+      openSocket();
+    })
+    .catch(() => {
+      webTransport = "websocket";
+      openSocket();
+    });
+}
+
+function openSocket() {
+  if (webTransport === "sse") {
+    openSse();
+    return;
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws?token=${token}`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws?token=${state.token}`);
   state.ws = ws;
 
   ws.onopen = () => {
@@ -226,11 +252,43 @@ function connect() {
   ws.onmessage = (message) => onLine(message.data);
 }
 
+function openSse() {
+  const clientId = Math.random().toString(36).slice(2);
+  state.sseClientId = clientId;
+  const es = new EventSource(`/events?token=${encodeURIComponent(state.token)}&id=${clientId}`);
+  state.es = es;
+
+  es.onopen = () => {
+    setStatus("已连接", "ok");
+    boot();
+  };
+  es.onerror = () => {
+    linkLost("SSE 连接断开——刷新页面重试");
+  };
+  es.onmessage = (message) => onLine(message.data);
+}
+
 function sendRequest(method, params) {
   return new Promise((resolve, reject) => {
     const id = ++state.seq;
     state.pending.set(id, { resolve, reject });
-    state.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }));
+    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} });
+    if (webTransport === "sse") {
+      fetch(`/rpc?token=${encodeURIComponent(state.token)}&id=${state.sseClientId}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: line,
+      })
+        .then((res) => {
+          if (!res.ok) return res.text().then((t) => { throw new Error(t || "rpc failed"); });
+        })
+        .catch((e) => {
+          state.pending.delete(id);
+          reject(e);
+        });
+    } else {
+      state.ws.send(line);
+    }
   });
 }
 

@@ -143,6 +143,14 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
         );
     }
 
+    // D2: the transport the browser speaks. WebSocket is the default; SSE clears the
+    // proxies and middleboxes a WebSocket upgrade can trip on (web-cloud-host.md D2).
+    let web_transport = match args.web_transport.as_str() {
+        "websocket" | "ws" => loong_web::WebTransport::Websocket,
+        "sse" | "eventsource" => loong_web::WebTransport::Sse,
+        other => return Err(format!("--web-transport must be websocket or sse, got {other}")),
+    };
+
     // One server child per (workspace, session), started when a tab first needs it:
     // the factory clones the flags into a fresh Args with the workspace's cwd and the
     // session the caller named (or a freshly minted one), so two sessions in one
@@ -195,7 +203,9 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     println!("Workspace: {}", home.display());
     // The URL is printed, not opened: on a cloud host there is no local browser to
     // raise, and the operator copies the address into their own (web-cloud-host.md D1).
-    loong_web::serve_web_with_models_auth(
+    // D2: the transport the browser speaks. WebSocket is the default; SSE clears the
+    // proxies and middleboxes a WebSocket upgrade can trip on (web-cloud-host.md D2).
+    loong_web::serve_web_with_transport(
         listener,
         token,
         home.clone(),
@@ -218,6 +228,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
         // implementation of "cancel" (web-surface.md §4).
         std::sync::Arc::new(loong_tui::interrupt),
         auth,
+        web_transport,
     );
     Ok(())
 }

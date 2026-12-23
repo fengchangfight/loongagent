@@ -211,6 +211,9 @@ struct Args {
     web_user: Option<String>,
     /// `LOONG_WEB_PASSWORD` may stand in for the flag, keeping it out of `ps`.
     web_password: Option<String>,
+    /// `--web-transport`: WebSocket (default) or SSE for a cloud host where proxies block
+    /// upgrades (web-cloud-host.md D2).
+    web_transport: String,
     /// `setup`: the control plane's address, its pinned public key, and a token
     /// reference. All three can be answered interactively instead.
     control_url: Option<String>,
@@ -319,6 +322,7 @@ impl Args {
             bind: "127.0.0.1".to_string(),
             web_user: None,
             web_password: None,
+            web_transport: "websocket".to_string(),
             control_url: None,
             control_key: None,
             control_token: None,
@@ -447,6 +451,11 @@ impl Args {
                     i += 1;
                     args.web_password =
                         Some(rest.get(i).ok_or("--web-password needs a value")?.clone());
+                }
+                "--web-transport" => {
+                    i += 1;
+                    args.web_transport =
+                        rest.get(i).ok_or("--web-transport needs websocket|sse")?.clone();
                 }
                 "--roster" => {
                     i += 1;

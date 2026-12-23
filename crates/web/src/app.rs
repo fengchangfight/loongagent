@@ -354,6 +354,32 @@ pub fn handle_ws(
     run(state, home, start_session, models, &out, &mut transport)
 }
 
+/// Purpose: Serve every browser over the shared SSE transport: one dispatch loop for the whole
+/// surface, fed by `POST /rpc` and broadcasting to each `GET /events` stream.
+///
+/// Serves: `loongagent web` on a cloud host behind SSE (web-cloud-host.md D2/D6).
+/// Design: `docs/design/web-surface.md` §3; `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2 and D6.
+/// Up: `crate::serve_web_with_full`, which spawns this once and hands the hub to the routes.
+/// Down: `SseTransport` and the shared `run` loop.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+///
+/// Unlike `handle_ws`, this loop is not one-per-connection: there is one for the whole server,
+/// so every `/events` tab shares the same session (D6). It runs until the inbound channel
+/// closes, which only happens when the server itself stops.
+pub fn run_sse(
+    hub: std::sync::Arc<SseHub>,
+    inbound: std::sync::mpsc::Receiver<String>,
+    state: &Arc<Mutex<State>>,
+    home: &Path,
+    start_session: &dyn Fn(&Path, Option<&str>) -> Result<crate::Started, String>,
+    models: &dyn crate::ModelSetup,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = Outbox { tx };
+    let mut transport = SseTransport { hub, inbound, rx };
+    run(state, home, start_session, models, &out, &mut transport)
+}
+
 /// Purpose: One line in, one line out — the narrow waist between the dispatch loop and a
 /// browser. A turn's outbound lines sit in an outbox behind the transport, so the loop can
 /// drain them while it is idle.
@@ -424,26 +450,31 @@ impl Transport for WsTransport<'_> {
 /// outbound subscriber (`/events`). One loop serves every tab, so all SSE clients see the same
 /// session — the single-surface model (D6).
 pub struct SseHub {
-    /// Lines the browser POSTed to `/rpc`, waiting for the loop to dispatch.
-    inbound: std::sync::mpsc::Receiver<String>,
+    /// The `/rpc` route's end of the inbound channel; each POST sends one line down it.
+    inbound_tx: std::sync::mpsc::Sender<String>,
     /// One sender per open `/events` stream; drained outbound lines fan out to all of them.
     subscribers: std::sync::Mutex<Vec<std::sync::mpsc::Sender<String>>>,
 }
 
 impl SseHub {
-    /// Purpose: A hub with no subscribers yet, plus the inbound sender the `/rpc` route clones.
+    /// Purpose: A hub with no subscribers yet, plus the inbound receiver the dispatch loop reads.
+    ///
+    /// The split is the point: the hub is shared with the routes, which only ever *send*
+    /// inbound lines and *register* outbound subscribers, while the receiver is handed to the
+    /// one loop that reads.
+    ///
     /// Serves: the server's single SSE dispatch loop.
     /// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2 and D6.
     /// Up: the `/events` + `/rpc` routes and the SSE loop.
     /// Down: `std::sync::mpsc::channel`.
     /// Verify: `cargo test -p loong-web`.
-    pub fn new() -> (std::sync::Arc<Self>, std::sync::mpsc::Sender<String>) {
+    pub fn new() -> (std::sync::Arc<Self>, std::sync::mpsc::Receiver<String>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let hub = std::sync::Arc::new(SseHub {
-            inbound: rx,
+            inbound_tx: tx,
             subscribers: std::sync::Mutex::new(Vec::new()),
         });
-        (hub, tx)
+        (hub, rx)
     }
 
     /// Purpose: Register a fresh `/events` stream so drained lines reach it.
@@ -454,6 +485,20 @@ impl SseHub {
     /// Verify: `cargo test -p loong-web`.
     pub fn subscribe(&self, sender: std::sync::mpsc::Sender<String>) {
         self.subscribers.lock().unwrap().push(sender);
+    }
+
+    /// Purpose: Take a line the browser POSTed to `/rpc` and queue it for the loop.
+    /// Serves: the `POST /rpc` route.
+    /// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+    /// Up: the `/rpc` route.
+    /// Down: the shared inbound channel the loop reads.
+    /// Verify: `cargo test -p loong-web`.
+    /// Contract: a send can only fail when the loop has stopped, which means the server is
+    /// going down; the route then answers an error rather than pretend the line was taken.
+    pub fn post(&self, line: String) -> Result<(), String> {
+        self.inbound_tx
+            .send(line)
+            .map_err(|_| "the session loop has stopped".to_string())
     }
 }
 
@@ -466,6 +511,7 @@ impl SseHub {
 /// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
 pub struct SseTransport {
     hub: std::sync::Arc<SseHub>,
+    inbound: std::sync::mpsc::Receiver<String>,
     rx: std::sync::mpsc::Receiver<Message>,
 }
 
@@ -486,7 +532,7 @@ impl Transport for SseTransport {
     fn read(&mut self) -> Result<Option<String>, String> {
         // No timeout: the loop blocks until the browser POSTs a line, which is exactly right for
         // a server that idles between requests. A closed channel (server stopping) ends the loop.
-        match self.hub.inbound.recv() {
+        match self.inbound.recv() {
             Ok(line) => Ok(Some(line)),
             Err(_) => Ok(None),
         }

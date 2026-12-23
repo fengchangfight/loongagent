@@ -353,6 +353,21 @@ impl Args {
 
         let mut saw_local = false;
         let mut saw_centered = false;
+        // `--flag=value` is the same as `--flag value`: split before the match so every
+        // arm below works with either spelling, the way `--web-user=alice` and
+        // `--web-user alice` both do.
+        let rest: Vec<String> = rest
+            .iter()
+            .flat_map(|arg| {
+                if arg.starts_with("--") && arg.contains('=') {
+                    let mut parts = arg.splitn(2, '=');
+                    vec![parts.next().unwrap().to_string(), parts.next().unwrap().to_string()]
+                } else {
+                    vec![arg.clone()]
+                }
+            })
+            .collect();
+        let rest = &rest;
         let mut i = 0;
         while i < rest.len() {
             match rest[i].as_str() {

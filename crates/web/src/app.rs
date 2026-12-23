@@ -340,7 +340,6 @@ pub fn handle_ws(
     start_session: &dyn Fn(&Path, Option<&str>) -> Result<crate::Started, String>,
     models: &dyn crate::ModelSetup,
 ) -> Result<(), String> {
-    let mut tab = Tab::default();
     // One thread reads the socket and one thread writes it — this one. A turn runs
     // elsewhere and hands its lines to the outbox, so the loop is free between browser
     // messages; a read that waited forever would starve the outbox, hence the timeout.
@@ -351,72 +350,135 @@ pub fn handle_ws(
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_millis(20)))
         .map_err(|e| format!("timing the browser socket: {e}"))?;
-    loop {
-        drain(socket, &rx)?;
-        let message = match socket.read() {
-            Ok(message) => message,
-            Err(tungstenite::Error::Io(e)) if would_block(&e) => continue,
-            Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::Protocol(_)) => {
-                return Ok(())
+    let mut transport = WsTransport { socket, rx };
+    run(state, home, start_session, models, &out, &mut transport)
+}
+
+/// Purpose: One line in, one line out — the narrow waist between the dispatch loop and a
+/// browser. A turn's outbound lines sit in an outbox behind the transport, so the loop can
+/// drain them while it is idle.
+///
+/// Serves: `handle_ws`'s `WsTransport` and, in the SSE transport, a channel pair.
+/// Design: `docs/design/web-surface.md` §3; `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `run`.
+/// Down: `drain` on a WebSocket, or channel sends on SSE.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+trait Transport {
+    /// Flush the outbox's pending lines to the browser before the next read.
+    fn drain(&mut self, out: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>;
+    /// Read one inbound JSON line: `Some(line)` to dispatch, `None` for no line ready now.
+    fn read(&mut self) -> Result<Option<String>, String>;
+}
+
+/// Purpose: The WebSocket transport: text frames in, text frames out, with pings answered.
+/// Serves: `handle_ws`.
+/// Design: `docs/design/web-surface.md` §3.
+/// Up: `handle_ws`.
+/// Down: `tungstenite`'s `read`/`send` and the shared `drain` helper.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+struct WsTransport<'a> {
+    socket: &'a mut tungstenite::WebSocket<TcpStream>,
+    rx: std::sync::mpsc::Receiver<Message>,
+}
+
+impl Transport for WsTransport<'_> {
+    fn drain(&mut self, out: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        drain(self.socket, &self.rx).and_then(|_| out())
+    }
+
+    fn read(&mut self) -> Result<Option<String>, String> {
+        match self.socket.read() {
+            Ok(Message::Text(text)) => Ok(Some(text.as_str().to_string())),
+            Ok(Message::Close(_)) => Ok(None),
+            Ok(Message::Ping(payload)) => {
+                self.socket
+                    .send(Message::Pong(payload))
+                    .and_then(|_| self.socket.flush())
+                    .map_err(|e| e.to_string())?;
+                Ok(None)
             }
-            Err(e) => return Err(format!("reading from the browser: {e}")),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e)) if would_block(&e) => Ok(None),
+            Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::Protocol(_)) => {
+                Ok(None)
+            }
+            Err(e) => Err(format!("reading from the browser: {e}")),
+        }
+    }
+}
+
+/// Purpose: The transport-agnostic dispatch loop behind `handle_ws`: read one JSON line from
+/// the browser, answer it, repeat, draining the outbox between reads so a turn's lines go out
+/// while the loop is idle.
+///
+/// The WebSocket in `handle_ws` is one way to feed this; Server-Sent Events plus a `POST /rpc`
+/// back-channel is another (web-cloud-host.md D2). Pulling the loop out is what lets the two
+/// share every dispatch rule below instead of forking them.
+///
+/// Serves: `handle_ws` now, the SSE transport next.
+/// Design: `docs/design/web-surface.md` §3; `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Up: `handle_ws` and, in the SSE transport, the `/rpc` handler.
+/// Down: `dispatch_surface` for the surface's own methods, `forward` for the rest.
+/// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
+/// Contract: `drain` flushes the outbox before every read; `read` returns `Ok(Some(line))` for
+/// a request, `Ok(None)` to keep looping (a timeout, a ping, a close), and `Err` to end in
+/// failure. The loop ends on `Ok(None)` only when the read itself signals a close; timeouts
+/// are indistinguishable from closes here, which is why `handle_ws` treats a close as `None`
+/// too and why the loop has no natural end short of the transport dropping.
+fn run(
+    state: &Arc<Mutex<State>>,
+    home: &Path,
+    start_session: &dyn Fn(&Path, Option<&str>) -> Result<crate::Started, String>,
+    models: &dyn crate::ModelSetup,
+    out: &Outbox,
+    transport: &mut dyn Transport,
+) -> Result<(), String> {
+    let mut tab = Tab::default();
+    loop {
+        transport.drain(&mut || Ok(()))?;
+        let Some(line) = transport.read()? else {
+            continue;
         };
-        match message {
-            Message::Text(text) => {
-                let line = text.as_str();
-                let request: Value = match serde_json::from_str(line) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        send_error(&out, Value::Null, &format!("not JSON-RPC: {e}"))?;
-                        continue;
-                    }
-                };
-                let id = request.get("id").cloned().unwrap_or(Value::Null);
-                let method = request
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                match dispatch_surface(
+        let request: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                send_error(out, Value::Null, &format!("not JSON-RPC: {e}"))?;
+                continue;
+            }
+        };
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match dispatch_surface(
+            state,
+            &mut tab,
+            home,
+            start_session,
+            models,
+            &method,
+            &request,
+            out,
+        ) {
+            Ok(SurfaceCall::Forward) => {
+                if let Err(e) = forward(
                     state,
                     &mut tab,
                     home,
                     start_session,
-                    models,
+                    out,
+                    &line,
                     &method,
-                    &request,
-                    &out,
+                    id.clone(),
+                    request.get("params").unwrap_or(&Value::Null),
                 ) {
-                    Ok(SurfaceCall::Forward) => {
-                        if let Err(e) = forward(
-                            state,
-                            &mut tab,
-                            home,
-                            start_session,
-                            &out,
-                            line,
-                            &method,
-                            id.clone(),
-                            request.get("params").unwrap_or(&Value::Null),
-                        ) {
-                            send_error(&out, id, &e)?;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => send_error(&out, id, &e.0)?,
+                    send_error(out, id, &e)?;
                 }
             }
-            Message::Close(_) => {
-                drain(socket, &rx)?;
-                return Ok(());
-            }
-            Message::Ping(payload) => {
-                socket
-                    .send(Message::Pong(payload))
-                    .and_then(|_| socket.flush())
-                    .map_err(|e| e.to_string())?;
-            }
-            _ => {}
+            Ok(_) => {}
+            Err(e) => send_error(out, id, &e.0)?,
         }
     }
 }

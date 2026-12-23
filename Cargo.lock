@@ -2619,9 +2619,11 @@ name = "loong-web"
 version = "0.0.1"
 dependencies = [
  "base64",
+ "hmac",
  "loong-config",
  "loong-schema",
  "serde_json",
+ "sha2",
  "tungstenite 0.30.0",
 ]
 

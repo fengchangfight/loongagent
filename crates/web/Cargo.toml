@@ -9,6 +9,8 @@ description = "The web surface: the same session over a browser (ADR-0009)"
 serde_json.workspace = true
 tungstenite = "0.30.0"
 base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
 loong-config.workspace = true
 # The page renders the protocol's events, so it names their kinds and fields; the
 # dependency also lets a test hold the page to the schema's own vocabulary.

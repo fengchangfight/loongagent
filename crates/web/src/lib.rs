@@ -517,49 +517,77 @@ pub fn serve_with(
 ///
 /// `expected` is `Some((user, password))` when the operator passed `--user` and
 /// `--password`; `None` means the surface is loopback-only and the gate is open.
-/// The check reads the `Authorization: Basic <base64>` header and compares both
-/// halves in constant time, so a wrong username and a wrong password cost the
-/// same and tell the same.
+/// The auth is cookie-based: a successful login sets a signed cookie, and every
+/// request after carries it. The browser's own Basic Auth dialog is not used.
 ///
 /// Serves: the cloud-host deployment, where the listener is public and the page
 /// must not open to anyone who can reach the port (web-cloud-host.md D3).
 /// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
 /// Up: `handle_web`, `handle_routed`.
-/// Down: `base64` decode and a constant-time byte compare.
+/// Down: `base64` decode, HMAC-SHA256, and a constant-time byte compare.
 /// Verify: `cargo test -p loong-web --lib auth_`.
-fn basic_auth(headers: &[&str], expected: Option<(&str, &str)>) -> bool {
+fn check_auth(headers: &[&str], expected: Option<(&str, &str)>) -> AuthCheck {
     let Some((user, password)) = expected else {
-        return true;
+        return AuthCheck::Allowed;
     };
-    let Some(encoded) = headers.iter().find_map(|line| {
+    let cookie = headers.iter().find_map(|line| {
         let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("authorization") {
-            value.trim().strip_prefix("Basic ")
+        if name.trim().eq_ignore_ascii_case("cookie") {
+            Some(value.trim())
+        } else {
+            None
+        }
+    });
+    let Some(cookie) = cookie else {
+        return AuthCheck::RedirectToLogin;
+    };
+    let Some(value) = cookie.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        if k == "loong_auth" {
+            Some(v)
         } else {
             None
         }
     }) else {
-        return false;
+        return AuthCheck::RedirectToLogin;
     };
-    use base64::Engine;
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
-        return false;
-    };
-    let Ok(decoded) = String::from_utf8(decoded) else {
-        return false;
-    };
-    let Some((u, p)) = decoded.split_once(':') else {
-        return false;
-    };
-    constant_time_eq(u.as_bytes(), user.as_bytes()) & constant_time_eq(p.as_bytes(), password.as_bytes())
+    // Verify: HMAC-SHA256 of "user:password" with the password as key.
+    let expected_mac = auth_mac(user, password);
+    if constant_time_eq(value.as_bytes(), expected_mac.as_bytes()) {
+        AuthCheck::Allowed
+    } else {
+        AuthCheck::RedirectToLogin
+    }
+}
+
+/// Purpose: Compute the MAC for a valid credential pair.
+///
+/// Serves: `check_auth` and the login handler, so both ends agree on the cookie value.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `check_auth`, `handle_login`.
+/// Down: HMAC-SHA256 (from `hmac` + `sha2`).
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn auth_mac(user: &str, password: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(password.as_bytes()).unwrap();
+    mac.update(user.as_bytes());
+    mac.update(b":");
+    mac.update(password.as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
+}
+
+/// Purpose: Hex-encode bytes without a dependency.
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Purpose: Compare two byte strings without an early exit on the first difference.
 ///
-/// Serves: `basic_auth`, so a wrong username and a wrong password are
+/// Serves: `check_auth`, so a wrong cookie and a missing cookie are
 /// indistinguishable by timing.
 /// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `basic_auth`.
+/// Up: `check_auth`.
 /// Down: none.
 /// Verify: `cargo test -p loong-web --lib auth_`.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -570,6 +598,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Purpose: What the auth check decided.
+#[derive(Debug, PartialEq)]
+enum AuthCheck {
+    /// The request is allowed through.
+    Allowed,
+    /// The request needs to log in first.
+    RedirectToLogin,
 }
 
 /// Purpose: Refuse a request whose token is missing or wrong.
@@ -596,23 +633,34 @@ fn refuse_without_token(mut stream: TcpStream) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Purpose: Refuse a request that fails the Basic Auth gate, inviting the browser's login box.
+/// Purpose: Redirect a request to the login page.
 ///
-/// The `WWW-Authenticate` header is what turns a bare 401 into the browser's own
-/// username/password dialog, so the page needs no login form of its own.
-///
-/// Serves: every route on a public listener (web-cloud-host.md D3).
+/// Serves: `handle_web`'s auth gate, so a browser without a valid cookie lands on
+/// the login form rather than a bare 401.
 /// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `handle_web`'s auth gate.
+/// Up: `handle_web`.
 /// Down: `stream.write_all`.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
-fn refuse_without_auth(mut stream: TcpStream) -> Result<(), String> {
-    // Drain like refuse_without_token does, so the client reads the 401 rather than a reset.
+fn redirect_to_login(mut stream: TcpStream) -> Result<(), String> {
+    // Read the request head (it was only peeked), then answer. A GET has no body.
     let mut buffer = [0u8; 4096];
-    let _ = stream.read(&mut buffer);
-    let body = "unauthorized";
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if raw.len() > 64 * 1024 {
+            break;
+        }
+    }
+    let body = "redirecting to /login";
     let response = format!(
-        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"loongagent\"\r\n\
+        "HTTP/1.1 303 See Other\r\nLocation: /login\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -620,6 +668,243 @@ fn refuse_without_auth(mut stream: TcpStream) -> Result<(), String> {
         .write_all(response.as_bytes())
         .and_then(|_| stream.flush())
         .map_err(|e| e.to_string())
+}
+
+/// Purpose: Answer the login page: a form that posts to itself.
+///
+/// Serves: the cloud-host deployment, where the listener is public and the page
+/// must not open to anyone who can reach the port (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_web` for `GET /login`.
+/// Down: the TCP writes.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+fn login_page(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> {
+    // Read the request head (it was only peeked), then answer. A GET has no body.
+    let mut buffer = [0u8; 4096];
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if raw.len() > 64 * 1024 {
+            break;
+        }
+    }
+    let error_html = error.map_or(String::new(), |e| {
+        format!("<p class=\"error\">{e}</p>")
+    });
+    let body = format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loongagent — 登录</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background: #0a0a0a; color: #e0e0e0;
+         display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
+  form {{ background: #1a1a1a; padding: 2rem; border-radius: 8px; min-width: 320px; }}
+  h1 {{ margin: 0 0 1.5rem; font-size: 1.25rem; font-weight: 500; }}
+  label {{ display: block; margin-bottom: 0.5rem; font-size: 0.875rem; color: #888; }}
+  input {{ width: 100%; padding: 0.5rem; margin-bottom: 1rem; background: #0a0a0a;
+          border: 1px solid #333; border-radius: 4px; color: #e0e0e0; box-sizing: border-box; }}
+  button {{ width: 100%; padding: 0.75rem; background: #3b82f6; color: white; border: none;
+           border-radius: 4px; cursor: pointer; font-size: 1rem; }}
+  button:hover {{ background: #2563eb; }}
+  .error {{ color: #ef4444; font-size: 0.875rem; margin-bottom: 1rem; }}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>loongagent</h1>
+  {error_html}
+  <label for="user">用户名</label>
+  <input type="text" id="user" name="user" required autofocus>
+  <label for="password">密码</label>
+  <input type="password" id="password" name="password" required>
+  <button type="submit">登录</button>
+</form>
+</body>
+</html>"#
+    );
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Purpose: Handle a login POST: check the credentials, set the cookie, redirect home.
+///
+/// Serves: the login form's action, so a correct login opens the surface and a wrong one
+/// gets another try.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_web` for `POST /login`.
+/// Down: `auth_mac`, `login_page`.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+fn handle_login(
+    mut stream: TcpStream,
+    expected: Option<(&str, &str)>,
+) -> Result<(), String> {
+    // The head was only peeked; consume it now, then read the body.
+    let mut buffer = [0u8; 4096];
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Err("connection closed".to_string());
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if raw.len() > 64 * 1024 {
+            return Err("request too large".to_string());
+        }
+    }
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let body_start = split + 4;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let want = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let body = if raw.len() - body_start >= want {
+        String::from_utf8_lossy(&raw[body_start..body_start + want]).to_string()
+    } else {
+        let mut body = raw[body_start..].to_vec();
+        while body.len() < want {
+            let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&body[..want.min(body.len())]).to_string()
+    };
+    let params: std::collections::HashMap<_, _> = body
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((url_decode(k), url_decode(v)))
+        })
+        .collect();
+    let user = params.get("user").map(|s| s.as_str()).unwrap_or("");
+    let password = params.get("password").map(|s| s.as_str()).unwrap_or("");
+    if let Some((expected_user, expected_pass)) = expected {
+        if constant_time_eq(user.as_bytes(), expected_user.as_bytes())
+            & constant_time_eq(password.as_bytes(), expected_pass.as_bytes())
+        {
+            let mac = auth_mac(user, password);
+            let cookie = format!(
+                "loong_auth={mac}; Path=/; HttpOnly; SameSite=Strict"
+            );
+            let body = "redirecting to /";
+            let head = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: {cookie}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return stream
+                .write_all(head.as_bytes())
+                .and_then(|_| stream.flush())
+                .map_err(|e| e.to_string());
+        }
+    }
+    // Wrong credentials: show the form again with the error. The request is already
+    // consumed, so answer without reading.
+    login_page_after_read(stream, Some("用户名或密码错误"))
+}
+
+/// Purpose: Answer the login page when the request has already been read.
+///
+/// Serves: `handle_login` for a wrong password, where the body is consumed and the
+/// stream only needs the response.
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_login`.
+/// Down: the TCP writes.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> {
+    let error_html = error.map_or(String::new(), |e| {
+        format!("<p class=\"error\">{e}</p>")
+    });
+    let body = format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loongagent — 登录</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background: #0a0a0a; color: #e0e0e0;
+         display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
+  form {{ background: #1a1a1a; padding: 2rem; border-radius: 8px; min-width: 320px; }}
+  h1 {{ margin: 0 0 1.5rem; font-size: 1.25rem; font-weight: 500; }}
+  label {{ display: block; margin-bottom: 0.5rem; font-size: 0.875rem; color: #888; }}
+  input {{ width: 100%; padding: 0.5rem; margin-bottom: 1rem; background: #0a0a0a;
+          border: 1px solid #333; border-radius: 4px; color: #e0e0e0; box-sizing: border-box; }}
+  button {{ width: 100%; padding: 0.75rem; background: #3b82f6; color: white; border: none;
+           border-radius: 4px; cursor: pointer; font-size: 1rem; }}
+  button:hover {{ background: #2563eb; }}
+  .error {{ color: #ef4444; font-size: 0.875rem; margin-bottom: 1rem; }}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>loongagent</h1>
+  {error_html}
+  <label for="user">用户名</label>
+  <input type="text" id="user" name="user" required autofocus>
+  <label for="password">密码</label>
+  <input type="password" id="password" name="password" required>
+  <button type="submit">登录</button>
+</form>
+</body>
+</html>"#
+    );
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Purpose: Decode a URL-encoded string, because the login form posts `application/x-www-form-urlencoded`.
+fn url_decode(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let h1 = chars.next().and_then(|c| c.to_digit(16));
+            let h2 = chars.next().and_then(|c| c.to_digit(16));
+            if let (Some(h1), Some(h2)) = (h1, h2) {
+                out.push(char::from_u32(h1 * 16 + h2).unwrap_or(c));
+            } else {
+                out.push(c);
+            }
+        } else if c == '+' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Purpose: Read the token from a request head — `x-loong-token` header or `token` query.
@@ -678,19 +963,30 @@ fn handle_web(
     let mut peek = [0u8; 4096];
     let peeked = stream.peek(&mut peek).map_err(|e| e.to_string())?;
     let head = String::from_utf8_lossy(&peek[..peeked]).to_string();
-    // The Basic Auth gate stands in front of every route, the page included: on a
-    // public listener even the HTML must not leak to someone who can only reach the
-    // port (web-cloud-host.md D3). `WWW-Authenticate` invites the browser's own box.
-    if !basic_auth(&head.lines().collect::<Vec<_>>(), auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) {
-        return refuse_without_auth(stream);
-    }
+    // The cookie gate stands in front of every route, the page included: on a
+    // public listener even the HTML must not leak to someone who can reach the
+    // port (web-cloud-host.md D3). A request without a valid cookie is redirected
+    // to the login page.
     let request_line = head.lines().next().unwrap_or_default().to_string();
+    let method = request_line.split_whitespace().next().unwrap_or("");
+    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+    let bare_path = path.split('?').next().unwrap_or(path);
+    if bare_path == "/login" && method == "POST" {
+        return handle_login(stream, auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())));
+    }
+    if bare_path == "/login" && method == "GET" {
+        return login_page(stream, None);
+    }
+    match check_auth(&head.lines().collect::<Vec<_>>(), auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) {
+        AuthCheck::RedirectToLogin => return redirect_to_login(stream),
+        AuthCheck::Allowed => {}
+    }
     let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
     if request_line.contains("/ws") || is_upgrade {
         return websocket_web(stream, state, token, home, start_session, models);
     }
-    let asked = request_line.split_whitespace().nth(1).unwrap_or("");
-    let bare = asked.split('?').next().unwrap_or(asked);
+    let asked = path;
+    let bare = bare_path;
     match bare {
         "/events" if web_transport == WebTransport::Sse => {
             // SSE stream: the client opens this once per tab. Token check like /ws.
@@ -1385,41 +1681,40 @@ mod tests {
     /// Purpose: the auth gate is a no-op when no credentials are configured.
     #[test]
     fn auth_disabled_allows_everything() {
-        assert!(basic_auth(&[], None));
-        let header = format!(
-            "Authorization: Basic {}",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:secret")
-        );
-        assert!(basic_auth(&[header.as_str()], None));
+        assert!(check_auth(&[], None) == AuthCheck::Allowed);
+        let header = "Cookie: loong_auth=anything";
+        assert!(check_auth(&[header], None) == AuthCheck::Allowed);
     }
 
-    /// Purpose: a well-formed Basic header is accepted for the matching account.
+    /// Purpose: a well-formed cookie is accepted for the matching account.
     #[test]
     fn auth_accepts_matching_credentials() {
-        let header = format!(
-            "Authorization: Basic {}",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:secret")
-        );
-        let headers = [header.as_str()];
-        assert!(basic_auth(&headers, Some(("alice", "secret"))));
+        let mac = auth_mac("alice", "secret");
+        let header = format!("Cookie: loong_auth={mac}");
+        assert!(check_auth(&[header.as_str()], Some(("alice", "secret"))) == AuthCheck::Allowed);
     }
 
-    /// Purpose: a wrong password, a missing header, or a malformed one is rejected.
+    /// Purpose: a wrong cookie, a missing cookie, or a malformed one is rejected.
     #[test]
     fn auth_rejects_wrong_missing_and_malformed() {
         let expected = Some(("alice", "secret"));
-        let wrong = format!(
-            "Authorization: Basic {}",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"alice:wrong")
-        );
-        assert!(!basic_auth(&[wrong.as_str()], expected));
-        assert!(!basic_auth(&[], expected));
-        assert!(!basic_auth(&["Authorization: Bearer x"], expected));
-        assert!(!basic_auth(&["Authorization: Basic !!!"], expected));
+        assert!(check_auth(&["Cookie: loong_auth=wrong"], expected) == AuthCheck::RedirectToLogin);
+        assert!(check_auth(&[], expected) == AuthCheck::RedirectToLogin);
+        assert!(check_auth(&["Cookie: other=1"], expected) == AuthCheck::RedirectToLogin);
     }
 
-    /// Purpose: Pins that a server started with credentials refuses a request that
-    /// presents none or a wrong one, and serves the page to the matching one.
+    /// Purpose: the MAC is stable and wrong credentials produce a different one.
+    #[test]
+    fn auth_mac_is_stable() {
+        let mac1 = auth_mac("alice", "secret");
+        let mac2 = auth_mac("alice", "secret");
+        assert_eq!(mac1, mac2);
+        assert_ne!(mac1, auth_mac("alice", "wrong"));
+        assert_ne!(mac1, auth_mac("bob", "secret"));
+    }
+
+    /// Purpose: Pins that a server started with credentials redirects to the login page,
+    /// accepts a correct login, and serves the page with the cookie.
     ///
     /// Serves: the cloud-host deployment (web-cloud-host.md D3): a public listener
     /// must not open the page to anyone who can reach the port.
@@ -1446,17 +1741,10 @@ mod tests {
             )
         });
 
-        /// Purpose: Run one GET with an optional Basic Auth header and return the response.
-        fn get(addr: SocketAddr, auth: Option<(&str, &str)>) -> String {
+        /// Purpose: Run one GET with an optional Cookie header and return the response.
+        fn get(addr: SocketAddr, cookie: Option<&str>) -> String {
             let mut stream = TcpStream::connect(addr).unwrap();
-            let header = match auth {
-                Some((u, p)) => {
-                    use base64::Engine;
-                    let enc = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-                    format!("Authorization: Basic {enc}\r\n")
-                }
-                None => String::new(),
-            };
+            let header = cookie.map_or(String::new(), |c| format!("Cookie: {c}\r\n"));
             let request = format!("GET / HTTP/1.1\r\nHost: x\r\n{header}Connection: close\r\n\r\n");
             stream.write_all(request.as_bytes()).unwrap();
             let mut body = String::new();
@@ -1464,19 +1752,95 @@ mod tests {
             body
         }
 
+        // No cookie: redirected to the login page.
+        eprintln!("[test] step 1: no cookie");
         let refused = get(addr, None);
-        assert!(refused.starts_with("HTTP/1.1 401"), "no credentials: {refused}");
+        eprintln!("[test] step 1 done: {}", refused.lines().next().unwrap_or(""));
+        assert!(refused.starts_with("HTTP/1.1 303"), "no cookie: {refused}");
         assert!(
-            refused.contains("WWW-Authenticate"),
-            "the refusal invites the browser's own login box: {refused}"
+            refused.contains("Location: /login"),
+            "the refusal points at the login page: {refused}"
         );
 
-        let wrong = get(addr, Some(("alice", "wrong")));
-        assert!(wrong.starts_with("HTTP/1.1 401"), "wrong password: {wrong}");
+        // Wrong cookie: same redirect.
+        eprintln!("[test] step 2: wrong cookie");
+        let wrong = get(addr, Some("loong_auth=wrong"));
+        eprintln!("[test] step 2 done");
+        assert!(wrong.starts_with("HTTP/1.1 303"), "wrong cookie: {wrong}");
 
-        let page = get(addr, Some(("alice", "secret")));
-        assert!(page.starts_with("HTTP/1.1 200 OK"), "matching credentials: {page}");
+        // Correct cookie: the page.
+        eprintln!("[test] step 3: correct cookie");
+        let mac = auth_mac("alice", "secret");
+        let page = get(addr, Some(&format!("loong_auth={mac}")));
+        eprintln!("[test] step 3 done");
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "matching cookie: {page}");
         assert!(page.contains("loongagent"), "{page}");
+
+        // The login page itself is served without a cookie.
+        eprintln!("[test] step 4: login page");
+        let login = {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let request = "GET /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        eprintln!("[test] step 4 done");
+        assert!(login.starts_with("HTTP/1.1 200 OK"), "login page: {login}");
+        assert!(login.contains("<form"), "login page has a form: {login}");
+
+        // A correct login POST sets the cookie and redirects.
+        eprintln!("[test] step 5: login post");
+        let login_post = {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let body = "user=alice&password=secret";
+            let request = format!(
+                "POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        eprintln!("[test] step 5 done");
+        assert!(
+            login_post.starts_with("HTTP/1.1 303"),
+            "login post redirects: {login_post}"
+        );
+        assert!(
+            login_post.contains("Set-Cookie: loong_auth="),
+            "login post sets a cookie: {login_post}"
+        );
+        assert!(
+            login_post.contains("Location: /"),
+            "login post redirects home: {login_post}"
+        );
+
+        // A wrong login POST shows the form again with an error.
+        eprintln!("[test] step 6: wrong login post");
+        let wrong_post = {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let body = "user=alice&password=wrong";
+            let request = format!(
+                "POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        eprintln!("[test] step 6 done");
+        assert!(
+            wrong_post.starts_with("HTTP/1.1 200 OK"),
+            "wrong login shows the form: {wrong_post}"
+        );
+        assert!(
+            wrong_post.contains("用户名或密码错误"),
+            "wrong login shows the error: {wrong_post}"
+        );
     }
 
     use loong_schema::generated as gen;

@@ -69,6 +69,15 @@ pub const FAVICON_PATH: &str = "/favicon.png";
 pub type PermissionChannel =
     std::sync::Arc<dyn Fn(PermissionMode) -> Result<(), String> + Send + Sync>;
 
+/// Purpose: Steering text into a running turn over its private control channel (ADR-0023).
+///
+/// Serves: `Started::steer` and `session.steer` (`web-session-activity.md` §4).
+/// Design: `docs/design/web-session-activity.md` §4, §6.
+/// Up: `web::make_session` and `session.steer`.
+/// Down: `ChildTransport::steer_channel` in `loongagent`.
+/// Verify: `cargo test -p loong-web session_steer`.
+pub type SteerChannel = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 /// What one starter hands back for one session.
 /// Purpose: Bundle the three things a surface needs about a child it has just started: the
 /// bridge, the id, and the way in that the bridge cannot provide.
@@ -86,6 +95,8 @@ pub struct Started {
     /// Purpose: The way in while a turn holds the bridge; `None` when the child has none — a
     /// surface served in-process, or a platform with no control channel.
     pub channel: Option<PermissionChannel>,
+    /// Steering closure on the control channel, for steering a running turn.
+    pub steer: Option<SteerChannel>,
 }
 
 /// What the web layer needs from a session: a line in, lines out.
@@ -2043,6 +2054,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
                 Some(("alice".to_string(), "secret".to_string())),
@@ -3277,6 +3289,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3364,6 +3377,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3550,6 +3564,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: session.unwrap_or("s").to_string(),
                         channel: None,
+                        steer: None,
                     })
                 }),
                 Arc::new(NoModelSetup),

@@ -67,6 +67,35 @@ impl ChildTransport {
         }))
     }
 
+    /// Purpose: Hand out a steering closure that reaches a running turn without its bridge.
+    ///
+    /// Serves: `web::make_session`, whose page steers a running turn (ADR-0023).
+    /// Design: `docs/design/web-session-activity.md` §4, §6.
+    /// Up: `web::make_session`.
+    /// Down: `ask_steer` on the write end of the control channel.
+    /// Verify: `cargo test -p loongagent --bin loongagent steer_channel_`.
+    /// Contract: `None` where the platform has no control channel, or the child has none.
+    #[cfg(unix)]
+    pub(crate) fn steer_channel(&self) -> Option<loong_web::SteerChannel> {
+        let write = std::sync::Arc::clone(self.control.as_ref()?);
+        Some(std::sync::Arc::new(move |text: &str| {
+            ask_steer(&write, text)
+        }))
+    }
+
+    /// Purpose: The steer hand-out where this platform has no control channel.
+    ///
+    /// Serves: `web::make_session`, which compiles on non-unix targets too.
+    /// Design: `docs/design/web-session-activity.md` §6.
+    /// Up: `web::make_session`.
+    /// Down: nothing — no control channel descriptor exists.
+    /// Verify: `cargo build -p loongagent` on non-unix targets.
+    /// Contract: always `None`.
+    #[cfg(not(unix))]
+    pub(crate) fn steer_channel(&self) -> Option<loong_web::SteerChannel> {
+        None
+    }
+
     /// Purpose: The same hand-out on a platform with no control channel: there is none.
     ///
     /// Serves: `web::make_session`, which has to compile here too.
@@ -551,6 +580,42 @@ fn ask_steer(write: &std::os::unix::net::UnixStream, text: &str) -> Result<(), S
 mod mode_tests {
     use super::*;
     use std::io::Read;
+
+    /// Purpose: prove the web surface's steer channel writes the exact line the server reads.
+    #[test]
+    fn steer_channel_writes_the_steer_line_the_server_reads() {
+        use std::io::BufReader;
+        use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin: ChildStdin = child.stdin.take().unwrap();
+        let stdout: ChildStdout = child.stdout.take().unwrap();
+        let (write, read) = std::os::unix::net::UnixStream::pair().unwrap();
+        let transport = ChildTransport {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            control: Some(std::sync::Arc::new(write)),
+        };
+        let steer = transport
+            .steer_channel()
+            .expect("a child with a control channel has a steer channel");
+        steer("再分两批，先给结论\n第二行").unwrap();
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "steer {}\n",
+                serde_json::to_string("再分两批，先给结论\n第二行").unwrap()
+            )
+        );
+    }
 
     /// Purpose: prove the CLI writes the exact bytes the server's reader expects.
     #[test]

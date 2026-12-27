@@ -190,6 +190,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
                 session: portal.session,
                 session_id: id,
                 channel: portal.channel,
+                steer: portal.steer,
             })
         };
 
@@ -396,6 +397,8 @@ pub(crate) struct Portal {
     /// Purpose: The private way into that child while a turn holds its bridge, or `None` where
     /// the platform has no control channel (`loong_web::PermissionChannel`).
     pub(crate) channel: Option<loong_web::PermissionChannel>,
+    /// Steering closure on the control channel, for steering a running turn.
+    pub(crate) steer: Option<loong_web::SteerChannel>,
 }
 
 /// Purpose: Build the kernel-backed `Session` shared by every socket, with the
@@ -429,6 +432,7 @@ pub(crate) fn make_session(args: &Args) -> Result<Portal, String> {
     // Taken before the transport goes into the session: this is the one handle that does not
     // wait for a running turn, and the reason the page's YOLO switch works mid-turn.
     let channel = transport.permission_channel();
+    let steer = transport.steer_channel();
     let session: std::sync::Arc<std::sync::Mutex<dyn loong_web::Session>> =
         std::sync::Arc::new(std::sync::Mutex::new(WebSession {
             transport,
@@ -439,5 +443,6 @@ pub(crate) fn make_session(args: &Args) -> Result<Portal, String> {
         settings,
         server_pid,
         channel,
+        steer,
     })
 }

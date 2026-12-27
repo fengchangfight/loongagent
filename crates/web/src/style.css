@@ -638,12 +638,6 @@ body {
 
 /* Level two: a session row nested under its workspace. */
 .session-row.nested { margin-left: 14px; width: calc(100% - 14px); }
-.session-row.live .title::before {
-  content: "●";
-  color: var(--green);
-  margin-right: 5px;
-  font-size: 9px;
-}
 
 #rail .empty.nested {
   margin-left: 14px;
@@ -722,6 +716,62 @@ body {
 .session-row .copy.copied { color: var(--green); }
 /* Room for both buttons, so a long title ellipsises instead of running under them. */
 .session-row:hover .title { padding-right: 46px; }
+
+/* Activity marks on a session row (web-session-activity.md §3): spinner while a
+ * turn is working, amber dot while parked on an approval, never a green "online" dot. */
+.session-row .title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 18px;
+}
+.session-row .title-line .title {
+  flex: 1;
+  min-width: 0;
+  padding-right: 0;
+}
+.session-row:hover .title-line { padding-right: 46px; }
+.session-row .session-spinner,
+.session-row .session-waiting {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.session-row .session-spinner {
+  border: 1.5px solid rgba(88, 166, 255, 0.28);
+  border-top-color: var(--accent);
+  background: transparent;
+  animation: session-spin 0.9s linear infinite;
+}
+.session-row .session-waiting {
+  background: var(--yellow);
+  box-shadow: 0 0 6px rgba(227, 179, 65, 0.5);
+}
+@keyframes session-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-row .session-spinner { animation: none; }
+}
+.session-row .row-stop {
+  position: absolute;
+  bottom: 7px;
+  right: 7px;
+  display: none;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: 4px;
+  color: var(--red);
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.session-row:hover .row-stop,
+.session-row.active .row-stop { display: block; }
+.session-row .row-stop:hover { background: var(--red-soft); }
+.session-row .meta { padding-right: 38px; }
 
 #rail .empty {
   padding: 18px 14px;

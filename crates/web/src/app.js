@@ -22,6 +22,7 @@ const state = {
   pending: new Map(),    // id → {resolve, reject}
 
   workspaces: [],        // from session.tree: each carries its sessions
+  activity: new Map(),   // session_id → {busy, awaiting_approval} from session.activity pushes
   seat: 0,               // the workspace this tab sits on
   sessionId: null,       // the session the chat shows
   models: [],            // from model.list, each with the derived `active`
@@ -137,7 +138,12 @@ function setThinking(on) {
   dom.thinking.hidden = !on;
   dom.stop.hidden = !on;
   dom.stop.disabled = false;
-  dom.send.disabled = on;
+  // Sending while a turn runs steers it instead of starting a second turn, so the
+  // composer and Send stay enabled (docs/design/web-session-activity.md §3).
+  dom.send.disabled = false;
+  dom.prompt.placeholder = on
+    ? "补充一句会插进正在跑的这一轮…（Esc 停止）"
+    : "给 loongagent 发消息…（回车发送，Shift+回车换行，@ 提及工作区文件）";
 }
 
 /* Stop the running turn: the TUI's esc.
@@ -147,22 +153,21 @@ function setThinking(on) {
  * would ever be read. The page therefore asks the listener to signal that child the way
  * the terminal does, and the turn ends the way any interrupted turn does: with
  * `turn.interrupted` and the answer to `prompt.submit` (web-surface.md §4). */
-async function stopTurn() {
-  if (!state.running) return;
-  dom.stop.disabled = true;
-  setStatus("正在中断…");
+/* Ask the listener to stop one session's running turn over HTTP.
+ * Named by session id rather than the open chat so a sidebar row's Stop never
+ * switches the page to that row (web-surface.md §4, web-session-activity.md §3). */
+async function stopSession(sessionId) {
+  if (!sessionId) return;
   try {
     const answer = await fetch(
       `/api/interrupt${tokenQuery("?")}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ session_id: state.sessionId }),
+        body: JSON.stringify({ session_id: sessionId }),
       },
     ).then((res) => res.json());
     if (!answer.interrupted) {
-      // Nothing was running after all, or there is no process to signal: say so
-      // rather than leave a button that appears not to work.
       setStatus(answer.reason || "没有可中断的内容", "bad");
       dom.stop.disabled = false;
     }
@@ -170,6 +175,14 @@ async function stopTurn() {
     setStatus(`停止失败：${e.message}`, "bad");
     dom.stop.disabled = false;
   }
+}
+
+/* Stop the session shown on screen (the composer Stop button and Esc). */
+async function stopTurn() {
+  if (!state.running) return;
+  dom.stop.disabled = true;
+  setStatus("正在中断…");
+  await stopSession(state.sessionId);
 }
 
 function timeAgo(epochSeconds) {
@@ -319,6 +332,13 @@ function onLine(raw) {
   // Every forwarded line names the session that wrote it. A turn left running in one
   // session goes on writing while the tab shows another, and its events must not land in
   // this chat: the transcript on screen is one session's (web-surface.md §3).
+  if (msg.method === "session.activity" && msg.params) {
+    // Activity is per session, not per socket: a turn in another session may finish
+    // while this tab shows s1, so apply it before the transcript filter below
+    // (docs/design/web-session-activity.md §2).
+    applySessionActivity(msg.params);
+    return;
+  }
   if (msg.session_id && state.sessionId && msg.session_id !== state.sessionId) return;
   // A notification: a session event or a model delta.
   if (msg.method === "event" && msg.params) {
@@ -349,6 +369,17 @@ async function refreshSessions() {
   // each session flagged live/busy (web-surface.md §2).
   const result = await sendRequest("session.tree", {});
   state.workspaces = result.workspaces || [];
+  // `session.tree` reads `child_is_active` at answer time, so it supersedes any
+  // `session.activity` push that arrived before it; later pushes still update the
+  // rows through `applySessionActivity`. Clear the cache for this tree.
+  state.activity.clear();
+  for (const w of state.workspaces) {
+    for (const s of w.sessions || []) {
+      if (s.busy || s.awaiting_approval) {
+        state.activity.set(s.id, { busy: !!s.busy, awaiting_approval: !!s.awaiting_approval });
+      }
+    }
+  }
   if (typeof result.seat === "number") state.seat = result.seat;
   renderSessions();
 }
@@ -802,12 +833,49 @@ function wireShortcuts() {
  * is where the rail already reads it from (web-surface.md §3). */
 function busySession(id) {
   if (!id) return false;
+  const seen = state.activity.get(id);
+  if (seen) return !!(seen.busy || seen.awaiting_approval);
   for (const w of state.workspaces) {
     for (const s of w.sessions || []) {
-      if (s.id === id) return !!s.busy;
+      if (s.id === id) return !!(s.busy || s.awaiting_approval);
     }
   }
   return false;
+}
+
+/* Snapshot of one session's activity for rendering its sidebar row.
+ * Falls back to the session.tree row when no push has arrived yet. */
+function sessionActivityFor(s) {
+  const seen = state.activity.get(s.id);
+  if (seen) return seen;
+  return { busy: !!s.busy, awaiting_approval: !!s.awaiting_approval };
+}
+
+/* Fold a `session.activity` broadcast into state: update that session's sidebar row
+ * immediately, and drive the Stop button / thinking bar only when it is the session
+ * on screen (docs/design/web-session-activity.md §3). */
+function applySessionActivity(params) {
+  const id = params.session_id;
+  if (!id) return;
+  const awaiting = !!params.awaiting_approval;
+  // Older surface builds sent only `running`; newer ones send `busy` and `running`.
+  const rawBusy = params.busy !== undefined ? params.busy : params.running;
+  const busy = !!(rawBusy || awaiting);
+  state.activity.set(id, { busy: rawBusy === undefined ? busy : !!rawBusy, awaiting_approval: awaiting });
+  for (const w of state.workspaces) {
+    for (const s of w.sessions || []) {
+      if (s.id === id) {
+        s.busy = state.activity.get(id).busy;
+        s.awaiting_approval = awaiting;
+      }
+    }
+  }
+  renderSessions();
+  if (id === state.sessionId) {
+    state.running = busy;
+    setThinking(busy);
+    renderModels();
+  }
 }
 
 /* ── YOLO: the session's approval prompts, off or on ──────────────────── */
@@ -1315,26 +1383,55 @@ function renderSessions() {
       continue;
     }
     for (const s of sessions) {
+      const activity = sessionActivityFor(s);
       const row = document.createElement("button");
       row.className =
         "session-row nested" +
-        (s.id === state.sessionId && w.index === state.seat ? " active" : "") +
-        (s.running ? " live" : "");
+        (s.id === state.sessionId && w.index === state.seat ? " active" : "");
+      row.dataset.session = s.id;
+
+      const titleLine = document.createElement("span");
+      titleLine.className = "title-line";
+      // Running turns show a spinner; a turn parked on a tool approval swaps it for
+      // an amber dot. Idle sessions carry no green dot (web-session-activity.md §3).
+      if (activity.awaiting_approval) {
+        const dot = document.createElement("span");
+        dot.className = "session-waiting";
+        dot.title = "等待审批工具调用";
+        titleLine.appendChild(dot);
+      } else if (activity.busy) {
+        const spinner = document.createElement("span");
+        spinner.className = "session-spinner";
+        spinner.title = "正在工作";
+        titleLine.appendChild(spinner);
+      }
 
       const title = document.createElement("span");
       title.className = "title";
       title.textContent = s.title || s.id;
-      row.appendChild(title);
+      titleLine.appendChild(title);
+      row.appendChild(titleLine);
 
       const meta = document.createElement("span");
       meta.className = "meta";
       // `last_ms` is when the conversation last moved; `modified` is the file's mtime,
       // which a resume refreshes — hence the fallback only for logs that lack the clock.
       const spokenMs = s.last_ms || (s.modified ? s.modified * 1000 : 0);
-      meta.textContent =
-        (s.busy ? "运行中 · " : s.running ? "在线 · " : "") +
-        `${s.turns || 0} 轮 · ${timeAgo(Math.round(spokenMs / 1000))}`;
+      const badge = activity.awaiting_approval ? "待审批 · " : activity.busy ? "运行中 · " : "";
+      meta.textContent = `${badge}${s.turns || 0} 轮 · ${timeAgo(Math.round(spokenMs / 1000))}`;
       row.appendChild(meta);
+
+      if (activity.busy || activity.awaiting_approval) {
+        const stop = document.createElement("span");
+        stop.className = "row-stop";
+        stop.textContent = "停止";
+        stop.title = "停止这个会话正在跑的这一轮";
+        stop.onclick = (e) => {
+          e.stopPropagation();
+          stopSession(s.id);
+        };
+        row.appendChild(stop);
+      }
 
       const copy = document.createElement("span");
       copy.className = "copy";
@@ -1436,11 +1533,18 @@ async function openSession(id, workspaceIndex) {
     // Whatever the previous session was, this one's record decides: the replay
     // below carries any `permissions.relaxed` it already has (web-surface.md §4).
     state.mode = "ask";
-    state.running = false;
     clearChat();
     await refreshSessions();
-    // The session on screen decides the indicators: if it is the one still working, say so.
-    state.running = busySession(state.sessionId);
+    // Prefer the push/open answer when `session.tree` was still in flight; otherwise
+    // the surface's busy flag on `session.open` or `session.tree` decides.
+    const known = typeof result.busy === "boolean" ? result.busy : busySession(state.sessionId);
+    if (typeof result.busy === "boolean") {
+      state.activity.set(state.sessionId, {
+        busy: result.busy,
+        awaiting_approval: state.activity.get(state.sessionId)?.awaiting_approval || false,
+      });
+    }
+    state.running = known || busySession(state.sessionId);
     setThinking(state.running);
     renderModels();
     await replay(result.session_id);
@@ -2300,13 +2404,18 @@ function showApproval(data, replayed) {
         }
       })
       .finally(() => {
-        state.running = false;
-        renderModels();
-        setThinking(false);
-        // The answer's response is the resumed turn's end, exactly as `submit`'s response
-        // is a new turn's: the events of the resume belong to a card, and that card ends
-        // here. A question the resume parks on opens its own box in it.
+        const answeredSession = state.sessionId;
         closeTurn();
+        refreshSessions().then(() => {
+          if (answeredSession !== state.sessionId) return;
+          state.running = busySession(state.sessionId);
+          state.activity.set(state.sessionId, {
+            busy: state.running,
+            awaiting_approval: state.activity.get(state.sessionId)?.awaiting_approval || false,
+          });
+          renderModels();
+          setThinking(state.running);
+        });
       });
   };
   approve.onclick = () => answer(true, "once");
@@ -2608,12 +2717,30 @@ dom.prompt.oninput = () => {
 
 dom.prompt.onblur = () => closeFilePicker();
 
+async function steerLiveSession(sessionId, text) {
+  dom.prompt.value = "";
+  dom.prompt.style.height = "auto";
+  try {
+    await sendRequest("session.steer", { session_id: sessionId, text });
+    setStatus("已插话，会插入当前这一轮", "ok");
+  } catch (e) {
+    dom.prompt.value = text;
+    notice("error", `插话失败：${e.message}`);
+  }
+}
+
 async function submit() {
   const text = dom.prompt.value.trim();
-  if (!text || state.running) return;
+  if (!text) return;
   if (!state.sessionId) {
     await newSession();
     if (!state.sessionId) return;
+  }
+  // Mid-turn send steers the live turn instead of queueing a second prompt.submit
+  // behind the child's session lock (docs/design/web-session-activity.md §3).
+  if (state.running || busySession(state.sessionId)) {
+    await steerLiveSession(state.sessionId, text);
+    return;
   }
   dom.prompt.value = "";
   dom.prompt.style.height = "auto";
@@ -2632,15 +2759,25 @@ async function submit() {
   // The turn runs while this request is open, and its answer is the turn's end —
   // there is no turn-started or turn-finished event on the wire.
   try {
-    await sendRequest("prompt.submit", { session_id: state.sessionId, text });
+    await sendRequest("prompt.submit", { session_id: asked, text });
   } catch (e) {
     notice("error", `prompt.submit: ${e.message}`);
   } finally {
+    // The answer can arrive after the tab moved on, or while the turn parks on an
+    // approval (`approvals > 0` keeps the child busy after prompt.submit returns).
+    // Re-read `session.tree` and let that session's busy flag decide, never blindly
+    // clearing running state for a turn that is still parked.
+    await refreshSessions();
     if (asked === state.sessionId) {
-      state.running = false;
-      renderModels();
-      setThinking(false);
       closeTurn();
+      const stillBusy = busySession(state.sessionId);
+      state.activity.set(state.sessionId, {
+        busy: stillBusy,
+        awaiting_approval: state.activity.get(state.sessionId)?.awaiting_approval || false,
+      });
+      state.running = stillBusy;
+      renderModels();
+      setThinking(stillBusy);
     }
   }
 }

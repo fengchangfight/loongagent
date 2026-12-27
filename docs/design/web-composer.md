@@ -13,10 +13,11 @@ this document owns the input.
 ## 1. One box, and Enter sends it
 
 `Enter` sends, `Shift+Enter` is a newline, and the box grows with the message to
-180px and then scrolls. A message typed while a turn is running is not queued: the
-composer is a way to say one thing, and a queue nobody can see is a promise the page
-cannot keep. Sending with no session yet opens one first, so the first thing a person
-types is not lost to a missing step.
+180px and then scrolls. While a turn is running, sending text steers the running
+turn over the child's private control channel (`session.steer`, owned by
+[web-session-activity.md](web-session-activity.md) §4) — it is neither dropped
+nor queued behind an invisible queue. Sending with no session yet opens one
+first, so the first thing a person types is not lost to a missing step.
 
 Two keystrokes save a file and this one does not. The bar's `Ctrl` combinations belong
 to the model row ([web-models.md](web-models.md)); the composer takes the plain keys
@@ -79,11 +80,12 @@ page and the agent to disagree about what the file contains.
 ## 4. Stopping a turn
 
 While a turn runs, the composer's row carries a spinner that says it is thinking and a
-**Stop** button; `Esc` does the same. It is the TUI's `esc`.
+**Stop** button; `Esc` does the same. It is the TUI's `esc`. Sending text while it runs
+does not interrupt: it steers the live turn over `session.steer` (see
+[web-session-activity.md](web-session-activity.md) §4).
 
-It cannot be a protocol method. A turn owns the session for as long as it runs — the
-child is blocked inside `prompt.submit`, so a line sent now would sit unread until the
-turn it was meant to end had already ended. The page therefore asks the listener to
+Stopping cannot be a prompt protocol method: a line sent over `prompt.submit` would
+wait behind the turn it meant to end. So the page asks the listener to
 signal the child the way the terminal does (ADR-0019's reasoning, `surfaces.md` §7):
 
 ```

@@ -98,6 +98,13 @@ pub struct Child {
     /// permission channel of ADR-0019, kept apart from the bridge for the same reason as the
     /// pid — asking through the lock would wait for the turn it means to reach
     pub channel: Option<crate::PermissionChannel>,
+    /// Steering closure on the child's control channel, kept beside the bridge like
+    /// `channel` so steering a running turn never waits on the bridge lock
+    /// (`docs/design/web-session-activity.md` §4).
+    pub steer: Option<crate::SteerChannel>,
+    /// Unanswered approval requests on this child; a session waiting on a person's
+    /// decision is still active even between two exchanges.
+    pub approvals: usize,
 }
 
 /// Purpose: One workspace: its directory and the live session children running there.
@@ -124,6 +131,9 @@ pub struct State {
     pub workspaces: Vec<Workspace>,
     /// whether the persisted catalogue has been read back yet this run
     restored: bool,
+    /// Outbox senders for every connected tab, so `session.activity` reaches tabs that
+    /// did not start the turn (`docs/design/web-session-activity.md` §2).
+    pub activity_txs: Vec<(u64, std::sync::mpsc::Sender<Message>)>,
 }
 
 /// Purpose: What one tab is attached to: a workspace seat and the session it is on.
@@ -159,6 +169,7 @@ impl State {
         State {
             workspaces: Vec::new(),
             restored: false,
+            activity_txs: Vec::new(),
         }
     }
     /// Purpose: The index of the workspace for `dir`, adding it when unknown.
@@ -275,10 +286,26 @@ fn restore_workspaces(st: &mut State, home: &Path) -> Result<(), Error> {
 /// Up: `handle_ws` creates one per tab and hands clones to the turn threads.
 /// Down: `drain`, the only reader, on the read loop's thread.
 /// Verify: `cargo test -p loong-web` (`a_surface_answer_arrives_while_a_turn_is_running`).
+static NEXT_OUTBOX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Purpose: Mint a unique id for one browser loop's outbox.
+/// Contract: strictly increasing across all threads of this process.
+fn next_outbox_id() -> u64 {
+    NEXT_OUTBOX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
+/// Purpose: One browser loop's outgoing JSON-RPC channel plus its unique outbox id.
+/// Serves: sending replies, pushed lines and `session.activity` to one browser tab.
+/// Design: `docs/design/web-surface.md` §2, `docs/design/web-session-activity.md` §2.
+/// Up: `Outbox::text` and `State::activity_txs`.
+/// Down: `std::sync::mpsc::Sender<Message>`.
+/// Verify: `cargo test -p loong-web`.
 struct Outbox {
     /// Purpose: The lines waiting for the socket, in the order they were finished.
     tx: std::sync::mpsc::Sender<Message>,
+    /// Purpose: Unique per connected browser loop, so `except_outbox` can skip the caller.
+    id: u64,
 }
 
 impl Outbox {
@@ -345,7 +372,14 @@ pub fn handle_ws(
     // messages; a read that waited forever would starve the outbox, hence the timeout.
     // `read` keeps a half-received frame across a timeout, so no message is lost.
     let (tx, rx) = std::sync::mpsc::channel();
-    let out = Outbox { tx };
+    let outbox_id = next_outbox_id();
+    if let Ok(mut st) = state.lock() {
+        st.activity_txs.push((outbox_id, tx.clone()));
+    }
+    let out = Outbox {
+        tx: tx.clone(),
+        id: outbox_id,
+    };
     socket
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_millis(20)))
@@ -590,7 +624,11 @@ pub fn run_sse(
     models: &dyn crate::ModelSetup,
 ) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let out = Outbox { tx };
+    let outbox_id = next_outbox_id();
+    if let Ok(mut st) = state.lock() {
+        st.activity_txs.push((outbox_id, tx.clone()));
+    }
+    let out = Outbox { tx, id: outbox_id };
     let mut transport = SseTransport {
         client,
         inbound,
@@ -792,7 +830,9 @@ fn dispatch_surface(
                             if let Some(id) = entry.get("id").and_then(Value::as_str) {
                                 let live = w.children.get(id);
                                 entry["running"] = json!(live.is_some());
-                                entry["busy"] = json!(live.and_then(|c| c.busy).is_some());
+                                entry["busy"] = json!(live.map(child_is_active).unwrap_or(false));
+                                entry["awaiting_approval"] =
+                                    json!(live.map(|c| c.approvals > 0).unwrap_or(false));
                             }
                         }
                         json!({
@@ -811,7 +851,22 @@ fn dispatch_surface(
         }
         "session.list" => {
             let dir = seat_dir(state, tab.seat)?;
-            let entries = sessions::list(&sessions::client_root(), &dir);
+            let entries = {
+                let st = lock(state)?;
+                let mut entries = sessions::list(&sessions::client_root(), &dir);
+                if let Some(w) = st.workspaces.get(tab.seat) {
+                    for entry in &mut entries {
+                        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                            let live = w.children.get(id);
+                            entry["running"] = json!(live.is_some());
+                            entry["busy"] = json!(live.map(child_is_active).unwrap_or(false));
+                            entry["awaiting_approval"] =
+                                json!(live.map(|c| c.approvals > 0).unwrap_or(false));
+                        }
+                    }
+                }
+                entries
+            };
             reply(out, id, json!({"sessions": entries}))?;
             Ok(SurfaceCall::Sessions)
         }
@@ -824,6 +879,7 @@ fn dispatch_surface(
             // `unknown session ""` against a child holding "default" (web-surface.md §2, §3).
             let open = params
                 .get("open")
+                .or_else(|| params.get("session_id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error("session.open needs an open id".to_string()))?;
             if let Some(index) = params.get("workspace").and_then(Value::as_u64) {
@@ -840,6 +896,12 @@ fn dispatch_surface(
             sessions::known(&sessions::client_root(), &dir, open)?;
             let session_id = ensure_child(state, tab.seat, home, Some(open), start_session)?;
             tab.attached = Some(session_id.clone());
+            let busy = lock(state)?
+                .workspaces
+                .get(tab.seat)
+                .and_then(|w| w.children.get(&session_id))
+                .map(child_is_active)
+                .unwrap_or(false);
             // An arrangement belongs to the models of one session; another session's list
             // has its own, and carrying the old order over would reorder by accident.
             tab.model_order = None;
@@ -850,6 +912,7 @@ fn dispatch_surface(
                     "session_id": session_id,
                     "session": {"id": session_id, "title": Value::Null},
                     "attached": true,
+                    "busy": busy,
                     "events": [],
                 }),
             )?;
@@ -1099,6 +1162,39 @@ fn dispatch_surface(
                     "applies": "at the running turn's next step",
                 }),
             )?;
+            Ok(SurfaceCall::Permissions)
+        }
+        "session.steer" => {
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error("session.steer needs non-empty text".to_string()))?;
+            let named = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| tab.attached.clone())
+                .ok_or_else(|| Error("no session to steer: open a session first".to_string()))?;
+            // Take only the closure and the live flag, never the bridge lock, so this
+            // returns while the turn holds the child (`web-session-activity.md` §4).
+            let steer = {
+                let st = lock(state)?;
+                let child = st
+                    .workspaces
+                    .iter()
+                    .flat_map(|w| w.children.get(&named))
+                    .next()
+                    .ok_or_else(|| Error(format!("no live session {named} is running")))?;
+                child
+                    .steer
+                    .clone()
+                    .ok_or_else(|| Error("steering is unavailable for this session".to_string()))?
+            };
+            steer(text).map_err(Error)?;
+            reply(out, id, json!({"ok": true, "session_id": named}))?;
             Ok(SurfaceCall::Permissions)
         }
         "session.replay" => {
@@ -1443,12 +1539,11 @@ fn forward(
             .map(|c| c.session.clone())
             .ok_or_else(|| "the session has no live child".to_string())?
     };
-    // A prompt keeps this child busy until its response comes back: the page renders
-    // that as "running", and `/api/interrupt` uses it to name the child to signal
-    // (web-surface.md §3).
-    let busy = method == "prompt.submit";
+    // A prompt — or an approval resuming one — keeps this child busy until its exchange
+    // returns (`docs/design/web-session-activity.md` §2).
+    let busy = method == "prompt.submit" || method == "approval.respond";
     if busy {
-        set_busy(state, tab.seat, &child_id, id.as_u64());
+        set_busy(state, tab.seat, &child_id, id.as_u64(), Some(out.id));
     }
     // A `model.list` answer is the one line the surface edits: the tab may have arranged
     // the slots with ctrl+left / ctrl+right, and the session answers in declaration order
@@ -1463,6 +1558,7 @@ fn forward(
         busy,
     };
     let state_for_turn = Arc::clone(state);
+    let outbox_id = out.id;
     let out = out.clone();
     // Named before the turn is moved into its thread: a thread that cannot start still
     // has to clear the busy flag it just set.
@@ -1477,7 +1573,7 @@ fn forward(
         .map(|_| ())
         .map_err(|e| {
             if busy {
-                set_busy(state, seat, &child, None);
+                set_busy(state, seat, &child, None, Some(outbox_id));
             }
             format!("starting the turn: {e}")
         })
@@ -1523,7 +1619,29 @@ fn exchange_turn(state: &Arc<Mutex<State>>, turn: &Turn, out: &Outbox, id: Value
         Ok(mut session) => {
             let varied = &turn.arranged;
             let method = turn.method.as_str();
+            let seat = turn.seat;
+            let child_id = turn.child_id.clone();
+            let turn_state = state.clone();
             session.exchange(&turn.line, &mut |answer| {
+                // Track pending approvals for the rail's amber waiting state
+                // (`docs/design/web-session-activity.md` §2), without holding any lock on I/O.
+                let approval_delta = approval_event_delta(&answer);
+                if approval_delta != 0 {
+                    if let Ok(mut st) = turn_state.lock() {
+                        if let Some(c) = st
+                            .workspaces
+                            .get_mut(seat)
+                            .and_then(|w| w.children.get_mut(&child_id))
+                        {
+                            if approval_delta > 0 {
+                                c.approvals += 1;
+                            } else {
+                                c.approvals = c.approvals.saturating_sub(1);
+                            }
+                        }
+                    }
+                    broadcast_child_activity(&turn_state, seat, &child_id, Some(out.id));
+                }
                 // Straight through, marked with whose line it is so the page can leave
                 // the chat of a session it has switched away from alone
                 // (web-surface.md §3).
@@ -1540,7 +1658,7 @@ fn exchange_turn(state: &Arc<Mutex<State>>, turn: &Turn, out: &Outbox, id: Value
         failure = Some(e);
     }
     if turn.busy {
-        set_busy(state, turn.seat, &turn.child_id, None);
+        set_busy(state, turn.seat, &turn.child_id, None, Some(out.id));
     }
     let Some(e) = failure else {
         return;
@@ -1593,7 +1711,14 @@ fn tag_line(line: &str, session: &str) -> String {
 /// Up: `forward` before the thread starts, `exchange_turn` when it ends.
 /// Down: `State::workspaces[seat].children[id].busy`.
 /// Verify: `cargo test -p loong-web` (`busy_`).
-fn set_busy(state: &Arc<Mutex<State>>, seat: usize, child_id: &str, request: Option<u64>) {
+fn set_busy(
+    state: &Arc<Mutex<State>>,
+    seat: usize,
+    child_id: &str,
+    request: Option<u64>,
+    except_outbox: Option<u64>,
+) {
+    let mut change = None;
     if let Ok(mut st) = state.lock() {
         if let Some(c) = st
             .workspaces
@@ -1601,8 +1726,120 @@ fn set_busy(state: &Arc<Mutex<State>>, seat: usize, child_id: &str, request: Opt
             .and_then(|w| w.children.get_mut(child_id))
         {
             c.busy = request;
+            let running = child_is_active(c);
+            let awaiting = c.approvals > 0;
+            let msg = activity_message(child_id, running, awaiting);
+            st.activity_txs.retain(|(id, sender)| {
+                Some(*id) == except_outbox || sender.send(msg.clone()).is_ok()
+            });
+            change = Some(());
         }
+        let _ = change;
     }
+}
+
+/// Purpose: Classify a child output line as an approval request (`1`), an approval
+/// decision (`-1`), or unrelated (`0`) for the pending-approval counter.
+/// Serves: `exchange_turn`'s sink and `session.activity` awaiting-approval state.
+/// Design: `docs/design/web-session-activity.md` §2.
+/// Up: `exchange_turn`.
+/// Down: `Child::approvals`.
+/// Verify: `cargo test -p loong-web approval_event_delta`.
+/// Contract: never panics on malformed JSON; only `approval.requested` / `approval.decided` match.
+fn approval_event_delta(line: &str) -> i32 {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return 0;
+    };
+    let top_method = v.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = v.get("params");
+    let nested_method = params
+        .and_then(|p| p.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let top_kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+    let params_kind = params
+        .and_then(|p| p.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_requested = [top_method, nested_method, top_kind, params_kind]
+        .iter()
+        .any(|k| *k == "approval.requested");
+    let is_decided = [top_method, nested_method, top_kind, params_kind]
+        .iter()
+        .any(|k| *k == "approval.decided");
+    if is_requested {
+        1
+    } else if is_decided {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Purpose: Whether a child is still working for the user, either mid-exchange or waiting
+/// on an approval decision that belongs to the in-flight turn.
+/// Serves: `session.tree`, `session.list` and `session.activity`.
+/// Design: `docs/design/web-session-activity.md` §2.
+/// Up: `session.tree`, `session.list`, `broadcast_child_activity` and `set_busy`.
+/// Down: `Child::busy` and `Child::approvals`.
+/// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+/// Contract: true while an exchange is in flight (`busy.is_some()`) or an approval is unanswered.
+fn child_is_active(c: &Child) -> bool {
+    c.busy.is_some() || c.approvals > 0
+}
+
+/// Purpose: The `session.activity` notification line broadcast to every tab.
+/// Serves: cross-tab session activity updates.
+/// Design: `docs/design/web-session-activity.md` §2.
+/// Up: `set_busy` and `broadcast_child_activity`.
+/// Down: `activity_txs` mpsc senders.
+/// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+/// Contract: JSON-RPC notification with `method: "session.activity"` and params
+/// `session_id`, `busy`, `running`, `awaiting_approval`.
+fn activity_message(session_id: &str, running: bool, awaiting_approval: bool) -> Message {
+    Message::text(
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session.activity",
+            "params": {
+                "session_id": session_id,
+                "busy": running,
+                "running": running,
+                "awaiting_approval": awaiting_approval,
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Purpose: Re-read a child's activity under the lock and push `session.activity` to all tabs.
+/// Serves: approval request/decision tracking in `exchange_turn`.
+/// Design: `docs/design/web-session-activity.md` §2.
+/// Up: `exchange_turn`.
+/// Down: `State::activity_txs`.
+/// Verify: `cargo test -p loong-web`.
+/// Contract: never holds the state lock across socket I/O; prunes closed outboxes.
+fn broadcast_child_activity(
+    state: &Arc<Mutex<State>>,
+    seat: usize,
+    child_id: &str,
+    except_outbox: Option<u64>,
+) {
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let Some(c) = guard
+        .workspaces
+        .get(seat)
+        .and_then(|w| w.children.get(child_id))
+    else {
+        return;
+    };
+    let msg = activity_message(child_id, child_is_active(c), c.approvals > 0);
+    guard
+        .activity_txs
+        .retain(|(id, sender)| Some(*id) == except_outbox || sender.send(msg.clone()).is_ok());
 }
 
 /// Purpose: Make sure the workspace's session `session` has a live child, starting one if
@@ -1641,6 +1878,7 @@ fn ensure_child(
         session: child,
         session_id: id,
         channel,
+        steer,
     } = start_session(&dir, session).map_err(Error)?;
     // Asked now, while nothing else can hold the bridge: `pid()` on a session whose turn
     // is running would wait for that turn to end, which is exactly the wait a Stop button
@@ -1653,6 +1891,8 @@ fn ensure_child(
             busy: None,
             pid,
             channel,
+            steer,
+            approvals: 0,
         },
     );
     Ok(id)
@@ -1677,7 +1917,7 @@ pub fn busy_child(
         .map_err(|_| "the state is poisoned".to_string())?;
     for workspace in &st.workspaces {
         for (id, child) in &workspace.children {
-            if child.busy.is_none() {
+            if !child_is_active(child) {
                 continue;
             }
             if let Some(wanted) = session_id {
@@ -1782,6 +2022,7 @@ mod tests {
                 session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                 session_id: id,
                 channel: None,
+                steer: None,
             })
         };
         (factory, seen)
@@ -1809,6 +2050,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -1857,6 +2099,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
                 models,
@@ -2144,6 +2387,7 @@ mod tests {
                             })) as Arc<Mutex<dyn Session>>,
                             session_id: id,
                             channel: None,
+                            steer: None,
                         })
                     }),
                     Arc::new(setup),
@@ -2256,6 +2500,7 @@ mod tests {
                             })) as Arc<Mutex<dyn Session>>,
                             session_id: id,
                             channel: None,
+                            steer: None,
                         })
                     }),
                     Arc::new(OrderSink {
@@ -2579,6 +2824,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Broken)) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -2696,6 +2942,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -2778,6 +3025,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3008,6 +3256,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3113,6 +3362,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3175,6 +3425,476 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    /// Purpose: `child_is_active` treats an open exchange or an unanswered approval as active.
+    #[test]
+    fn child_is_active_covers_exchanges_and_open_approvals() {
+        let child = Child {
+            session: Arc::new(Mutex::new(StubSession)),
+            busy: None,
+            pid: Some(4242),
+            channel: None,
+            steer: None,
+            approvals: 0,
+        };
+        assert!(!child_is_active(&child));
+        assert_eq!(
+            approval_event_delta(r#"{"method":"event","params":{"kind":"approval.requested"}}"#),
+            1
+        );
+        assert_eq!(approval_event_delta(r#"{"kind":"approval.decided"}"#), -1);
+        assert_eq!(approval_event_delta("not json"), 0);
+    }
+
+    /// Purpose: Minimal `Session` stub whose turns complete immediately.
+    /// Serves: `approval_respond_marks_child_busy` baseline session.
+    /// Design: `docs/design/web-session-activity.md` §7.
+    /// Up: `open_test_ws` tests in this module.
+    /// Down: `Session::exchange`.
+    /// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+    struct StubSession;
+    impl Session for StubSession {
+        /// Purpose: answer a test exchange with no extra tool calls.
+        /// Contract: always returns `Ok(())` without touching `sink`.
+        fn exchange(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(String) -> Result<(), String>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Purpose: A connected test WebSocket over TCP.
+    /// Serves: browser-socket simulation in activity tests.
+    /// Design: `docs/design/web-session-activity.md` §7.
+    /// Up: `open_test_ws` and socket helpers below.
+    /// Down: `tungstenite::WebSocket<TcpStream>`.
+    /// Verify: `cargo test -p loong-web`.
+    type TestWs = tungstenite::WebSocket<TcpStream>;
+
+    /// Purpose: Open a token-authenticated WebSocket against a test listener.
+    /// Contract: sets a 3-second read timeout on the underlying TCP stream.
+    fn open_test_ws(addr: std::net::SocketAddr, token: &str) -> TestWs {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let req = format!("ws://{addr}/ws?token={token}")
+            .into_client_request()
+            .unwrap();
+        let (ws, _) = tungstenite::client(req, tcp).unwrap();
+        ws
+    }
+
+    /// Purpose: Set read timeout and blocking mode on a test socket.
+    /// Contract: resets nonblocking to false first so a timeout always takes effect.
+    fn sock_timeout(sock: &TestWs, dur: Option<std::time::Duration>) {
+        sock.get_ref().set_nonblocking(false).unwrap();
+        sock.get_ref().set_read_timeout(dur).unwrap();
+    }
+
+    /// Purpose: Put a test socket into non-blocking mode for draining pending frames.
+    /// Contract: clears any read timeout before enabling nonblocking.
+    fn sock_nonblocking(sock: &TestWs) {
+        sock.get_ref().set_read_timeout(None).unwrap();
+        sock.get_ref().set_nonblocking(true).unwrap();
+    }
+
+    /// Purpose: Read every currently queued JSON frame without blocking.
+    /// Serves: collecting broadcasts for a test tab between requests.
+    /// Design: `docs/design/web-session-activity.md` §7.
+    /// Up: `approval_respond_marks_child_busy_and_notifies_other_tabs` and steer tests.
+    /// Down: `TestWs` read in non-blocking mode.
+    /// Verify: `cargo test -p loong-web`.
+    /// Contract: restores a 2-second blocking read timeout before returning.
+    fn drain_ws(sock: &mut TestWs) -> Vec<Value> {
+        sock_nonblocking(sock);
+        let mut out = Vec::new();
+        while let Ok(m) = sock.read() {
+            if let Ok(v) =
+                serde_json::from_str::<Value>(&m.into_text().unwrap_or_default().to_string())
+            {
+                out.push(v);
+            }
+        }
+        sock_timeout(sock, Some(std::time::Duration::from_secs(2)));
+        out
+    }
+
+    /// Purpose: Send one JSON-RPC request and read until its matching response arrives.
+    /// Serves: synchronous RPC assertions from a test socket.
+    /// Design: `docs/design/web-surface.md` §2, `docs/design/web-session-activity.md` §7.
+    /// Up: `session_tree`, `approval_respond_marks_child_busy` tests and steer tests.
+    /// Down: `TestWs` send and read.
+    /// Verify: `cargo test -p loong-web`.
+    /// Contract: skips notifications and other ids, restores blocking mode after.
+    fn rpc_ws(sock: &mut TestWs, req: Value) -> Value {
+        let id = req["id"].clone();
+        sock_timeout(sock, Some(std::time::Duration::from_secs(3)));
+        sock.send(Message::text(req.to_string())).unwrap();
+        let answer = loop {
+            let v: Value =
+                serde_json::from_str(&sock.read().unwrap().into_text().unwrap()).unwrap();
+            if v.get("id") == Some(&id) {
+                break v;
+            }
+        };
+        sock_timeout(sock, None);
+        answer
+    }
+
+    /// Purpose: Query `session.tree` and return one session's `busy` flag within 500 ms.
+    /// Serves: polling a child's busy flag from a second tab in activity tests.
+    /// Design: `docs/design/web-session-activity.md` §2.
+    /// Up: `approval_respond_marks_child_busy_and_notifies_other_tabs`.
+    /// Down: `session.tree` over `TestWs`.
+    /// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+    /// Contract: ignores non-matching frames and returns `None` on timeout.
+    fn tree_busy_for(sock: &mut TestWs, sid: &str) -> Option<bool> {
+        let req_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        sock_timeout(sock, Some(std::time::Duration::from_millis(500)));
+        sock.send(Message::text(
+            json!({"jsonrpc":"2.0","id":req_id,"method":"session.tree","params":{}}).to_string(),
+        ))
+        .unwrap();
+        let mut found = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match sock.read() {
+                Ok(m) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(
+                        &m.into_text().unwrap_or_default().to_string(),
+                    ) {
+                        if v.get("id") == Some(&json!(req_id)) {
+                            for w in v["result"]["workspaces"].as_array().into_iter().flatten() {
+                                for s in w["sessions"].as_array().into_iter().flatten() {
+                                    if s["id"] == json!(sid) {
+                                        found = s["busy"].as_bool();
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        sock_timeout(sock, None);
+        found
+    }
+
+    /// Purpose: a turn resumed by `approval.respond` marks the session busy and broadcasts
+    /// `session.activity` to other tabs until the resumed exchange actually returns.
+    #[test]
+    fn approval_respond_marks_child_busy_and_notifies_other_tabs() {
+        let _guard = HOME_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("loong-appr-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home_dir = base.join("home");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("LOONGAGENT_HOME", &home_dir);
+
+        /// Purpose: Session stub that holds `prompt.submit` and `approval.respond` until released.
+        /// Serves: verifying two exchanges on one child serialize on the child lock.
+        /// Design: `docs/design/web-session-activity.md` §7.
+        /// Up: `approval_respond_marks_child_busy_and_notifies_other_tabs`.
+        /// Down: `Session::exchange` and `gate` mutex.
+        /// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+        struct Gated {
+            gate: std::sync::Arc<Mutex<bool>>,
+        }
+        impl Session for Gated {
+            /// Purpose: block on `gate` for turn-owning methods, answer every call once released.
+            /// Serves: holding a child's session lock across `prompt.submit` and `approval.respond`.
+            /// Design: `docs/design/web-session-activity.md` §7.
+            /// Up: `Session` trait implementation on `Gated`.
+            /// Down: `gate` mutex and the caller's `sink`.
+            /// Verify: `cargo test -p loong-web approval_respond_marks_child_busy`.
+            /// Contract: emits one JSON-RPC result line on `sink` carrying the request's id.
+            fn exchange(
+                &mut self,
+                line: &str,
+                sink: &mut dyn FnMut(String) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let req: Value = serde_json::from_str(line).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                if method == "prompt.submit" || method == "approval.respond" {
+                    while !*self.gate.lock().unwrap() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                sink(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"session_id":"s-gated","ok":true}})
+                        .to_string(),
+                )?;
+                Ok(())
+            }
+        }
+
+        let gate = std::sync::Arc::new(Mutex::new(false));
+        let (listener, addr) = bind("127.0.0.1", 0).unwrap();
+        let token = crate::random_token().unwrap();
+        let for_server = token.clone();
+        let home = workspace.clone();
+        let gate_for_server = gate.clone();
+        std::thread::spawn(move || {
+            serve_web(
+                listener,
+                for_server,
+                home,
+                Arc::new(move |_: &Path, session: Option<&str>| {
+                    let id = session.unwrap_or("s-gated").to_string();
+                    Ok(crate::Started {
+                        session: Arc::new(Mutex::new(Gated {
+                            gate: gate_for_server.clone(),
+                        })) as Arc<Mutex<dyn Session>>,
+                        session_id: id,
+                        channel: None,
+                        steer: None,
+                    })
+                }),
+            );
+        });
+        let mut tab1 = open_test_ws(addr, &token);
+        let mut tab2 = open_test_ws(addr, &token);
+
+        rpc_ws(
+            &mut tab1,
+            json!({"jsonrpc":"2.0","id":1,"method":"session.open","params":{"session_id":"s-gated"}}),
+        );
+        drain_ws(&mut tab2);
+        sock_timeout(&tab1, None);
+        tab1.send(Message::text(json!({"jsonrpc":"2.0","id":10,"method":"prompt.submit","params":{"session_id":"s-gated","text":"go"}}).to_string())).unwrap();
+
+        let mut saw_prompt_running = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !saw_prompt_running {
+            for v in drain_ws(&mut tab2) {
+                if v["method"] == json!("session.activity")
+                    && v["params"]["session_id"] == json!("s-gated")
+                    && v["params"]["running"] == json!(true)
+                {
+                    saw_prompt_running = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_prompt_running,
+            "tab2 must hear session.activity running:true when prompt starts"
+        );
+
+        *gate.lock().unwrap() = true;
+        let got_reply = loop {
+            sock_timeout(&tab1, Some(std::time::Duration::from_millis(300)));
+            match tab1.read() {
+                Ok(m) => {
+                    let v: Value = serde_json::from_str(&m.into_text().unwrap()).unwrap();
+                    if v.get("id") == Some(&json!(10)) {
+                        break true;
+                    }
+                }
+                Err(_) => break false,
+            }
+        };
+        assert!(got_reply, "prompt reply arrives after gate opens");
+        drain_ws(&mut tab2);
+
+        *gate.lock().unwrap() = false;
+        tab1.get_ref().set_nonblocking(false).unwrap();
+        tab1.get_ref().set_read_timeout(None).unwrap();
+        tab1.send(Message::text(json!({"jsonrpc":"2.0","id":20,"method":"approval.respond","params":{"session_id":"s-gated","request_id":"r1","decision":"once"}}).to_string())).unwrap();
+
+        let mut saw_approval_running = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !saw_approval_running {
+            for v in drain_ws(&mut tab2) {
+                if v["method"] == json!("session.activity")
+                    && v["params"]["session_id"] == json!("s-gated")
+                    && v["params"]["running"] == json!(true)
+                {
+                    saw_approval_running = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_approval_running,
+            "approval.respond must broadcast session.activity running:true while it runs"
+        );
+        let idle_busy = tree_busy_for(&mut tab2, "s-gated");
+        let _ = idle_busy;
+
+        *gate.lock().unwrap() = true;
+        let mut saw_resumed_idle = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !saw_resumed_idle {
+            for v in drain_ws(&mut tab2) {
+                if v["method"] == json!("session.activity")
+                    && v["params"]["session_id"] == json!("s-gated")
+                    && v["params"]["running"] == json!(false)
+                {
+                    saw_resumed_idle = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_resumed_idle,
+            "tab2 must hear session.activity running:false when resumed turn ends"
+        );
+
+        drop(tab1);
+        drop(tab2);
+        std::env::remove_var("LOONGAGENT_HOME");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Purpose: `session.steer` reaches a running child's control-channel steer closure
+    /// without locking the bridge, and reports readable errors when it cannot steer.
+    #[test]
+    fn session_steer_reaches_running_child_without_bridge_lock() {
+        let _guard = HOME_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("loong-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home_dir = base.join("home");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("LOONGAGENT_HOME", &home_dir);
+
+        /// Purpose: Session stub that holds a turn for 900 ms and signals when it starts.
+        /// Serves: proving `session.steer` bypasses the turn lock while a turn runs.
+        /// Design: `docs/design/web-session-activity.md` §7.
+        /// Up: `session_steer_reaches_running_child_without_bridge_lock`.
+        /// Down: `Session::exchange` and `entered` sender.
+        /// Verify: `cargo test -p loong-web session_steer_reaches_running_child`.
+        struct Holding {
+            entered: std::sync::mpsc::Sender<()>,
+        }
+        impl Session for Holding {
+            /// Purpose: sleep on `prompt.submit`, notify `entered`, then answer on `sink`.
+            /// Serves: simulating a child occupied by a slow running turn.
+            /// Design: `docs/design/web-session-activity.md` §7.
+            /// Up: `Session` trait implementation on `Holding`.
+            /// Down: `entered` channel and the caller's `sink`.
+            /// Verify: `cargo test -p loong-web session_steer_reaches_running_child`.
+            /// Contract: emits one JSON-RPC result line on `sink` carrying the request's id.
+            fn exchange(
+                &mut self,
+                line: &str,
+                sink: &mut dyn FnMut(String) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let req: Value = serde_json::from_str(line).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                if method == "prompt.submit" {
+                    let _ = self.entered.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                }
+                sink(json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}).to_string())?;
+                Ok(())
+            }
+        }
+
+        let steered: std::sync::Arc<Mutex<Vec<String>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (listener, addr) = bind("127.0.0.1", 0).unwrap();
+        let token = crate::random_token().unwrap();
+        let for_server = token.clone();
+        let home = workspace.clone();
+        let steered_for_server = steered.clone();
+        std::thread::spawn(move || {
+            serve_web(
+                listener,
+                for_server,
+                home,
+                Arc::new(move |_: &Path, session: Option<&str>| {
+                    let id = session.unwrap_or("s-live").to_string();
+                    let steered_clone = steered_for_server.clone();
+                    let steer_fn: crate::SteerChannel = std::sync::Arc::new(move |text: &str| {
+                        steered_clone.lock().unwrap().push(text.to_string());
+                        Ok(())
+                    });
+                    Ok(crate::Started {
+                        session: Arc::new(Mutex::new(Holding {
+                            entered: entered_tx.clone(),
+                        })) as Arc<Mutex<dyn Session>>,
+                        session_id: id,
+                        channel: None,
+                        steer: Some(steer_fn),
+                    })
+                }),
+            );
+        });
+        let mut sock = open_test_ws(addr, &token);
+        rpc_ws(
+            &mut sock,
+            json!({"jsonrpc":"2.0","id":1,"method":"session.open","params":{"session_id":"s-live"}}),
+        );
+        sock_timeout(&sock, None);
+        sock.send(Message::text(json!({"jsonrpc":"2.0","id":2,"method":"prompt.submit","params":{"session_id":"s-live","text":"start"}}).to_string())).unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("turn started holding bridge");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Steer mid-turn on this SAME socket: must answer promptly even though bridge is locked.
+        sock.get_ref().set_nonblocking(false).unwrap();
+        sock.get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_millis(400)))
+            .unwrap();
+        sock.send(Message::text(json!({"jsonrpc":"2.0","id":3,"method":"session.steer","params":{"session_id":"s-live","text":"先给我结论"}}).to_string())).unwrap();
+        let mut answer_v = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < deadline {
+            match sock.read() {
+                Ok(m) => {
+                    let v: Value = serde_json::from_str(&m.into_text().unwrap()).unwrap();
+                    if v.get("id") == Some(&json!(3)) {
+                        answer_v = Some(v);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let v = answer_v.expect("session.steer answered within 400ms without blocking on bridge");
+        assert!(v.get("error").is_none(), "steer should succeed: {v}");
+        assert_eq!(
+            steered.lock().unwrap().as_slice(),
+            &["先给我结论".to_string()]
+        );
+
+        // Unknown session returns a clear error.
+        sock.get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        sock.send(Message::text(json!({"jsonrpc":"2.0","id":4,"method":"session.steer","params":{"session_id":"s-nope","text":"hi"}}).to_string())).unwrap();
+        let mut err_got = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(m) = sock.read() {
+                let v: Value = serde_json::from_str(&m.into_text().unwrap()).unwrap();
+                if v.get("id") == Some(&json!(4)) {
+                    err_got = v.get("error").is_some();
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(err_got, "expected error for unknown session");
+
+        std::env::remove_var("LOONGAGENT_HOME");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// Purpose: `session.new {workspace}` starts the session in the workspace it names, not
     /// in the tab's seat, so the `＋` on any rail row adds to that row's workspace.
     /// Serves: the `session.new` branch of `dispatch_surface`.
@@ -3216,6 +3936,7 @@ mod tests {
                         session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
             )
@@ -3379,6 +4100,7 @@ mod tests {
                             as Arc<Mutex<dyn Session>>,
                         session_id: id,
                         channel: None,
+                        steer: None,
                     })
                 }),
                 Arc::new(crate::NoModelSetup),
@@ -3554,6 +4276,7 @@ mod tests {
                 session: Arc::new(Mutex::new(Silent)) as Arc<Mutex<dyn Session>>,
                 session_id: "s1".to_string(),
                 channel: None,
+                steer: None,
             })
         });
         let (mut socket, _) = tungstenite::connect(
@@ -3660,6 +4383,7 @@ mod tests {
                 session: Arc::new(Mutex::new(Working)) as Arc<Mutex<dyn Session>>,
                 session_id: "s-1".to_string(),
                 channel: None,
+                steer: None,
             })
         });
         let (mut socket, _) = tungstenite::connect(
@@ -3753,6 +4477,7 @@ mod tests {
                         Ok(())
                     }
                 })),
+                steer: None,
             })
         });
         let (mut socket, _) = tungstenite::connect(
@@ -3845,7 +4570,10 @@ mod tests {
 
         // 2. Queue a reply in the outbox (Outbox holds the sender, like run_sse builds it) and
         //    run the transport's drain step: it must reach the open SSE subscriber.
-        let outbox = crate::app::Outbox { tx: out_tx };
+        let outbox = crate::app::Outbox {
+            tx: out_tx,
+            id: next_outbox_id(),
+        };
         outbox
             .text(r#"{"jsonrpc":"2.0","id":8,"result":{"workspaces":[]}}"#.to_string())
             .expect("queue reply");

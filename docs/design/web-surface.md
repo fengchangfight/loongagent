@@ -60,11 +60,9 @@ Deleting removes files: no trash, and the button says so.
 
 ## 3. One child per session — concurrent, never killed on switch
 
-The surface keys its server children by **(workspace, session)**, not by workspace. Each
-open session gets its own `loongagent server --stdio` child, bound to it with
-`--session <id>` (`ChildTransport::spawn` reads the session out of the launch `Args`), and
-that child is the file `loongagent web` is **running**, not the path it was launched as, so
-a rebuild under a live portal cannot strand the next session. Two sessions in one
+Children are keyed by **(workspace, session)**, not by workspace. Each open session gets
+its own `loongagent server --stdio` child, bound with `--session <id>` (the file
+`loongagent web` is running, so a rebuild under a live portal cannot strand it). Two sessions in one
 workspace run as two children, **side by side and alive at the same time**.
 
 This makes the server's single-session guard irrelevant: a child holds one `session_id`
@@ -147,8 +145,8 @@ Three regions, all fed by the event stream:
   ADR-0020, ADR-0022). A turn owns the session's bridge, so the flip cannot ride it: the
   surface reaches a running child over ADR-0019's control channel and answers at once
   with `queued: false` and when it lands; with no channel it forwards, landing at the end.
-- **Session rail** — the two-level tree of §2: the home workspace first, then added workspaces, each
-  expanding to its sessions **newest started first**, with new/delete/copy. Its head is the
+- **Session rail** — the two-level tree of §2: home first, then added workspaces,
+  expanding to **newest started first**, with new/delete/copy. Its head is the
   **add-workspace button** of §1, which opens the picker. Every workspace row also carries
   its own **＋ 新会话**, so the row is the target and the page says where a session goes by
   where the button sits; clicking it moves the chat there as it starts. Copy puts the id on
@@ -159,7 +157,8 @@ Three regions, all fed by the event stream:
   not when a session is opened (which writes its start records) nor when an old one is
   talked in. The "几分钟前" label reads the latest conversational `time_ms`, those start
   records excluded. Switching is never refused: a working session keeps working off
-  screen, and running belongs to the session on screen, not to the page.
+  screen; running belongs to the session, not the page. Row status and the per-row stop
+  button follow [web-session-activity.md](web-session-activity.md) §3.
 - **Chat** — the transcript, drawn from the session log and nothing else: the user's
   own message arrives as a `message.appended` with `role: "user"` like any other
   event, so drawing it at send time would show it twice. A turn is one block holding
@@ -209,9 +208,10 @@ Three regions, all fed by the event stream:
   open and ends with its answer. The transcript is one column against the **left** edge,
   the pane less a margin: a centred chat reads as a document.
 
-- **Stop** — while a turn runs the composer's row carries a spinner and a **Stop** button
-  (`Esc` too): the TUI's `esc`, sent as `POST /api/interrupt` because a busy session reads
-  no line. [web-composer.md](web-composer.md) §4 owns it, §5 the spinner a dead wire ends.
+- **Stop and activity** — running state, steering mid-turn, and Stop (solid red **停止**
+  button, `Esc`, and per-row stop icon) follow
+  [web-session-activity.md](web-session-activity.md) §2–§5: `/api/interrupt` signals the
+  child ([web-composer.md](web-composer.md) §4).
 
 The transcript's vocabulary is the protocol's, and a test holds the page to it: every
 event kind the page switches on must be one `loong_schema::generated::EVENT_KINDS`
@@ -234,10 +234,10 @@ the composer's ranked file list behind `@` ([web-composer.md](web-composer.md) �
 `/api/interrupt` ([web-composer.md](web-composer.md) §4), the one route that is not a read —
 a thread per connection like the socket's, so neither waits on the other. §1's catalogue
 rides the socket (`workspace.list`/`add`/`close`) and persists to `workspaces.json`; there
-is no `/api/workspaces` route. Surface-local socket methods are `session.tree`, the rail in
-one call with every workspace's sessions nested and flagged live/busy, `session.replay`
-(§3), §6's `model.*` reads, `model.reorder` (§4), and `stats.usage` — every log's
-`cost.recorded` summed for the banner's 统计 view ([web-stats.md](web-stats.md)).
+is no `/api/workspaces` route. Surface-local socket methods are `session.tree` (the rail, with `live` = child open
+and `busy` / `awaiting_approval` from activity), `session.replay` (§3),
+`session.steer` ([web-session-activity.md](web-session-activity.md) §4), `model.*`,
+`model.reorder` (§4), and `stats.usage` ([web-stats.md](web-stats.md)).
 
 `--session` and `--new` no longer pre-select a session: the surface starts empty, and the
 launch directory is all `loongagent web` fixes.

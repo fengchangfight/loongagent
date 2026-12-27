@@ -20,7 +20,6 @@ const state = {
   seq: 0,                // next request id
   drawnTo: 0,            // the highest event seq this transcript already holds
   pending: new Map(),    // id → {resolve, reject}
-  token: null,
 
   workspaces: [],        // from session.tree: each carries its sessions
   seat: 0,               // the workspace this tab sits on
@@ -154,7 +153,7 @@ async function stopTurn() {
   setStatus("正在中断…");
   try {
     const answer = await fetch(
-      `/api/interrupt?token=${encodeURIComponent(state.token)}`,
+      `/api/interrupt${tokenQuery("?")}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -208,19 +207,27 @@ function linkLost(why) {
  * server tells us which by answering `/web-transport` at boot; SSE clears the
  * proxies a WebSocket upgrade can trip on (web-cloud-host.md D2). */
 let webTransport = "websocket";
+// `loongagent web` never needs a token (`surfaces.md` §4). The research surface
+// (`loongagent reverse`) still prints `#token=` links for its chat tab, so when —
+// and only when — the address bar already carries one, pass it along. Its absence
+// is never an error.
+const urlToken = (location.hash.match(/(?:^#|&)token=([^&]+)/) || [])[1] || "";
+const tokenQuery = (sep) => (urlToken ? `${sep}token=${encodeURIComponent(urlToken)}` : "");
 
 function connect() {
-  const token = (location.hash.match(/token=([0-9a-f]+)/) || [])[1];
-  if (!token) {
-    setStatus("网址里没有 token——请用 `loongagent web` 打印的那个网址打开", "bad");
-    return;
-  }
-  state.token = token;
   // Ask the surface which transport it speaks before opening the socket: a cloud host
-  // behind a proxy may answer SSE only.
-  fetch(`/web-transport?token=${encodeURIComponent(token)}`)
-    .then((res) => res.json())
+  // behind a proxy may answer SSE only. Authentication is the `loong_auth` cookie set
+  // by /login — no `#token=` in the URL (surfaces.md §4).
+  fetch(`/web-transport${tokenQuery("?")}`, { redirect: "manual" })
+    .then((res) => {
+      if (res.type === "opaqueredirect" || res.status === 303 || (res.redirected && res.url.includes("/login"))) {
+        location.href = "/login";
+        return null;
+      }
+      return res.json();
+    })
     .then((body) => {
+      if (!body) return;
       webTransport = body.transport || "websocket";
       openSocket();
     })
@@ -236,7 +243,7 @@ function openSocket() {
     return;
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws?token=${state.token}`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery("?")}`);
   state.ws = ws;
 
   ws.onopen = () => {
@@ -255,7 +262,7 @@ function openSocket() {
 function openSse() {
   const clientId = Math.random().toString(36).slice(2);
   state.sseClientId = clientId;
-  const es = new EventSource(`/events?token=${encodeURIComponent(state.token)}&id=${clientId}`);
+  const es = new EventSource(`/events?id=${clientId}${tokenQuery("&")}`);
   state.es = es;
 
   es.onopen = () => {
@@ -274,7 +281,7 @@ function sendRequest(method, params) {
     state.pending.set(id, { resolve, reject });
     const line = JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} });
     if (webTransport === "sse") {
-      fetch(`/rpc?token=${encodeURIComponent(state.token)}&id=${state.sseClientId}`, {
+      fetch(`/rpc?id=${state.sseClientId}${tokenQuery("&")}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: line,
@@ -390,9 +397,9 @@ const picker = {
     dom.picker.classList.remove("open");
   },
   async go(dir) {
-    const url = dir
-      ? `/api/browse?token=${state.token}&dir=${encodeURIComponent(dir)}`
-      : `/api/browse?token=${state.token}`;
+    const url = (dir
+      ? `/api/browse?dir=${encodeURIComponent(dir)}`
+      : "/api/browse") + tokenQuery("?");
     const res = await fetch(url);
     const body = await res.json();
     if (!res.ok) {
@@ -2469,8 +2476,8 @@ function closeFilePicker() {
 
 async function askFiles(query) {
   const asked = ++filePicker.asked;
-  const url = `/api/files?token=${state.token}&seat=${state.seat}` +
-    `&q=${encodeURIComponent(query)}&limit=8`;
+  const url = `/api/files?seat=${state.seat}` +
+    `&q=${encodeURIComponent(query)}&limit=8${tokenQuery("&")}`;
   let body;
   try {
     const res = await fetch(url);

@@ -361,7 +361,10 @@ impl Args {
             .flat_map(|arg| {
                 if arg.starts_with("--") && arg.contains('=') {
                     let mut parts = arg.splitn(2, '=');
-                    vec![parts.next().unwrap().to_string(), parts.next().unwrap().to_string()]
+                    vec![
+                        parts.next().unwrap().to_string(),
+                        parts.next().unwrap().to_string(),
+                    ]
                 } else {
                     vec![arg.clone()]
                 }
@@ -469,8 +472,10 @@ impl Args {
                 }
                 "--web-transport" => {
                     i += 1;
-                    args.web_transport =
-                        rest.get(i).ok_or("--web-transport needs websocket|sse")?.clone();
+                    args.web_transport = rest
+                        .get(i)
+                        .ok_or("--web-transport needs websocket|sse")?
+                        .clone();
                 }
                 "--roster" => {
                     i += 1;

@@ -1,7 +1,7 @@
 //! Purpose: Serve the embedded browser page and bridge WebSocket lines to the same JSON-RPC server.
 //!
 //! # Contract
-//! - **Serves:** a browser surface that speaks exactly what the TUI speaks, with a token on the handshake (surfaces.md §4).
+//! - **Serves:** a browser surface that speaks exactly what the TUI speaks, `loongagent web` guarded by a login cookie (or loopback Origin check), never a URL token; `serve_with` keeps the token handshake for `loongagent reverse` (surfaces.md §4).
 //! - **Design:** `docs/design/web-surface.md` (ADR-0009).
 //! - **Upstream:** `loongagent web` serves it; a browser opens the page and the socket.
 //! - **Downstream:** `Session`, `tungstenite`, the TCP listener and the embedded page.
@@ -314,13 +314,13 @@ pub fn serve_web_with_models(
     );
 }
 
-/// Purpose: `serve_web_with_models` plus an optional Basic Auth gate for a public listener.
+/// Purpose: `serve_web_with_models` plus an optional login-page gate for a public listener.
 ///
-/// Serves: the cloud-host deployment, where the operator passes `--user` and
-/// `--password` and every request must present them (web-cloud-host.md D3).
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Upstream: `serve_web`, `crates/cli/src/web.rs`.
-/// Downstream: `handle_web`, which turns the credentials away or lets them through.
+/// Serves: the cloud-host deployment, where `--web-user`/`--web-password` guard routes
+/// behind `/login` and its `loong_auth` cookie, with no URL token (surfaces.md §4).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `serve_web`, `crates/cli/src/web.rs`.
+/// Down: `handle_web`, which checks the login cookie or the loopback origin.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
 pub fn serve_web_with_auth(
     listener: TcpListener,
@@ -343,13 +343,12 @@ pub fn serve_web_with_auth(
     );
 }
 
-/// Purpose: `serve_web_with_models` plus an optional Basic Auth gate for a public listener.
+/// Purpose: `serve_web_with_models` plus an optional login-page gate for a public listener.
 ///
-/// Serves: the cloud-host deployment, where the operator passes `--web-user` and
-/// `--web-password` and every request must present them (web-cloud-host.md D3).
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Upstream: `crates/cli/src/web.rs`.
-/// Downstream: `serve_web_with_full`.
+/// Serves: `crates/cli/src/web.rs` on a public listener with `--web-user`/`--web-password`.
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `crates/cli/src/web.rs`.
+/// Down: `serve_web_with_full`.
 /// Verify: `cargo test -p loongagent --test web_surface`.
 pub fn serve_web_with_models_auth(
     listener: TcpListener,
@@ -442,14 +441,7 @@ fn serve_web_with_full(
                 let start_session = Arc::clone(&start_session);
                 let models = Arc::clone(&models);
                 std::thread::spawn(move || {
-                    let _ = app::run_sse(
-                        client,
-                        inbound,
-                        &state,
-                        &home,
-                        &*start_session,
-                        &*models,
-                    );
+                    let _ = app::run_sse(client, inbound, &state, &home, &*start_session, &*models);
                 });
             },
         )
@@ -560,6 +552,79 @@ fn check_auth(headers: &[&str], expected: Option<(&str, &str)>) -> AuthCheck {
     }
 }
 
+/// Purpose: Decide whether a request comes from this server's own pages when no login is set.
+///
+/// Serves: `handle_web` on a loopback listener without `--web-user`, replacing `#token=` with a
+/// cross-site check: browsers always attach `Origin` to a WebSocket handshake and cross-origin
+/// requests, and modern browsers attach `Sec-Fetch-Site` to fetch, XHR and WebSockets.
+/// `Sec-Fetch-Site: same-origin` or `none` passes outright (so a reverse proxy that rewrites the
+/// `Host` header cannot break same-origin pages); otherwise `Origin` must match the `Host` header.
+/// Requests with neither header (curl, scripts) pass — a cross-site web page never omits both.
+/// Contract: `docs/design/surfaces.md` §4 — loopback requests pass a same-origin check.
+/// Design: `docs/design/surfaces.md` §4 (ADR-0009).
+/// Up: `handle_web`.
+/// Down: header parsing only.
+/// Verify: `cargo test -p loong-web --lib loopback_without_password_uses_origin_not_token`.
+fn origin_is_same(headers: &[&str]) -> bool {
+    let header_value = |name: &str| -> Option<&str> {
+        headers.iter().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(name) {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(site) = header_value("sec-fetch-site") {
+        let site = site.to_ascii_lowercase();
+        return site == "same-origin" || site == "none";
+    }
+    let Some(origin) = header_value("origin") else {
+        return true;
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let Some(host) = header_value("host") else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case(host)
+}
+
+/// Purpose: Refuse a cross-site request on a loopback listener with a 403.
+///
+/// Serves: `handle_web` when `origin_is_same` fails, on both plain HTTP routes and the
+/// WebSocket upgrade (where a non-101 status makes the browser's handshake fail).
+/// Contract: `docs/design/surfaces.md` §4 — loopback cross-site requests get 403.
+/// Design: `docs/design/surfaces.md` §4 (ADR-0009).
+/// Up: `handle_web`, `websocket_web`.
+/// Down: the 403 write.
+/// Verify: `cargo test -p loong-web --lib loopback_without_password_uses_origin_not_token`.
+fn refuse_cross_site(mut stream: TcpStream) -> Result<(), String> {
+    // Drain the request first: closing a socket with unread bytes makes the kernel
+    // answer RST, and the client sees a reset instead of the 403.
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    let body = "cross-site request refused";
+    let head = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
 /// Purpose: Compute the MAC for a valid credential pair.
 ///
 /// Serves: `check_auth` and the login handler, so both ends agree on the cookie value.
@@ -578,6 +643,7 @@ fn auth_mac(user: &str, password: &str) -> String {
 }
 
 /// Purpose: Hex-encode bytes without a dependency.
+/// Contract: `auth_mac` hex-encodes its HMAC digest; pure byte-to-lowercase-hex conversion.
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -600,7 +666,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Purpose: What the auth check decided.
+/// Purpose: What the login-cookie check decided for one request.
+///
+/// Serves: `handle_web`'s cookie gate: `Allowed` serves the route, `RedirectToLogin`
+/// sends the browser to `/login` (303).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `check_auth` callers in `handle_web`.
+/// Down: `redirect_to_login` and the per-route handlers.
+/// Verify: `cargo test -p loong-web --lib login_cookie_alone_opens_every_web_route`.
 #[derive(Debug, PartialEq)]
 enum AuthCheck {
     /// The request is allowed through.
@@ -695,9 +768,7 @@ fn login_page(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> 
             break;
         }
     }
-    let error_html = error.map_or(String::new(), |e| {
-        format!("<p class=\"error\">{e}</p>")
-    });
+    let error_html = error.map_or(String::new(), |e| format!("<p class=\"error\">{e}</p>"));
     let body = format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -752,10 +823,7 @@ fn login_page(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> 
 /// Up: `handle_web` for `POST /login`.
 /// Down: `auth_mac`, `login_page`.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
-fn handle_login(
-    mut stream: TcpStream,
-    expected: Option<(&str, &str)>,
-) -> Result<(), String> {
+fn handle_login(mut stream: TcpStream, expected: Option<(&str, &str)>) -> Result<(), String> {
     // The head was only peeked; consume it now, then read the body.
     let mut buffer = [0u8; 4096];
     let mut raw: Vec<u8> = Vec::new();
@@ -807,9 +875,7 @@ fn handle_login(
             & constant_time_eq(password.as_bytes(), expected_pass.as_bytes())
         {
             let mac = auth_mac(user, password);
-            let cookie = format!(
-                "loong_auth={mac}; Path=/; HttpOnly; SameSite=Strict"
-            );
+            let cookie = format!("loong_auth={mac}; Path=/; HttpOnly; SameSite=Strict");
             let body = "redirecting to /";
             let head = format!(
                 "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: {cookie}\r\n\
@@ -836,9 +902,7 @@ fn handle_login(
 /// Down: the TCP writes.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
 fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> {
-    let error_html = error.map_or(String::new(), |e| {
-        format!("<p class=\"error\">{e}</p>")
-    });
+    let error_html = error.map_or(String::new(), |e| format!("<p class=\"error\">{e}</p>"));
     let body = format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -885,7 +949,13 @@ fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-/// Purpose: Decode a URL-encoded string, because the login form posts `application/x-www-form-urlencoded`.
+/// Purpose: Decode a URL-encoded form field from `application/x-www-form-urlencoded`.
+///
+/// Serves: `handle_login` when parsing the posted username and password.
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `handle_login`.
+/// Down: std string formatting only.
+/// Verify: `cargo test -p loong-web --lib auth_`.
 fn url_decode(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -944,7 +1014,7 @@ fn presented_token(head: &str) -> Option<String> {
 fn handle_web(
     mut stream: TcpStream,
     state: Arc<Mutex<app::State>>,
-    token: String,
+    _token: String,
     home: PathBuf,
     start_session: Arc<
         dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
@@ -963,10 +1033,10 @@ fn handle_web(
     let mut peek = [0u8; 4096];
     let peeked = stream.peek(&mut peek).map_err(|e| e.to_string())?;
     let head = String::from_utf8_lossy(&peek[..peeked]).to_string();
-    // The cookie gate stands in front of every route, the page included: on a
-    // public listener even the HTML must not leak to someone who can reach the
-    // port (web-cloud-host.md D3). A request without a valid cookie is redirected
-    // to the login page.
+    let header_lines: Vec<&str> = head.lines().collect();
+    // Two gates, never stacked, and neither asks the URL for a token (`surfaces.md` §4):
+    // with `--web-user` the `loong_auth` cookie is the sole credential; without it (loopback
+    // default) cross-site browser requests are refused by `Origin`/`Sec-Fetch-Site`.
     let request_line = head.lines().next().unwrap_or_default().to_string();
     let method = request_line.split_whitespace().next().unwrap_or("");
     let path = request_line.split_whitespace().nth(1).unwrap_or("");
@@ -977,22 +1047,31 @@ fn handle_web(
     if bare_path == "/login" && method == "GET" {
         return login_page(stream, None);
     }
-    match check_auth(&head.lines().collect::<Vec<_>>(), auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) {
-        AuthCheck::RedirectToLogin => return redirect_to_login(stream),
-        AuthCheck::Allowed => {}
+    match auth {
+        Some(_) => {
+            if check_auth(
+                &header_lines,
+                auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+            ) == AuthCheck::RedirectToLogin
+            {
+                return redirect_to_login(stream);
+            }
+        }
+        None => {
+            if !origin_is_same(&header_lines) {
+                return refuse_cross_site(stream);
+            }
+        }
     }
     let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
-    if request_line.contains("/ws") || is_upgrade {
-        return websocket_web(stream, state, token, home, start_session, models);
+    if bare_path == "/ws" || is_upgrade {
+        return websocket_web(stream, state, home, start_session, models);
     }
     let asked = path;
     let bare = bare_path;
     match bare {
         "/events" if web_transport == WebTransport::Sse => {
-            // SSE stream: the client opens this once per tab. Token check like /ws.
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
+            // SSE stream: the client opens this once per tab. Auth already passed above.
             let id = query_value(asked, "id").unwrap_or_default();
             if id.is_empty() {
                 return bad_request(stream, "missing ?id=");
@@ -1001,9 +1080,6 @@ fn handle_web(
         }
         "/rpc" if web_transport == WebTransport::Sse => {
             // The back-channel: the client POSTs one JSON-RPC line here.
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
             let id = query_value(asked, "id").unwrap_or_default();
             if id.is_empty() {
                 return bad_request(stream, "missing ?id=");
@@ -1015,37 +1091,20 @@ fn handle_web(
         "/style.css" => return asset(stream, STYLE_CSS, "text/css; charset=utf-8"),
         FAVICON_PATH | "/favicon.ico" => return icon(stream),
         "/api/browse" => {
-            // The picker lists directories; it carries the token like the study tab's
-            // data routes (web-surface.md §5).
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
+            // The picker lists directories (web-surface.md §5). Auth passed above.
             return browse(stream, asked, &home);
         }
         "/api/files" => {
             // The composer's `@` picker asks for the workspace's files on every
-            // keystroke; same token, same rules as the directory picker
-            // (web-composer.md §2).
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
+            // keystroke (web-composer.md §2). Auth passed above.
             return files_under_workspace(stream, asked, &state);
         }
         "/api/interrupt" => {
-            // The page's Stop button and its esc (web-composer.md §4). The token is the
-            // same one every other data route takes: a signal is only as public as the
-            // socket it answers.
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
+            // The page's Stop button and its esc (web-composer.md §4). Auth passed above.
             return interrupt(stream, &state, &stop);
         }
         "/web-transport" => {
-            // The page asks which transport to open before it opens the socket.
-            // Same token check as the data routes: the answer is part of the surface.
-            if presented_token(&head).as_deref() != Some(token.as_str()) {
-                return refuse_without_token(stream);
-            }
+            // The page asks which transport to open before it opens the socket. Auth above.
             let body = match web_transport {
                 WebTransport::Websocket => r#"{"transport":"websocket"}"#,
                 WebTransport::Sse => r#"{"transport":"sse"}"#,
@@ -1277,8 +1336,11 @@ fn events_stream(
     let _ = stream.read(&mut buffer);
     let (sender, receiver) = std::sync::mpsc::channel();
     hub.subscribe(id, &*spawn, sender);
+    // `X-Accel-Buffering: no` tells an nginx reverse proxy not to buffer these pushes
+    // (web-cloud-host.md D2): with default proxy buffering a `session.tree` reply can sit
+    // in nginx's buffer and leave the page's sidebar on "加载中…" forever.
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-                Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+                Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
     stream
         .write_all(head.as_bytes())
         .and_then(|_| stream.flush())
@@ -1607,31 +1669,16 @@ fn websocket(
 fn websocket_web(
     stream: TcpStream,
     state: Arc<Mutex<app::State>>,
-    token: String,
     home: PathBuf,
     start_session: Arc<
         dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
     >,
     models: Arc<dyn ModelSetup>,
 ) -> Result<(), String> {
-    let mut socket = accept_hdr(stream, |request: &Request, response: Response| {
-        let presented = request
-            .uri()
-            .query()
-            .unwrap_or_default()
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("token="));
-        if presented == Some(token.as_str()) {
-            return Ok(response);
-        }
-        Err(ErrorResponse::from(
-            tungstenite::http::Response::builder()
-                .status(tungstenite::http::StatusCode::UNAUTHORIZED)
-                .body(Some(
-                    "missing or wrong token; open the URL printed by `loongagent web`".to_string(),
-                ))
-                .expect("a static response is valid"),
-        ))
+    // Authentication already ran in `handle_web` (cookie gate or loopback origin check)
+    // on this very socket — `accept_hdr` only completes the handshake.
+    let mut socket = accept_hdr(stream, |_request: &Request, response: Response| {
+        Ok(response)
     })
     .map_err(|e| format!("websocket handshake refused: {e}"))?;
 
@@ -1742,6 +1789,7 @@ mod tests {
         });
 
         /// Purpose: Run one GET with an optional Cookie header and return the response.
+        /// Contract: `auth_` tests call this helper; plain HTTP/1.1 round-trip over `TcpStream`.
         fn get(addr: SocketAddr, cookie: Option<&str>) -> String {
             let mut stream = TcpStream::connect(addr).unwrap();
             let header = cookie.map_or(String::new(), |c| format!("Cookie: {c}\r\n"));
@@ -1755,7 +1803,10 @@ mod tests {
         // No cookie: redirected to the login page.
         eprintln!("[test] step 1: no cookie");
         let refused = get(addr, None);
-        eprintln!("[test] step 1 done: {}", refused.lines().next().unwrap_or(""));
+        eprintln!(
+            "[test] step 1 done: {}",
+            refused.lines().next().unwrap_or("")
+        );
         assert!(refused.starts_with("HTTP/1.1 303"), "no cookie: {refused}");
         assert!(
             refused.contains("Location: /login"),
@@ -1773,7 +1824,10 @@ mod tests {
         let mac = auth_mac("alice", "secret");
         let page = get(addr, Some(&format!("loong_auth={mac}")));
         eprintln!("[test] step 3 done");
-        assert!(page.starts_with("HTTP/1.1 200 OK"), "matching cookie: {page}");
+        assert!(
+            page.starts_with("HTTP/1.1 200 OK"),
+            "matching cookie: {page}"
+        );
         assert!(page.contains("loongagent"), "{page}");
 
         // The login page itself is served without a cookie.
@@ -3000,20 +3054,21 @@ mod tests {
         );
         assert!(css.contains("text/css"), "{css}");
 
-        let refused = get(
+        let cross_site = get(
+            addr,
+            "GET /api/browse HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            cross_site.starts_with("HTTP/1.1 403"),
+            "cross site: {cross_site}"
+        );
+        let listed = get(
             addr,
             "GET /api/browse HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
         );
-        assert!(refused.starts_with("HTTP/1.1 401"), "no token: {refused}");
-        let listed = get(
-            addr,
-            &format!(
-                "GET /api/browse?token={token} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-            ),
-        );
         assert!(
             listed.starts_with("HTTP/1.1 200 OK"),
-            "with token: {listed}"
+            "loopback needs no token: {listed}"
         );
         assert!(listed.contains("\"dirs\""), "{listed}");
     }
@@ -3065,15 +3120,13 @@ mod tests {
 
         let refused = get(
             addr,
-            "GET /api/files?seat=0&q=main HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            "GET /api/files?seat=0&q=main HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
         );
-        assert!(refused.starts_with("HTTP/1.1 401"), "no token: {refused}");
+        assert!(refused.starts_with("HTTP/1.1 403"), "cross site: {refused}");
 
         let unknown = get(
             addr,
-            &format!(
-                "GET /api/files?token={token}&seat=9&q=main HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-            ),
+            "GET /api/files?seat=9&q=main HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
         );
         assert!(
             unknown.starts_with("HTTP/1.1 400"),
@@ -3130,7 +3183,7 @@ mod tests {
             "the list must be drawn somewhere, and above the input it would cover it"
         );
         assert!(
-            APP_JS.contains("/api/files?token="),
+            APP_JS.contains("`/api/files?seat=${state.seat}`"),
             "the picker asks the route that holds the workspace's files"
         );
         // The seat, not a path: a page must not be able to list a directory of its
@@ -3209,6 +3262,203 @@ mod tests {
         assert!(
             usage.contains("fmt(u.ctx)"),
             "with no budget the row says tokens rather than a made-up percentage: {usage}"
+        );
+    }
+
+    /// Purpose: Start a workspace web server for the login-cookie and origin tests.
+    ///
+    /// Serves: `login_cookie_alone_opens_every_web_route` and `loopback_without_password_uses_origin_not_token`.
+    /// Design: `docs/design/surfaces.md` §4.
+    /// Up: the two tests below call it to bind an ephemeral port.
+    /// Down: `serve_web_with_transport` on a background thread.
+    /// Verify: `cargo test -p loong-web --lib`.
+    fn start_web_for_auth(
+        auth: Option<(&str, &str)>,
+        transport: WebTransport,
+    ) -> std::net::SocketAddr {
+        let (listener, addr) = bind("127.0.0.1", 0).unwrap();
+        let home = std::env::temp_dir();
+        let auth = auth.map(|(u, p)| (u.to_string(), p.to_string()));
+        std::thread::spawn(move || {
+            serve_web_with_transport(
+                listener,
+                "ignored-token".to_string(),
+                home,
+                Arc::new(|_: &std::path::Path, session: Option<&str>| {
+                    Ok(crate::Started {
+                        session: Arc::new(Mutex::new(Echo(vec![]))) as Arc<Mutex<dyn Session>>,
+                        session_id: session.unwrap_or("s").to_string(),
+                        channel: None,
+                    })
+                }),
+                Arc::new(NoModelSetup),
+                Arc::new(|_: u32| {}),
+                auth,
+                transport,
+            )
+        });
+        addr
+    }
+
+    /// Purpose: Send one raw HTTP request to a test server and return the whole response.
+    /// Contract: `login_cookie_alone_opens_every_web_route` calls it for plain HTTP checks.
+    fn raw_request(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Purpose: A logged-in browser needs only its `loong_auth` cookie, never a `#token=` URL
+    /// fragment: every workspace data route and `/ws` accept the cookie alone.
+    /// Contract: `docs/design/surfaces.md` §4 — cookie auth replaces URL tokens.
+    #[test]
+    fn login_cookie_alone_opens_every_web_route() {
+        use tungstenite::client::IntoClientRequest;
+
+        let addr = start_web_for_auth(Some(("alice", "secret")), WebTransport::Sse);
+        let cookie = format!("loong_auth={}", auth_mac("alice", "secret"));
+
+        // Without a cookie every web route still bounces to the login page.
+        for path in ["/web-transport", "/api/browse", "/api/files", "/ws"] {
+            let head = raw_request(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            );
+            assert!(
+                head.starts_with("HTTP/1.1 303"),
+                "no cookie on {path} must redirect, got: {head}"
+            );
+        }
+
+        // With the login cookie and no token in the URL, the routes answer (no 401 / 303 gate).
+        for path in [
+            "/web-transport",
+            "/api/browse",
+            "/api/files?seat=0&q=",
+            "/events?id=t1",
+        ] {
+            let head = raw_request(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(
+                !head.starts_with("HTTP/1.1 401") && !head.starts_with("HTTP/1.1 303"),
+                "cookie alone must pass the auth gate on {path}: {head}"
+            );
+            if !path.starts_with("/api/files") {
+                assert!(
+                    head.starts_with("HTTP/1.1 200 OK"),
+                    "cookie alone must open {path}: {head}"
+                );
+            }
+            if path.starts_with("/events") {
+                assert!(
+                    head.to_ascii_lowercase().contains("x-accel-buffering: no"),
+                    "SSE must tell nginx not to buffer replies: {head}"
+                );
+            }
+        }
+
+        // WebSocket upgrade with the cookie and no `?token=` succeeds.
+        let mut ws_request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        ws_request
+            .headers_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        tungstenite::connect(ws_request).expect("cookie alone opens the WebSocket");
+    }
+
+    /// Purpose: On loopback without credentials there is no `#token=` requirement either, but a
+    /// cross-site page must not be able to drive the socket or the local routes (CSWSH / CSRF).
+    /// Contract: `docs/design/surfaces.md` §4 — loopback origin gate.
+    #[test]
+    fn loopback_without_password_uses_origin_not_token() {
+        use tungstenite::client::IntoClientRequest;
+
+        let addr = start_web_for_auth(None, WebTransport::Websocket);
+        let host = format!("Host: {addr}");
+
+        // Direct open of http://127.0.0.1:port/ with no fragment.
+        let ws = format!("ws://{addr}/ws").into_client_request().unwrap();
+        tungstenite::connect(ws).expect("plain loopback /ws without token works");
+
+        // Same-origin browser headers pass.
+        for origin in [
+            format!("Origin: http://127.0.0.1:{}", addr.port()),
+            format!("Sec-Fetch-Site: same-origin"),
+        ] {
+            let resp = raw_request(
+                addr,
+                &format!(
+                    "GET /api/browse HTTP/1.1\r\n{host}\r\n{origin}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "same origin passes: {resp}"
+            );
+        }
+
+        // Cross-site browser headers are refused.
+        for extra in [
+            "Origin: https://evil.example\r\n".to_string(),
+            "Origin: null\r\n".to_string(),
+            "Sec-Fetch-Site: cross-site\r\n".to_string(),
+        ] {
+            let resp = raw_request(
+                addr,
+                &format!("GET /api/browse HTTP/1.1\r\n{host}\r\n{extra}Connection: close\r\n\r\n"),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "cross-site must be 403, got: {resp}"
+            );
+
+            let mut ws_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+            if extra.starts_with("Origin") {
+                ws_req.headers_mut().insert(
+                    "origin",
+                    extra.trim_start_matches("Origin: ").trim().parse().unwrap(),
+                );
+            } else {
+                ws_req
+                    .headers_mut()
+                    .insert("sec-fetch-site", "cross-site".parse().unwrap());
+            }
+            assert!(
+                tungstenite::connect(ws_req).is_err(),
+                "cross-site WebSocket must be refused ({extra})"
+            );
+        }
+    }
+
+    /// Purpose: The page never demands a `#token=` in the address bar: with no fragment it
+    /// connects with no token, and only `loongagent reverse`'s chat tab passes a present one.
+    /// Contract: `docs/design/surfaces.md` §4.
+    #[test]
+    fn page_never_demands_a_url_token() {
+        assert!(
+            !APP_JS.contains("网址里没有 token"),
+            "app.js must not refuse to connect when the URL has no token"
+        );
+        assert!(
+            !APP_JS.contains("state.token"),
+            "app.js must not store a token from the URL fragment"
+        );
+        assert!(
+            APP_JS.contains("const urlToken = (location.hash.match(")
+                && APP_JS.contains("urlToken ? `${sep}token="),
+            "a token query is attached only when the URL fragment already supplies one"
+        );
+        assert!(
+            APP_JS.contains("location.host}/ws${tokenQuery"),
+            "the chat WebSocket URL carries no token when `urlToken` is empty"
         );
     }
 }

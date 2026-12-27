@@ -34,11 +34,11 @@ send, and the rest of the message is untouched. A list with no rows takes no key
 The mention ends at whitespace, and `@` inside a word (`a@b`) opens nothing: an address
 is not a path, and a picker that guessed would be a picker that interrupts.
 
-**The list is the server's.** The page asks `/api/files?token=…&seat=<n>&q=<query>&limit=8`
+**The list is the server's.** The page asks `/api/files?seat=<n>&q=<query>&limit=8`
 and draws what comes back; it never names a directory itself. The seat is the workspace
 the tab sits on, resolved to a path in `app::State`, so the route cannot be pointed at
-`/` — a page-local `dir=` would be a file browser for the whole machine behind a token
-that already sits in the address bar. The route is token-gated like `/api/browse`.
+`/` — a page-local `dir=` would be a file browser for the whole machine. Like `/api/browse`,
+it sits behind the login cookie (or the loopback origin check) and needs no URL token.
 
 Each answer is the workspace's file list, ranked: the file's own name first, then a
 substring anywhere in the path, then an in-order subsequence, so `skv` finds
@@ -87,7 +87,7 @@ turn it was meant to end had already ended. The page therefore asks the listener
 signal the child the way the terminal does (ADR-0019's reasoning, `surfaces.md` §7):
 
 ```
-POST /api/interrupt?token=<token>   {"session_id": "<id>"}
+POST /api/interrupt   {"session_id": "<id>"}
 ```
 
 The route answers with `interrupted`, and with a `reason` in words when it is false —

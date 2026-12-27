@@ -153,14 +153,16 @@ a directory picker for workspaces, the sessions of each workspace listed from th
 catalogue, and a panel that renders the event stream — model toolbar, thinking, tool timeline,
 approvals, usage footer. `loong-web` owns the routing (`workspace.*`, `session.list/open/delete`);
 everything that touches a session is forwarded unchanged to that workspace's server child, so the
-bridge stays ignorant of the turn protocol and the surface rule of §6 holds. Two properties stay
-local: the handshake token from `/dev/urandom`, and the loopback default that `--bind` overrides
-with the token as the only gate. The shape, the protocol and the panel are
-[web-surface.md](web-surface.md)'s.
+bridge stays ignorant of the turn protocol and the surface rule of §6 holds; the shape is
+[web-surface.md](web-surface.md)'s. **Login uses a cookie, never a URL token.** `loongagent web`
+puts no `#token=` in its URL. With `--web-user`/`--web-password`, routes bounce to `/login` until
+a valid `loong_auth` cookie (`HttpOnly`, `SameSite=Strict`) is presented; that cookie alone
+authorises `/ws`, SSE `/events`, `/rpc` and HTTP routes. With no password (loopback default)
+cross-site `Origin`/`Sec-Fetch-Site` requests get 403. SSE sends `X-Accel-Buffering: no`.
 
-**One portal, several surfaces.** `Router` (`prefix`, `answer`) plus `serve_with` send a
-connection under a mounted prefix to that surface, keep `/ws` the portal's token-checked socket,
-and answer the rest with the chat page; `serve` is `serve_with(..., None)`, so `web` is unchanged.
+**One portal, several surfaces.** `Router` (`prefix`, `answer`) plus `serve_with` mount a surface
+under a prefix with its own token-checked `/ws`: `loongagent reverse` uses this path and keeps its
+`#token=` chat link, while `loongagent web` uses `serve_web_with_transport`.
 The reverse study surface is the first tenant: `/` is chat, `/reverse` is its tab, one socket for
 both — a later mode adds a prefix and a tab, not a port ([reverse.md](reverse.md) §4).
 
@@ -213,7 +215,7 @@ flowchart LR
     end
     TUIAPP --> TUICLIENT["loong-tui::Client"]
     CLICLIENT --> TUICLIENT
-    PAGE --> WEB["loong-web<br/>page + WebSocket token"]
+    PAGE --> WEB["loong-web<br/>page + WebSocket"]
     TUICLIENT -->|"JSON-RPC · stdio"| SERVER["loong-server<br/>one session per process"]
     WEB -->|"bridges WebSocket ↔ stdio"| SERVER
     CLIWEB["loongagent web<br/>spawns the server child"] --> SERVER
@@ -227,9 +229,8 @@ flowchart LR
   child, which the log's write lock refuses when the session is already open in another one.
 - **ACP is not built.** §5 carries what exists, which is only the schema's client label.
 - **The team web path is not built.** No control-plane relay: the local binary serves the page.
-- **The web token is the whole authentication.** The server has no user identity; a non-loopback
-  bind relies on the token and the operator's network. `random_token` reads `/dev/urandom`, so
-  `loongagent web` is Unix-only today.
+- **Login is a shared password, not user accounts.** `--web-user` has one shared credential;
+  HTTPS termination belongs to the reverse proxy in front.
 - **The TUI is the widest surface.** Trust and plugin commands are CLI-only; it has no `/plugin`,
   `/hooks` or `/mcp` page. That is a surface gap, not a second implementation.
 - **No capability inventory.** The unsupported marker ADR-0009 asks for is a convention, not a

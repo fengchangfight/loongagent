@@ -1,11 +1,12 @@
-//! Purpose: The browser surface: the same JSON-RPC lines over a WebSocket, with a token on the handshake.
+//! Purpose: The browser surface: the same JSON-RPC lines over a WebSocket, guarded by login or origin.
 //!
 //! # Contract
-//! - **Serves:** `loongagent web`, the page a browser drives — locally or, with `--web-user`
-//!   and `--web-password`, on a public host behind Basic Auth (web-cloud-host.md).
-//! - **Design:** `docs/design/surfaces.md` §4 and §7; `docs/superpowers/plans/2026-12-23-web-cloud-host.md`.
+//! - **Serves:** `loongagent web`, the page a browser drives — locally (loopback origin check)
+//!   or, with `--web-user` and `--web-password`, on a public host behind a `/login` cookie
+//!   (`loong_auth`). No URL fragment token (surfaces.md §4).
+//! - **Design:** `docs/design/surfaces.md` §4; `docs/superpowers/plans/2026-12-23-web-cloud-host.md`.
 //! - **Upstream:** `main.rs`'s `web` arm parses the flags and calls `web`.
-//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{random_token, bind, serve_web_with_models_auth}` and `Profile::explain_all`.
+//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{bind, serve_web_with_transport}` and `Profile::explain_all`.
 //! - **Verify:** `cargo test -p loongagent --test web_surface` · `./scripts/check.sh`
 
 use super::*;
@@ -92,15 +93,14 @@ impl loong_web::Session for WebSession {
 /// Serves: `loongagent web`.
 /// Design: `docs/design/web-surface.md` §§1–3; `docs/design/surfaces.md` §4.
 /// Up: `main.rs`'s `web` arm; no other caller.
-/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{random_token, bind, serve_web_with_models_auth}`.
+/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{bind, serve_web_with_transport}`.
 /// The URL is printed, not opened: on a cloud host there is no local browser to raise
 /// (web-cloud-host.md D1).
 /// Verify: `cargo test -p loongagent --test web_surface`.
 pub(crate) fn web(args: Args) -> Result<(), String> {
     let home = std::fs::canonicalize(&args.cwd).unwrap_or_else(|_| args.cwd.clone());
-    let token = loong_web::random_token()?;
     let (listener, addr) = loong_web::bind(&args.bind, args.port)?;
-    // The optional Basic Auth gate for a public listener (web-cloud-host.md D3). A
+    // The optional login-page gate for a public listener (surfaces.md §4). A
     // username without a password is refused, like `loongagent kb`; the password may
     // come from `LOONG_WEB_PASSWORD` so it stays out of `ps`.
     let auth = match &args.web_user {
@@ -148,7 +148,11 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     let web_transport = match args.web_transport.as_str() {
         "websocket" | "ws" => loong_web::WebTransport::Websocket,
         "sse" | "eventsource" => loong_web::WebTransport::Sse,
-        other => return Err(format!("--web-transport must be websocket or sse, got {other}")),
+        other => {
+            return Err(format!(
+                "--web-transport must be websocket or sse, got {other}"
+            ))
+        }
     };
 
     // One server child per (workspace, session), started when a tab first needs it:
@@ -188,17 +192,18 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
             })
         };
 
-    let url = format!("http://{addr}/#token={token}");
+    let url = format!("http://{addr}/");
     println!("loongagent web — open this URL:");
     println!();
     println!("  {url}");
     println!();
     if auth.is_some() {
-        println!("Basic Auth is on: the browser asks for the username and password once,");
-        println!("then every request carries them. Bound to {addr}.");
+        println!("Sign-in is on: open the address and enter the username and password on");
+        println!("the login page (you can also set a reverse proxy domain to this address).");
+        println!("Bound to {addr}.");
     } else {
-        println!("The token is in the URL fragment: browsers never send it to a server, and");
-        println!("another page cannot open the socket without it. Bound to {addr}.");
+        println!("No password is set: loopback serves this machine directly, and cross-site");
+        println!("browser requests are refused by their Origin. Bound to {addr}.");
     }
     println!("Workspace: {}", home.display());
     // The URL is printed, not opened: on a cloud host there is no local browser to
@@ -207,7 +212,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     // proxies and middleboxes a WebSocket upgrade can trip on (web-cloud-host.md D2).
     loong_web::serve_web_with_transport(
         listener,
-        token,
+        String::new(),
         home.clone(),
         std::sync::Arc::new(start_session),
         std::sync::Arc::new(LocalModelSetup::new(

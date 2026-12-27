@@ -364,9 +364,9 @@ pub fn handle_ws(
 /// Down: `drain` on a WebSocket, or channel sends on SSE.
 /// Verify: `cargo test -p loong-web` and `cargo test -p loongagent --test web_surface`.
 trait Transport {
-    /// Flush the outbox's pending lines to the browser before the next read.
+    /// Purpose: Flush the outbox's pending lines to the browser before the next read.
     fn drain(&mut self, out: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>;
-    /// Read one inbound JSON line: `Some(line)` to dispatch, `None` for no line ready now.
+    /// Purpose: Read one inbound JSON line: `Some(line)` to dispatch, `None` for no line ready now.
     fn read(&mut self) -> Result<Option<String>, String>;
 }
 
@@ -382,10 +382,12 @@ struct WsTransport<'a> {
 }
 
 impl Transport for WsTransport<'_> {
+    // Contract-exempt: trait method implementation documented on `Transport`.
     fn drain(&mut self, out: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         drain(self.socket, &self.rx).and_then(|_| out())
     }
 
+    // Contract-exempt: trait method implementation documented on `Transport`.
     fn read(&mut self) -> Result<Option<String>, String> {
         match self.socket.read() {
             Ok(Message::Text(text)) => Ok(Some(text.as_str().to_string())),
@@ -539,6 +541,7 @@ pub struct SseTransport {
 }
 
 impl Transport for SseTransport {
+    // Contract-exempt: trait method implementation documented on `Transport`.
     fn drain(&mut self, out: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         // Fan the outbox out to this client's open /events streams, then run the out-drain. A
         // dead subscriber's send fails; it is dropped so the loop stops paying for it.
@@ -552,6 +555,7 @@ impl Transport for SseTransport {
         out()
     }
 
+    // Contract-exempt: trait method implementation documented on `Transport`.
     fn read(&mut self) -> Result<Option<String>, String> {
         // Block until the browser POSTs a line, which is right for a server that idles between
         // requests. A closed channel (the server stopping) ends the loop.
@@ -3269,23 +3273,21 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// Purpose: the picker route still answers on the workspace surface (smoke for `handle_web`).
+    /// Purpose: the picker route answers on the workspace surface and refuses cross-site origins.
     #[test]
-    fn the_picker_is_token_gated() {
-        let (addr, token) = start();
-        // Without the token: a refusal.
+    fn the_picker_is_origin_gated() {
+        let (addr, _token) = start();
+        // Cross-site origin: refused.
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
-            .write_all(b"GET /api/browse HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET /api/browse HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut body = String::new();
         stream.read_to_string(&mut body).unwrap();
-        assert!(body.starts_with("HTTP/1.1 401"), "{body}");
-        // With it: a listing.
+        assert!(body.starts_with("HTTP/1.1 403"), "{body}");
+        // Same server, no token needed.
         let mut stream = TcpStream::connect(addr).unwrap();
-        let request = format!(
-            "GET /api/browse?token={token} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-        );
+        let request = "GET /api/browse HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap();
         let mut body = String::new();
         stream.read_to_string(&mut body).unwrap();

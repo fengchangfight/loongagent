@@ -896,6 +896,9 @@ mod roster_tests {
             auto: false,
             reverse_dir: None,
             session_drawer: None,
+            web_user: None,
+            web_password: None,
+            web_transport: "websocket".to_string(),
             positional: Vec::new(),
         }
     }

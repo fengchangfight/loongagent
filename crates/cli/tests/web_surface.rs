@@ -1,4 +1,4 @@
-//! Purpose: The web surface end to end: a real WebSocket client, the token, the event stream and the page.
+//! Purpose: The web surface end to end: a real WebSocket client, login cookies, event streams and the page.
 //!
 //! # Contract
 //! - **Serves:** the localhost browser path ADR-0009 describes.
@@ -111,7 +111,7 @@ fn model_calling(tool: &str, arguments: &str) -> (String, std::thread::JoinHandl
     (format!("http://127.0.0.1:{port}/v1"), handle)
 }
 
-/// Purpose: One running `loongagent web` child, its port and the token from its banner.
+/// Purpose: One running `loongagent web` child and its port.
 /// Serves: the one test in this file.
 /// Design: `docs/design/surfaces.md` §4.
 /// Up: `Web::start` builds it; the test connects through it.
@@ -120,7 +120,6 @@ fn model_calling(tool: &str, arguments: &str) -> (String, std::thread::JoinHandl
 struct Web {
     child: Child,
     port: u16,
-    token: String,
     _dir: std::path::PathBuf,
 }
 
@@ -249,32 +248,28 @@ impl Web {
             }
         }
         let mut child = command.spawn().expect("the binary runs");
-        // The banner carries the URL, which carries the token.
+        // The banner prints a plain `http://127.0.0.1:<port>/` — no `#token=` fragment.
         let stdout = child.stdout.take().unwrap();
         let mut reader = BufReader::new(stdout);
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut port = 0;
-        let mut token = String::new();
         while Instant::now() < deadline {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
-            if let Some(rest) = line.trim().strip_prefix("http://127.0.0.1:") {
-                let (p, fragment) = rest.split_once('/').expect("host:port/");
-                port = p.parse().expect("a port");
-                token = fragment
-                    .split("token=")
-                    .nth(1)
-                    .expect("a token in the fragment")
-                    .to_string();
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("http://127.0.0.1:") {
+                assert_eq!(
+                    rest.split_once('/').map(|x| x.1),
+                    Some(""),
+                    "no #token fragment: {line}"
+                );
+                port = rest.trim_end_matches('/').parse().expect("a port");
                 break;
             }
         }
-        assert!(
-            port > 0 && !token.is_empty(),
-            "the banner names the URL and token"
-        );
+        assert!(port > 0, "the banner names the URL");
         // Keep draining stdout so the child never blocks on a full pipe.
         std::thread::spawn(move || {
             let mut sink = String::new();
@@ -283,19 +278,18 @@ impl Web {
         Web {
             child,
             port,
-            token,
             _dir: dir.to_path_buf(),
         }
     }
 
-    /// Purpose: Open the WebSocket with the banner's token.
-    /// Contract: `web_surface.rs` fixture; the test is the only caller.
+    /// Purpose: Open the WebSocket on a local run (no password set, no token).
+    /// Contract: `web_surface.rs` fixture; the tests in this file are its callers.
     fn connect(&self) -> tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>> {
-        let request = format!("ws://127.0.0.1:{}/ws?token={}", self.port, self.token)
+        let request = format!("ws://127.0.0.1:{}/ws", self.port)
             .into_client_request()
             .unwrap();
         tungstenite::connect(request)
-            .expect("the token is accepted")
+            .expect("loopback WebSocket is accepted")
             .0
     }
 }
@@ -909,4 +903,184 @@ fn reorder_writes_the_new_order_to_the_local_profile() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+/// Purpose: On a cloud host (`--web-user`/`--web-password`), a user opening only the bare domain
+/// (`https://dev.example.com/`, no `#token=`) hits `/login`, signs in with a cookie, and then
+/// every request — page, `/web-transport`, `/ws` and `session.tree` — works with no URL token.
+/// Design: `docs/design/surfaces.md` §4; `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `cargo test -p loongagent --test web_surface`.
+/// Down: `loongagent web --web-user`, `handle_login`, `handle_web` and `websocket_web`.
+/// Verify: `cargo test -p loongagent --test web_surface cloud_host_login_cookie`.
+#[test]
+fn cloud_host_login_cookie_is_enough_without_a_url_token() {
+    let dir = workspace();
+    let exe = env!("CARGO_BIN_EXE_loongagent");
+    let mut command = common::isolated_command_at(std::path::Path::new(exe));
+    command
+        .arg("web")
+        .arg("--session")
+        .arg(dir.join("s.jsonl"))
+        .arg("--cwd")
+        .arg(&dir)
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--web-user")
+        .arg("alice")
+        .arg("--web-password")
+        .arg("s3cret")
+        .env("LOONGAGENT_BASE_URL", "http://127.0.0.1:9/v1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = command.spawn().expect("loongagent web runs");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut port = 0u16;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim().to_string();
+        if let Some(rest) = line.strip_prefix("http://127.0.0.1:") {
+            assert!(
+                !rest.contains("token="),
+                "banner must not print a token URL: {line}"
+            );
+            port = rest.trim_end_matches('/').parse().expect("port");
+            break;
+        }
+    }
+    assert!(port > 0, "server printed a clean port URL");
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
+
+    let raw = |req: String| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let cl = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(len) = cl {
+                            if body.len() >= len {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    // 1. Opening the bare address redirects to the login page.
+    let bare = raw(format!(
+        "GET / HTTP/1.1\r\nHost: dev.example.com\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        bare.starts_with("HTTP/1.1 303"),
+        "bare / must redirect: {bare}"
+    );
+    assert!(
+        bare.contains("Location: /login"),
+        "must point to /login: {bare}"
+    );
+
+    // 2. Signing in at /login yields a loong_auth cookie and redirects to /.
+    let login = raw(format!(
+        "POST /login HTTP/1.1\r\nHost: dev.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 26\r\nConnection: close\r\n\r\nuser=alice&password=s3cret"
+    ));
+    assert!(
+        login.starts_with("HTTP/1.1 303"),
+        "login must succeed: {login}"
+    );
+    let cookie = login
+        .lines()
+        .find(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("set-cookie: loong_auth=")
+        })
+        .expect("login sets loong_auth")
+        .trim_start_matches("Set-Cookie: ")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 3. With only the cookie and NO token anywhere in the URL:
+    //    `/` serves the page and `/web-transport` returns JSON.
+    let home_page = raw(format!(
+        "GET / HTTP/1.1\r\nHost: dev.example.com\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        home_page.starts_with("HTTP/1.1 200 OK"),
+        "page opens: {home_page}"
+    );
+    let transport = raw(format!(
+        "GET /web-transport HTTP/1.1\r\nHost: dev.example.com\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        transport.contains("{\"transport\":"),
+        "web-transport works: {transport}"
+    );
+
+    //    And `/ws` without `?token=` connects and `session.tree` answers with a workspace tree.
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("origin", format!("http://dev.example.com").parse().unwrap());
+    let (mut ws, _) = tungstenite::connect(ws_req).expect("websocket opens with cookie only");
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":1,"method":"session.tree","params":{}}).to_string(),
+    ))
+    .unwrap();
+    let mut tree_reply = None;
+    for _ in 0..50 {
+        let msg = ws.read().expect("reply arrives");
+        if let Message::Text(text) = msg {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value.get("id") == Some(&json!(1)) {
+                tree_reply = Some(value);
+                break;
+            }
+        }
+    }
+    let reply = tree_reply.expect("session.tree replies without a token");
+    assert!(
+        reply.get("result").is_some() || reply.get("error").is_some(),
+        "got a JSON-RPC answer: {reply}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::remove_dir_all(&dir).ok();
 }

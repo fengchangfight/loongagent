@@ -1265,3 +1265,241 @@ fn login_shows_username_expiry_and_logout() {
     let _ = child.wait();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Purpose: Regression for the SSE workspace tree stuck on "加载中": against a real
+/// `loongagent web --web-transport sse --web-user ... --web-password ...` process, log in,
+/// open `GET /events?id=...`, then send consecutive keep-alive `POST /rpc?id=...` requests
+/// (no half-close, no `Connection: close`, like `fetch()`) and receive every reply —
+/// including `session.tree` — on the open SSE stream.
+/// Design: `docs/design/surfaces.md` §4 (`--web-transport sse` contract).
+/// Up: `cargo test -p loongagent --test web_surface`.
+/// Down: `rpc_post`, `SseTransport::read` (20 ms timeout so `drain` runs), `SseHub`.
+/// Verify: `cargo test -p loongagent --test web_surface sse_login_rpc_and_workspace_tree_flow_over_events`.
+#[test]
+fn sse_login_rpc_and_workspace_tree_flow_over_events() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loongagent"));
+    cmd.args([
+        "web",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--web-user",
+        "alice",
+        "--web-password",
+        "s3cret-pass",
+        "--web-transport",
+        "sse",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn loongagent web");
+
+    /// Purpose: Kill the spawned test server on scope exit, including panic unwinds.
+    ///
+    /// Serves: `sse_login_rpc_and_workspace_tree_flow_over_events` cleanup.
+    /// Design: `docs/design/surfaces.md` §4.
+    /// Up: test scope guard in `web_surface`.
+    /// Down: `std::process::Child::kill` and `wait`.
+    /// Verify: `cargo test -p loongagent --test web_surface`.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        /// Purpose: Terminate and reap the child process.
+        /// Contract: sends kill then waits so no zombie or orphan server survives the test.
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let guard = KillOnDrop(child);
+
+    // Wait until the listener accepts TCP connections.
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "server did not start listening"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Log in over a keep-alive POST (no half-close) and capture the cookie.
+    let login_form = "user=alice&password=s3cret-pass";
+    let mut login_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    login_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        login_sock,
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_form}",
+        login_form.len()
+    )
+    .unwrap();
+    let mut login_bytes = Vec::new();
+    login_sock.read_to_end(&mut login_bytes).unwrap();
+    let login_text = String::from_utf8_lossy(&login_bytes);
+    assert!(login_text.starts_with("HTTP/1.1 303"), "{login_text}");
+    let set_cookie = login_text
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("login Set-Cookie");
+    let cookie = set_cookie
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Confirm the server advertises SSE.
+    let mut tr_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tr_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        tr_sock,
+        "GET /web-transport HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut tr_bytes = Vec::new();
+    tr_sock.read_to_end(&mut tr_bytes).unwrap();
+    assert!(
+        String::from_utf8_lossy(&tr_bytes).contains("\"transport\":\"sse\""),
+        "expected SSE transport"
+    );
+
+    // Open GET /events in a background reader that forwards each `data: ...` JSON line over a channel.
+    let mut es_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    es_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        es_sock,
+        "GET /events?id=boot-tab HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+    )
+    .unwrap();
+    let mut es_reader = BufReader::new(es_sock);
+    // Read response headers line by line.
+    let mut first_line = String::new();
+    es_reader.read_line(&mut first_line).unwrap();
+    assert!(
+        first_line.starts_with("HTTP/1.1 200"),
+        "SSE status: {first_line}"
+    );
+    loop {
+        let mut line = String::new();
+        es_reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+
+    let (frame_tx, frame_rx) = mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || loop {
+        let mut line = String::new();
+        match es_reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Some(json) = line.trim().strip_prefix("data: ") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                        if frame_tx.send(v).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Send browser-like keep-alive POSTs (read only the HTTP head + Content-Length body, do NOT close
+    // the write half — exactly what `fetch()` does).
+    let post_rpc = |payload: serde_json::Value| -> u16 {
+        let body = payload.to_string();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "POST /rpc?id=boot-tab HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reader = BufReader::new(s);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .expect("read /rpc status line");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // Drain headers and body so no RST hits us before leaving the scope.
+        let mut cl = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                cl = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut b = vec![0u8; cl];
+        let _ = reader.read_exact(&mut b);
+        code
+    };
+
+    // Boot's first call: session.tree.
+    let code =
+        post_rpc(serde_json::json!({"jsonrpc":"2.0","id":101,"method":"session.tree","params":{}}));
+    assert_eq!(code, 200, "POST /rpc session.tree returns 200 immediately");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut tree_reply = None;
+    while Instant::now() < deadline {
+        if let Ok(v) = frame_rx.recv_timeout(Duration::from_millis(200)) {
+            if v.get("id").and_then(|i| i.as_u64()) == Some(101) {
+                tree_reply = Some(v);
+                break;
+            }
+        }
+    }
+    let tree = tree_reply.expect("session.tree reply arrives on SSE without a second POST");
+    assert!(
+        tree.get("result")
+            .and_then(|r| r.get("workspaces"))
+            .and_then(|w| w.as_array())
+            .is_some(),
+        "session.tree returns workspaces array: {tree}"
+    );
+
+    // A second RPC with a different id must also flow through (proves the loop stays alive after one turn).
+    post_rpc(serde_json::json!({"jsonrpc":"2.0","id":102,"method":"models.list","params":{}}));
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut second_got = false;
+    while Instant::now() < deadline2 {
+        if let Ok(v) = frame_rx.recv_timeout(Duration::from_millis(200)) {
+            if v.get("id").and_then(|i| i.as_u64()) == Some(102) {
+                second_got = true;
+                break;
+            }
+        }
+    }
+    assert!(second_got, "second RPC reply also arrives on SSE");
+
+    drop(guard);
+}

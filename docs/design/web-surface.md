@@ -29,11 +29,11 @@ Workspaces are **many and persistent**, not one extra per browser: the catalogue
 directory path and a display title (the final path segment). Removing one deletes nothing:
 its sessions fall out of the grouping and stay openable as ungrouped history.
 
-The rail lists workspaces **newest added first**: the one just added by the picker on top,
-the home workspace — registered first, so oldest — at the bottom. Display only: every
-`index` travels with its entry and is what the calls take, so the page looks a workspace up
-by its `index`, never by its position. Identity is the canonicalised path (`realpath`), so
-two spellings of one directory stay one workspace.
+The **launch directory is the default workspace** wherever `loongagent web` is started:
+it is `index` 0 (`home: true`), first in every workspace list (`workspace.list` and
+`session.tree`), and a fresh tab's seat (`seat` 0) until the user picks another row.
+Added workspaces follow in the order added; `workspaces.json` never displaces home.
+Identity is the canonicalised path (`realpath`), so two spellings of one directory stay one workspace.
 
 ## 2. The two-level tree — workspace, then its sessions
 
@@ -147,7 +147,7 @@ Three regions, all fed by the event stream:
   ADR-0020, ADR-0022). A turn owns the session's bridge, so the flip cannot ride it: the
   surface reaches a running child over ADR-0019's control channel and answers at once
   with `queued: false` and when it lands; with no channel it forwards, landing at the end.
-- **Session rail** — the two-level tree of §2: workspaces newest added first, each
+- **Session rail** — the two-level tree of §2: the home workspace first, then added workspaces, each
   expanding to its sessions **newest started first**, with new/delete/copy. Its head is the
   **add-workspace button** of §1, which opens the picker. Every workspace row also carries
   its own **＋ 新会话**, so the row is the target and the page says where a session goes by

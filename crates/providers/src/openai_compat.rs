@@ -121,6 +121,15 @@ impl OpenAiCompat {
     fn wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
         messages
             .iter()
+            // Strict OpenAI-compatible servers reject an assistant turn whose
+            // `content` is `""` or `null` and that has no `tool_calls` (HTTP 400:
+            // "the message ... with role 'assistant' must not be empty").
+            .filter(|m| match m {
+                ChatMessage::Assistant { text, tool_calls } => {
+                    !tool_calls.is_empty() || text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                }
+                _ => true,
+            })
             .map(|m| match m {
                 ChatMessage::System { text } => json!({"role": "system", "content": text}),
                 ChatMessage::User { text } => json!({"role": "user", "content": text}),
@@ -974,6 +983,67 @@ mod tests {
     fn a_response_without_choices_is_rejected() {
         let err = OpenAiCompat::parse_response("{\"error\":\"nope\"}").unwrap_err();
         assert!(err.to_string().contains("no choices[0].message"), "{err}");
+    }
+
+    #[test]
+    /// Purpose: Pin that an assistant message with neither text nor tool calls never reaches the wire as `content: ""` or `null`.
+    fn wire_messages_never_sends_an_empty_assistant_without_tool_calls() {
+        let model = OpenAiCompat::new("http://127.0.0.1:1/v1", "small", None);
+        let request = CompletionRequest {
+            messages: vec![
+                ChatMessage::User {
+                    text: "first".into(),
+                },
+                ChatMessage::Assistant {
+                    text: None,
+                    tool_calls: Vec::new(),
+                },
+                ChatMessage::Assistant {
+                    text: Some(String::new()),
+                    tool_calls: Vec::new(),
+                },
+                ChatMessage::Assistant {
+                    text: Some("   ".into()),
+                    tool_calls: Vec::new(),
+                },
+                ChatMessage::Assistant {
+                    text: None,
+                    tool_calls: vec![ToolCallRequest {
+                        call_id: "c1".into(),
+                        tool: "read_file".into(),
+                        args: json!({"path": "a.txt"}),
+                    }],
+                },
+                ChatMessage::Tool {
+                    call_id: "c1".into(),
+                    output: "ok".into(),
+                },
+            ],
+            tools: Vec::new(),
+        };
+        let body: Value = serde_json::from_str(&model.body(&request)).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        for message in messages {
+            if message["role"] == "assistant" {
+                let has_content = message["content"]
+                    .as_str()
+                    .map(|text| !text.trim().is_empty())
+                    .unwrap_or(false);
+                let has_calls = message["tool_calls"]
+                    .as_array()
+                    .map(|calls| !calls.is_empty())
+                    .unwrap_or(false);
+                assert!(
+                    has_content || has_calls,
+                    "provider would reject this assistant message with 400: {message}"
+                );
+            }
+        }
+        assert_eq!(
+            messages.len(),
+            3,
+            "only the user turn, the tool-calling assistant turn and its tool result remain: {messages:?}"
+        );
     }
 
     #[test]

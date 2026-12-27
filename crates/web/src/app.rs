@@ -557,11 +557,18 @@ impl Transport for SseTransport {
 
     // Contract-exempt: trait method implementation documented on `Transport`.
     fn read(&mut self) -> Result<Option<String>, String> {
-        // Block until the browser POSTs a line, which is right for a server that idles between
-        // requests. A closed channel (the server stopping) ends the loop.
-        match self.inbound.recv() {
+        // Bounded like `WsTransport::read` (20 ms): `run` only calls `drain` before each `read`,
+        // so blocking here forever starved `drain` after the first request and replies sitting
+        // in `Outbox` never reached `/events`. `None` means idle (loop continues to `drain`).
+        match self
+            .inbound
+            .recv_timeout(std::time::Duration::from_millis(20))
+        {
             Ok(line) => Ok(Some(line)),
-            Err(_) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("sse client disconnected".to_string())
+            }
         }
     }
 }
@@ -696,12 +703,9 @@ fn dispatch_surface(
                 st.workspaces
                     .iter()
                     .enumerate()
-                    // Newest added first: the launch workspace is index 0 and was there
-                    // first, so walking back from the last index puts the workspace the
-                    // user just added at the top. `index` still travels with the entry,
-                    // so what the page shows changes but which workspace a click means
-                    // does not.
-                    .rev()
+                    // The launch directory stays first: it is index 0 and the default
+                    // workspace, and added workspaces follow in the order added
+                    // (web-surface.md §1). `index` travels with each entry.
                     .map(|(i, w)| {
                         json!({
                             "index": i,
@@ -780,8 +784,7 @@ fn dispatch_surface(
                 st.workspaces
                     .iter()
                     .enumerate()
-                    // Newest added first, as in `workspace.list` (web-surface.md §2).
-                    .rev()
+                    // Home (index 0) first, then added workspaces in order (web-surface.md §2).
                     .map(|(i, w)| {
                         let root = sessions::client_root();
                         let mut sessions = sessions::list(&root, &w.dir);
@@ -2974,10 +2977,10 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// Purpose: the rail lists the workspace added last first and the launch workspace
-    /// last, so a workspace the user just added appears at the top of the list.
+    /// Purpose: both workspace lists put the launch directory first with index 0 and
+    /// `home: true`, and follow it with the added workspaces in the order added.
     #[test]
-    fn session_tree_lists_the_newest_workspace_first() {
+    fn workspace_lists_put_launch_directory_first() {
         let _guard = HOME_LOCK.lock().unwrap();
         let base = std::env::temp_dir().join(format!("loong-tree-order-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3023,32 +3026,47 @@ mod tests {
                 .unwrap();
             let _ = socket.read().unwrap();
         }
-        socket
-            .send(Message::text(
-                json!({"jsonrpc":"2.0","id":3,"method":"session.tree","params":{}}).to_string(),
-            ))
+        // Reopening the page opens a fresh socket whose tab must seat on home (index 0),
+        // not on whichever workspace a previous tab added last.
+        let request = format!("ws://{addr}/ws?token={token}")
+            .into_client_request()
             .unwrap();
-        let answer = socket.read().unwrap().into_text().unwrap().to_string();
-        let value: Value = serde_json::from_str(&answer).unwrap();
-        let workspaces = value["result"]["workspaces"].as_array().unwrap();
-        let dirs: Vec<String> = workspaces
-            .iter()
-            .map(|w| w["dir"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(
-            dirs,
-            vec![
-                second.display().to_string(),
-                first.display().to_string(),
-                workspace.display().to_string(),
-            ],
-            "the last workspace added is listed first: {workspaces:?}"
-        );
-        // `index` still names the workspace for the calls that take one, so the order
-        // shown on the page never changes which workspace a click means.
-        assert_eq!(workspaces[0]["index"].as_u64(), Some(2));
-        assert_eq!(workspaces[2]["index"].as_u64(), Some(0));
-        assert_eq!(workspaces[2]["home"].as_bool(), Some(true));
+        let (mut socket, _) = tungstenite::connect(request).unwrap();
+        for (id, method) in [(3, "session.tree"), (4, "workspace.list")] {
+            socket
+                .send(Message::text(
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}).to_string(),
+                ))
+                .unwrap();
+            let answer = socket.read().unwrap().into_text().unwrap().to_string();
+            let value: Value = serde_json::from_str(&answer).unwrap();
+            let result = &value["result"];
+            assert_eq!(
+                result["seat"].as_u64(),
+                Some(0),
+                "{method} keeps a fresh tab seated on the launch directory: {value}"
+            );
+            let workspaces = result["workspaces"].as_array().unwrap();
+            let dirs: Vec<String> = workspaces
+                .iter()
+                .map(|w| w["dir"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                dirs,
+                vec![
+                    std::fs::canonicalize(&workspace).unwrap().display().to_string(),
+                    std::fs::canonicalize(&first).unwrap().display().to_string(),
+                    std::fs::canonicalize(&second).unwrap().display().to_string(),
+                ],
+                "{method} lists the launch directory first, then added ones in order: {workspaces:?}"
+            );
+            assert_eq!(workspaces[0]["index"].as_u64(), Some(0));
+            assert_eq!(workspaces[1]["index"].as_u64(), Some(1));
+            assert_eq!(workspaces[2]["index"].as_u64(), Some(2));
+            assert_eq!(workspaces[0]["home"].as_bool(), Some(true));
+            assert_eq!(workspaces[1]["home"].as_bool(), Some(false));
+            assert_eq!(workspaces[2]["home"].as_bool(), Some(false));
+        }
 
         std::env::remove_var("LOONGAGENT_HOME");
         std::fs::remove_dir_all(&base).ok();
@@ -3124,8 +3142,7 @@ mod tests {
             .and_then(Value::as_array)
             .expect("a workspaces array");
         assert_eq!(workspaces.len(), 2, "{workspaces:?}");
-        // The rail shows the newest workspace first, so find one by the `index` it
-        // carries rather than by where it sits in the array.
+        // Look a workspace up by the `index` it carries rather than by array position.
         let at = |idx: u64| -> &Value {
             workspaces
                 .iter()
@@ -3790,5 +3807,55 @@ mod tests {
         assert_eq!(read["id"], json!(1), "{tagged}");
         // A line the surface cannot read is passed through: losing it would lose the only copy.
         assert_eq!(tag_line("not json", "s-1"), "not json");
+    }
+
+    /// Purpose: `SseTransport::read` yields `None` when idle so `run` keeps draining `Outbox`,
+    /// and delivers queued outbound lines to open `/events` subscribers after one POST.
+    ///
+    /// Serves: `surfaces.md` §4 — SSE replies reach the browser without a follow-up POST.
+    /// Design: `docs/design/surfaces.md` §4.
+    /// Up: `cargo test -p loong-web`.
+    /// Down: `SseTransport::{read, drain}`, `Outbox`, `SseClient::subscribers`.
+    /// Verify: `cargo test -p loong-web --lib sse_transport_drains_outbox`.
+    #[test]
+    fn sse_transport_drains_outbox_without_waiting_for_next_post() {
+        let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<String>();
+        let client = std::sync::Arc::new(crate::app::SseClient {
+            inbound_tx,
+            subscribers: std::sync::Mutex::new(Vec::new()),
+        });
+        let (sub_tx, sub_rx) = std::sync::mpsc::channel::<String>();
+        client.subscribers.lock().unwrap().push(sub_tx);
+
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<Message>();
+        let mut transport = crate::app::SseTransport {
+            client: std::sync::Arc::clone(&client),
+            inbound: inbound_rx,
+            rx: out_rx,
+        };
+
+        // 1. Idle read must return Ok(None) promptly (not block forever).
+        let start = std::time::Instant::now();
+        let line = transport.read().expect("read ok");
+        assert!(line.is_none(), "idle read returns None");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "bounded read"
+        );
+
+        // 2. Queue a reply in the outbox (Outbox holds the sender, like run_sse builds it) and
+        //    run the transport's drain step: it must reach the open SSE subscriber.
+        let outbox = crate::app::Outbox { tx: out_tx };
+        outbox
+            .text(r#"{"jsonrpc":"2.0","id":8,"result":{"workspaces":[]}}"#.to_string())
+            .expect("queue reply");
+        transport.drain(&mut || Ok(())).expect("drain outbox");
+        let received = sub_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("SSE subscriber receives reply without a new inbound POST");
+        assert!(received.contains("\"id\":8"), "{received}");
+
+        // Drop client so inbound channel closes cleanly.
+        drop(client);
     }
 }

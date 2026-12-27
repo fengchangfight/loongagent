@@ -1528,9 +1528,9 @@ fn events_stream(
 ///
 /// Serves: the browser's back-channel on a cloud host, where the chat box needs only
 /// server→client push plus a client POST (web-cloud-host.md D2).
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
+/// Design: `docs/design/web-surface.md` §3 (SSE), `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D2.
 /// Up: `handle_web`.
-/// Down: `SseHub::post`.
+/// Down: `SseHub::post` (no extra socket reads).
 /// Verify: `cargo test -p loong-web`.
 fn rpc_post(
     mut stream: TcpStream,
@@ -1541,9 +1541,9 @@ fn rpc_post(
     id: &str,
     body: String,
 ) -> Result<(), String> {
-    // Drain the request head, then answer.
-    let mut buffer = [0u8; 4096];
-    let _ = stream.read(&mut buffer);
+    // The request head and body were already consumed by `read_request_body`. Reading
+    // again here blocks forever on a keep-alive connection, where the browser sends no
+    // further bytes — this stalled every `/rpc` call and left the workspace on "加载中".
     let (status, body_out) = match hub.post(id, &*spawn, body) {
         Ok(()) => ("200 OK", String::new()),
         Err(reason) => ("400 Bad Request", reason),
@@ -3775,5 +3775,30 @@ mod tests {
             "POST /logout HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
         assert!(csrf.starts_with("HTTP/1.1 403"), "{csrf}");
+    }
+
+    /// Purpose: A browser-like keep-alive `POST /rpc` (no half-close) gets a prompt `200 OK`.
+    /// Design: `docs/design/surfaces.md` §4.
+    #[test]
+    fn sse_rpc_post_over_keep_alive_returns_without_waiting_for_eof() {
+        let addr = start_web_for_auth(None, WebTransport::Sse);
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"session.tree","params":{}}"#;
+        // Note: NO `Connection: close`, and we do NOT shutdown(SHUT_WR) — exactly what fetch() does.
+        let req = format!(
+            "POST /rpc?id=keepalive-test HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(800)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "keep-alive POST /rpc must answer 200 promptly, got: {resp:?}"
+        );
     }
 }

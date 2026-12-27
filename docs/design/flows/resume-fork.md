@@ -39,6 +39,9 @@ the session that repeated. Each file is read with `replay_lenient` up to its
   calls are known.
 - `tool.call` / `tool.result`: attached to the held assistant turn and flushed
   together by `flush_pending` → `push_assistant` / `push_tool_result`.
+- An assistant message whose `text` is empty/whitespace and that has no tool calls is
+  **skipped** in `flush_pending` (its `tool.result`s, if any, still flush): replaying
+  `content: ""`/`null` makes providers refuse the whole request with HTTP 400.
 - A `tool.result` whose `tool.call` the log never recorded is **dropped**: the
   provider rejects a `tool` message whose `tool_call_id` the assistant turn did not
   offer, and one unplaceable answer must not make the session unopenable. The other

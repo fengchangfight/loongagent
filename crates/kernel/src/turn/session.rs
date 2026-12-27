@@ -250,7 +250,15 @@ impl Kernel {
         )>,
     ) -> Result<(), KernelError> {
         if let Some((text, calls, results, seq)) = pending.take() {
-            self.push_assistant(None, text, &calls, Some(seq));
+            // A corrupt or legacy log may hold an assistant turn with neither text nor
+            // tool calls (e.g. a reply that was only a `<memory>` block, recorded before
+            // the loop guarded against it). Replaying it puts `content: ""`/`null` on the
+            // wire and breaks every later request with HTTP 400. Skip only the empty
+            // assistant bubble; any recorded tool results below still flush.
+            let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if has_text || !calls.is_empty() {
+                self.push_assistant(None, text, &calls, Some(seq));
+            }
             for (call_id, output, seq) in results {
                 self.push_tool_result(None, &call_id, &output, Some(seq));
             }

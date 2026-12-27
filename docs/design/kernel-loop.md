@@ -80,9 +80,9 @@ each renewal, so an approval resume still spends what the turn has left:
    retried as-is; a refusal becomes `KernelError::Model`. All three are
    [model-faults.md](model-faults.md). On success `Kernel::record_cost` appends
    `cost.recorded`; [cost-accounting.md](cost-accounting.md) owns the prices.
-7. **No tool calls.** If the reply is text only, the loop first offers one nudge
-   (§4). Otherwise `Kernel::record_assistant` appends `message.appended` and the
-   turn returns the text.
+7. **No tool calls.** If stripping the `<memory>` block leaves the text empty, the loop
+   nudges once and never records that reply; a second empty reply fails with
+   `ModelError::Protocol` (the HTTP 400 `"must not be empty"` guard). Otherwise one prose nudge (§4), then `record_assistant` records `message.appended`.
 8. **Tool calls.** The loop records the assistant message once, then calls
    `Kernel::dispatch` for each call in order. A dispatch that parks the turn returns
    `Dispatch::Pending`; the remaining calls get a `tool.call` and a `tool.result` saying

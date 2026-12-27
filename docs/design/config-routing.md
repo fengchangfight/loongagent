@@ -207,10 +207,10 @@ from an unreachable vendor.
 `ChatMessage` is tagged `system` / `user` / `assistant` / `tool`, with calls on the assistant
 message and `call_id` + `output` on the tool one. `ModelError` has `Transport`/`Protocol`.
 
-`OpenAiCompat` is the only real adapter (`ADAPTER_KINDS` is `["openai-compat"]`). It speaks the
-Chat Completions protocol over HTTP/HTTPS through `loong-http`: `stream: false` for `complete`,
-`stream: true` with `stream_options.include_usage` for `complete_streaming`. The streamed path
-reassembles text fragments and fragmented tool calls into exactly the response the plain path
+`OpenAiCompat` is the only real adapter (`ADAPTER_KINDS` is `["openai-compat"]`). `wire_messages`
+drops assistant messages with neither text nor `tool_calls` (HTTP 400 guard). It speaks Chat Completions
+over HTTP/HTTPS through `loong-http`: `stream: false` for `complete`, `stream: true` with
+`stream_options.include_usage` for `complete_streaming`. The streamed path reassembles text fragments and fragmented tool calls into exactly the response the plain path
 would have produced; a server that ignores `stream` and sends a whole `message` counts as one
 large fragment. `context_window` reports the built window, or `None` when nobody said.
 

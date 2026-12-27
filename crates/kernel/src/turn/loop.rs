@@ -447,6 +447,11 @@ impl Kernel {
         // then quoted the call in its summary must not be asked to write it again.
         let mut ran: Vec<String> = Vec::new();
         let mut nudged = false;
+        // Whether this segment has already pushed back on an empty reply. Unlike the
+        // prose nudges this one does not reset on a tool call: an empty answer is a
+        // malformed turn ending, not a description of work, so at most one re-ask is
+        // allowed per `run_inner` call before failing with a protocol error.
+        let mut empty_nudged = false;
         // The budget belongs to the turn, not to this run of the loop: an approval
         // resume re-enters here and must spend what is left, not a second budget.
         // A segment is one run of the step budget. A productive segment renews the
@@ -612,6 +617,25 @@ impl Kernel {
                     // nudge check or the record sees the text: it is the harness's, not
                     // the person's, and leaving it in would show it and bill it twice.
                     let text = self.absorb_memory_block(&response.text.unwrap_or_default(), true);
+                    // An empty visible answer with no tool calls (e.g. a reply that was
+                    // only a `<memory>` block, or all reasoning with no content) is never
+                    // a valid assistant turn: providers reject `{"role":"assistant",
+                    // "content":""}` with HTTP 400 on every later request. Nudge once for
+                    // real prose; if it still comes back empty, fail without recording it.
+                    if text.trim().is_empty() {
+                        if empty_nudged {
+                            return Err(KernelError::Model(loong_providers::ModelError::Protocol(
+                                "the model returned an empty reply (no text and no tool calls) twice in a row"
+                                    .to_string(),
+                            )));
+                        }
+                        empty_nudged = true;
+                        self.messages.push(ChatMessage::User {
+                            text: "Your last reply had no answer text: the reply was empty after removing the <memory> block, or was empty to begin with. Write the actual reply to the user now in plain text before the <memory> block, and do not put the reply inside <memory>.".to_string(),
+                        });
+                        self.entry_of.push(None);
+                        continue;
+                    }
                     // A reply that pastes a file, or prints a tool call, and never *calls* a
                     // tool is not a finished task. Object once, in as many words, and give the
                     // model a turn to act; if it does it again, accept the answer and let the

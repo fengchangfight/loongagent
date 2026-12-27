@@ -7894,3 +7894,162 @@ fn a_kernel_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Kernel>();
 }
+
+/// Purpose: A reply that is only a `<memory>` block (empty visible text and no tool calls) is nudged, never recorded as an empty assistant message.
+#[test]
+fn a_memory_block_only_reply_is_nudged_and_never_recorded_empty() {
+    // This is what broke session `sxt69wh3` at seq 1959: the model answered with only a
+    // `<memory>` block, `absorb_memory_block` stripped it to `""`, and the turn recorded
+    // `{"role":"assistant","text":""}` with no tool calls — which every later request
+    // replayed and the provider rejected with HTTP 400 ("assistant must not be empty").
+    let t = Temp::new();
+    let (model, seen) = RecordingModel::new(vec![
+        response(
+            vec![],
+            Some("<memory>\ntitle: fixed the bug\ndid: patched server.py\n</memory>"),
+        ),
+        response(
+            vec![],
+            Some("已修好：工作区一直“加载中”是因为 SSE 端口被占用。"),
+        ),
+    ]);
+    let mut k = Kernel::create(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    let outcome = k.submit("帮我修一下工作区加载问题").unwrap();
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("已修好：工作区一直“加载中”是因为 SSE 端口被占用。")
+    );
+
+    // Second request carries no empty assistant message and carries the correction.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the model was re-asked once");
+    for (index, messages) in seen.iter().enumerate() {
+        for message in messages {
+            if let ChatMessage::Assistant { text, tool_calls } = message {
+                assert!(
+                    text.as_deref()
+                        .map(|t| !t.trim().is_empty())
+                        .unwrap_or(false)
+                        || !tool_calls.is_empty(),
+                    "request {index} contained an empty assistant message: {messages:?}"
+                );
+            }
+        }
+    }
+    assert!(seen[1].iter().any(|m| matches!(
+        m,
+        ChatMessage::User { text } if text.contains("<memory>") || text.contains("memory_block")
+    )));
+
+    // The log holds no empty assistant message either.
+    drop(k);
+    let replay = loong_eventlog::replay(&t.log).unwrap();
+    for event in replay
+        .events
+        .iter()
+        .filter(|e| e.kind == "message.appended")
+    {
+        let msg: gen::MessageAppended = serde_json::from_value(event.data.clone()).unwrap();
+        assert!(
+            msg.role != gen::Role::Assistant || !msg.text.trim().is_empty(),
+            "log recorded an empty assistant message at seq {}",
+            event.seq
+        );
+    }
+}
+
+/// Purpose: A model that stays empty on every retry fails the turn with a protocol error and writes no empty assistant message.
+#[test]
+fn an_empty_reply_that_keeps_repeating_fails_without_recording_an_assistant_message() {
+    let t = Temp::new();
+    // Budget of 5 allows the first empty reply plus at most two nudges and one step.
+    let mut config = KernelConfig::new(&t.dir);
+    config.max_steps = 5;
+    let (model, seen) =
+        RecordingModel::new(vec![response(vec![], Some("")), response(vec![], Some(""))]);
+    let mut k = Kernel::create(&t.log, config, Box::new(model)).unwrap();
+    let err = k.submit("hi").unwrap_err();
+    assert!(
+        err.to_string().contains("empty") || err.to_string().contains("空"),
+        "the error explains the empty reply: {err}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "at most one retry, not a runaway loop"
+    );
+    let replay = loong_eventlog::replay(&t.log).unwrap();
+    for event in replay
+        .events
+        .iter()
+        .filter(|e| e.kind == "message.appended")
+    {
+        let msg: gen::MessageAppended = serde_json::from_value(event.data.clone()).unwrap();
+        assert!(
+            msg.role != gen::Role::Assistant,
+            "no assistant message may be recorded when the model never wrote one (seq {})",
+            event.seq
+        );
+    }
+}
+
+/// Purpose: Resuming a log that already contains a corrupt empty assistant event skips it and never puts it in the model's context.
+#[test]
+fn replay_skips_a_recorded_empty_assistant_message_without_tool_calls() {
+    let t = Temp::new();
+    {
+        let mut log = loong_eventlog::SessionLog::create(&t.log).unwrap();
+        log.append(
+            gen::event::MESSAGE_APPENDED,
+            serde_json::json!({"role": "user", "text": "first question"}),
+        )
+        .unwrap();
+        // The corrupted record from `sxt69wh3` seq 1959: empty text, and the next event is
+        // a summary or another user message, never a `tool.call`.
+        log.append(
+            gen::event::MESSAGE_APPENDED,
+            serde_json::json!({"role": "assistant", "text": ""}),
+        )
+        .unwrap();
+        log.append(
+            gen::event::MESSAGE_APPENDED,
+            serde_json::json!({"role": "user", "text": "follow up question"}),
+        )
+        .unwrap();
+    }
+    // A whitespace-only variant alongside a `tool.call` is also invalid and must be skipped.
+    {
+        let mut log = SessionLog::open(&t.log).unwrap();
+        log.append(
+            gen::event::MESSAGE_APPENDED,
+            serde_json::json!({"role": "assistant", "text": "   "}),
+        )
+        .unwrap();
+    }
+
+    let (model, seen) = RecordingModel::new(vec![response(vec![], Some("好的，继续。"))]);
+    let mut k = Kernel::open(&t.log, KernelConfig::new(&t.dir), Box::new(model)).unwrap();
+    k.submit("another turn").unwrap();
+
+    let seen = seen.lock().unwrap();
+    let messages = seen.last().expect("model was called");
+    for message in messages {
+        if let ChatMessage::Assistant { text, tool_calls } = message {
+            assert!(
+                text.as_deref()
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false)
+                    || !tool_calls.is_empty(),
+                "replayed history put an empty assistant message into the request: {messages:?}"
+            );
+        }
+    }
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| matches!(m, ChatMessage::User { .. }))
+            .count(),
+        3,
+        "all user turns survived, plus the live prompt: {messages:?}"
+    );
+}

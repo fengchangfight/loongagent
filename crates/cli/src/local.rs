@@ -1806,6 +1806,7 @@ mod tests {
             web_user: None,
             web_password: None,
             web_transport: "websocket".to_string(),
+            web_session_hours: None,
             positional: Vec::new(),
         };
         let empty = loong_config::Profile::default();

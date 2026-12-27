@@ -1522,6 +1522,50 @@ details.step.tool.failed > summary { background: rgba(248, 81, 73, 0.06); }
   background: var(--accent-soft);
 }
 
+#session-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 4px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+#session-chip[hidden] { display: none; }
+#session-chip .session-id {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.2;
+  min-width: 0;
+}
+#session-chip .session-user {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#session-chip .session-expiry {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  #session-chip .session-expiry { display: none; }
+}
+#logout-btn {
+  font-size: 12px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+#logout-btn:hover { color: var(--text); border-color: var(--accent); }
+
 /* The view itself: a sibling of #chat in the same flex row, so the rail stays put and the
  * two views never share the screen — `setView` flips the `hidden` attribute on each, and
  * `hidden` wins over the `display` below exactly as it does for the spinner. */

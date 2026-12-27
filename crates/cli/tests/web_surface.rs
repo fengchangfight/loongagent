@@ -1084,3 +1084,184 @@ fn cloud_host_login_cookie_is_enough_without_a_url_token() {
     let _ = child.wait();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Purpose: End-to-end with `--web-user`, `--web-password` and `--web-session-hours 12`:
+/// the login page states the 12-hour lifetime, a wrong password gets no cookie, signing in
+/// sets an expiring cookie, `/api/session` names the user and expiry, the served page carries
+/// the username chip and logout button, `POST /logout` clears the cookie, an expired cookie
+/// is refused, and `--web-session-hours 0` is rejected on the command line.
+/// Design: `docs/design/surfaces.md` §4; `docs/design/web-surface.md` §4.
+/// Up: `cargo test -p loongagent --test web_surface`.
+/// Down: the `loongagent web` binary's login, session and logout routes.
+/// Verify: `cargo test -p loongagent --test web_surface login_shows_username_expiry_and_logout`.
+#[test]
+fn login_shows_username_expiry_and_logout() {
+    let dir = workspace();
+    let exe = env!("CARGO_BIN_EXE_loongagent");
+    let mut command = common::isolated_command_at(std::path::Path::new(exe));
+    command
+        .arg("web")
+        .arg("--session")
+        .arg(dir.join("s.jsonl"))
+        .arg("--cwd")
+        .arg(&dir)
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--web-user")
+        .arg("alice")
+        .arg("--web-password")
+        .arg("topsecret123")
+        .arg("--web-session-hours")
+        .arg("12")
+        .env("LOONGAGENT_BASE_URL", "http://127.0.0.1:9/v1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = command.spawn().expect("loongagent web runs");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut port = 0u16;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("http://127.0.0.1:") {
+            port = rest.split('/').next().unwrap().parse().expect("port");
+            break;
+        }
+    }
+    assert!(port > 0, "server printed its port");
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
+
+    let raw = |req: String| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    // Login page states the 12-hour validity.
+    let login_page = raw(format!(
+        "GET /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(login_page.contains("登录有效期 12 小时"), "{login_page}");
+
+    // Wrong password sets no cookie.
+    let bad_form = "user=alice&password=nope";
+    let bad = raw(format!(
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_form}",
+        bad_form.len()
+    ));
+    assert!(
+        bad.to_ascii_lowercase().contains("set-cookie") == false,
+        "wrong password sets no cookie: {bad}"
+    );
+
+    // Correct password sets a 12h cookie.
+    let form = "user=alice&password=topsecret123";
+    let ok = raw(format!(
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    ));
+    assert!(ok.starts_with("HTTP/1.1 303"), "{ok}");
+    assert!(ok.contains("Max-Age=43200"), "12h Max-Age: {ok}");
+    let set_cookie_line = ok
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("Set-Cookie header");
+    let cookie_pair = set_cookie_line
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        cookie_pair.contains("loong_auth=alice."),
+        "user in cookie: {cookie_pair}"
+    );
+
+    // /api/session reports username and ~12h expiry.
+    let sess = raw(format!(
+        "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(sess.starts_with("HTTP/1.1 200"), "{sess}");
+    assert!(sess.contains("\"user\":\"alice\""), "{sess}");
+    let body_json: Value = serde_json::from_str(sess.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let exp = body_json["expires_at"].as_u64().expect("expires_at");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        exp > now + 11 * 3600 && exp <= now + 12 * 3600,
+        "expiry ~12h out: {exp} vs {now}"
+    );
+
+    // Index page ships the session chip and logout button.
+    let index = raw(format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        index.contains("id=\"session-chip\""),
+        "index has session chip"
+    );
+    assert!(
+        index.contains("id=\"logout-btn\""),
+        "index has logout button"
+    );
+
+    // Logout clears the cookie.
+    let out = raw(format!(
+        "POST /logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(out.starts_with("HTTP/1.1 303"), "{out}");
+    assert!(out.contains("Max-Age=0"), "logout clears cookie: {out}");
+    assert!(
+        out.contains("Location: /login"),
+        "logout redirects to login: {out}"
+    );
+
+    // An expired cookie (even with well-formed parts) is rejected without a valid signature,
+    // and a forged expiry breaks the HMAC signature.
+    let forged = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: loong_auth=alice.{}.deadbeef\r\nConnection: close\r\n\r\n",
+        now + 999999
+    );
+    let forged_resp = raw(forged);
+    assert!(
+        forged_resp.starts_with("HTTP/1.1 303"),
+        "forged expiry refused: {forged_resp}"
+    );
+
+    // CLI validation refuses 0 hours.
+    let mut bad_cmd = common::isolated_command_at(std::path::Path::new(exe));
+    let bad_flag = bad_cmd
+        .args(["web", "--web-session-hours", "0"])
+        .output()
+        .expect("run bad flag");
+    assert!(!bad_flag.status.success(), "--web-session-hours 0 refused");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::remove_dir_all(&dir).ok();
+}

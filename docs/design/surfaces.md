@@ -154,11 +154,12 @@ catalogue, and a panel that renders the event stream — model toolbar, thinking
 approvals, usage footer. `loong-web` owns the routing (`workspace.*`, `session.list/open/delete`);
 everything that touches a session is forwarded unchanged to that workspace's server child, so the
 bridge stays ignorant of the turn protocol and the surface rule of §6 holds; the shape is
-[web-surface.md](web-surface.md)'s. **Login uses a cookie, never a URL token.** `loongagent web`
-puts no `#token=` in its URL. With `--web-user`/`--web-password`, routes bounce to `/login` until
-a valid `loong_auth` cookie (`HttpOnly`, `SameSite=Strict`) is presented; that cookie alone
-authorises `/ws`, SSE `/events`, `/rpc` and HTTP routes. With no password (loopback default)
-cross-site `Origin`/`Sec-Fetch-Site` requests get 403. SSE sends `X-Accel-Buffering: no`.
+[web-surface.md](web-surface.md)'s. **Login uses a cookie, never a URL token.** `loongagent web` puts no `#token=` in its URL. With
+`--web-user`/`--web-password` routes bounce to `/login` until a valid `loong_auth` cookie (`HttpOnly`,
+`SameSite=Strict`) arrives; it alone authorises every route. It holds `<user>.<expires_unix>.<hmac>`
+(HMAC key `password` over `user:expires`), default 24 h (`--web-session-hours`); `GET /api/session`
+returns `{user, expires_at, ttl_seconds}` and renews past half-life. `POST /logout` clears it and
+redirects to `/login`. Without a password `/api/session` returns `{"user":null}` and cross-site requests get 403. SSE sends `X-Accel-Buffering: no`.
 
 **One portal, several surfaces.** `Router` (`prefix`, `answer`) plus `serve_with` mount a surface
 under a prefix with its own token-checked `/ws`: `loongagent reverse` uses this path and keeps its

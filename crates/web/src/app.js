@@ -251,6 +251,9 @@ function openSocket() {
     boot();
   };
   ws.onclose = () => {
+    // A close right after login expiry comes from the server refusing our cookie;
+    // `/api/session` then bounces us to `/login` instead of leaving a dead page open.
+    refreshSessionChip();
     linkLost("服务器关闭了连接——刷新页面重试");
   };
   ws.onerror = () => {
@@ -2646,4 +2649,65 @@ async function submit() {
 
 loadCollapsed();
 wireShortcuts();
+// The session chip in the top-right corner: who is signed in, when the login expires,
+// and a one-click logout. Only shown on a login-gated host (`--web-user`); a local
+// password-less listener answers `{user: null}` and keeps the chip hidden (surfaces.md §4).
+async function refreshSessionChip() {
+  try {
+    const res = await fetch("/api/session", { cache: "no-store", redirect: "manual" });
+    if (res.type === "opaqueredirect" || res.status === 303) {
+      // Login expired on the server: send the tab back to the login page.
+      if (location.pathname !== "/login") location.href = "/login";
+      return null;
+    }
+    if (!res.ok) return null;
+    const info = await res.json();
+    const chip = el("session-chip");
+    if (!info || !info.user) {
+      if (chip) chip.hidden = true;
+      return info;
+    }
+    chip.hidden = false;
+    const userLabel = el("session-user");
+    userLabel.textContent = info.user;
+    const expLabel = el("session-expiry");
+    if (info.expires_at) {
+      const when = new Date(info.expires_at * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      const short = `${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())}`;
+      const leftH = Math.max(0, (info.expires_at * 1000 - Date.now()) / 3600000);
+      const leftText = leftH >= 1 ? `${Math.floor(leftH)} 小时` : `${Math.max(1, Math.round(leftH * 60))} 分钟`;
+      if (expLabel) expLabel.textContent = `剩 ${leftText} · 至 ${short}`;
+      chip.title = `当前账号：${info.user}\n登录有效期至 ${when.toLocaleString()}（剩余约 ${leftText}）\n正常使用时自动续期；点「登出」立即结束本次登录`;
+      userLabel.title = chip.title;
+      if (expLabel) expLabel.title = chip.title;
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+(function initSessionChip() {
+  const logoutBtn = el("logout-btn");
+  if (!logoutBtn) return;
+  logoutBtn.addEventListener("click", async () => {
+    logoutBtn.disabled = true;
+    try {
+      await fetch("/logout", { method: "POST" });
+    } catch {
+      // Even if the server dropped us, navigating to /login will force a fresh sign-in.
+    }
+    location.href = "/login";
+  });
+  refreshSessionChip();
+  // Periodically touch /api/session so an active user's cookie renews past half-life,
+  // and an expired session is noticed promptly even if the socket has not dropped yet.
+  setInterval(refreshSessionChip, 5 * 60 * 1000);
+  // When WebSocket closes, check whether it closed because login expired.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshSessionChip();
+  });
+})();
+
 connect();

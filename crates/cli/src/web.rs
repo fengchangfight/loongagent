@@ -6,7 +6,7 @@
 //!   (`loong_auth`). No URL fragment token (surfaces.md §4).
 //! - **Design:** `docs/design/surfaces.md` §4; `docs/superpowers/plans/2026-12-23-web-cloud-host.md`.
 //! - **Upstream:** `main.rs`'s `web` arm parses the flags and calls `web`.
-//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{bind, serve_web_with_transport}` and `Profile::explain_all`.
+//! - **Downstream:** `ChildTransport` for the server child, `loong_web::{bind, serve_web_with_session_ttl}` and `Profile::explain_all`.
 //! - **Verify:** `cargo test -p loongagent --test web_surface` · `./scripts/check.sh`
 
 use super::*;
@@ -93,13 +93,14 @@ impl loong_web::Session for WebSession {
 /// Serves: `loongagent web`.
 /// Design: `docs/design/web-surface.md` §§1–3; `docs/design/surfaces.md` §4.
 /// Up: `main.rs`'s `web` arm; no other caller.
-/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{bind, serve_web_with_transport}`.
+/// Down: `Args::settings_with_pack`, `ChildTransport::spawn` (per workspace), `loong_web::{bind, serve_web_with_session_ttl}`.
 /// The URL is printed, not opened: on a cloud host there is no local browser to raise
 /// (web-cloud-host.md D1).
 /// Verify: `cargo test -p loongagent --test web_surface`.
 pub(crate) fn web(args: Args) -> Result<(), String> {
     let home = std::fs::canonicalize(&args.cwd).unwrap_or_else(|_| args.cwd.clone());
     let (listener, addr) = loong_web::bind(&args.bind, args.port)?;
+    let session_hours = args.web_session_hours.unwrap_or(24);
     // The optional login-page gate for a public listener (surfaces.md §4). A
     // username without a password is refused, like `loongagent kb`; the password may
     // come from `LOONG_WEB_PASSWORD` so it stays out of `ps`.
@@ -199,7 +200,9 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     println!();
     if auth.is_some() {
         println!("Sign-in is on: open the address and enter the username and password on");
-        println!("the login page (you can also set a reverse proxy domain to this address).");
+        println!(
+            "the login page (login valid {session_hours} h, auto-renewed while active; `登出` in the top bar)."
+        );
         println!("Bound to {addr}.");
     } else {
         println!("No password is set: loopback serves this machine directly, and cross-site");
@@ -210,7 +213,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
     // raise, and the operator copies the address into their own (web-cloud-host.md D1).
     // D2: the transport the browser speaks. WebSocket is the default; SSE clears the
     // proxies and middleboxes a WebSocket upgrade can trip on (web-cloud-host.md D2).
-    loong_web::serve_web_with_transport(
+    loong_web::serve_web_with_session_ttl(
         listener,
         String::new(),
         home.clone(),
@@ -234,6 +237,7 @@ pub(crate) fn web(args: Args) -> Result<(), String> {
         std::sync::Arc::new(loong_tui::interrupt),
         auth,
         web_transport,
+        session_hours * 3600,
     );
     Ok(())
 }

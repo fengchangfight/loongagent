@@ -102,9 +102,9 @@ the page (model names, paths, the wordmark, `YOLO`, `GOD`) stay as they are.
 
 Three regions, all fed by the event stream:
 
-- **Banner** — favicon, the wordmark in capitals, and the terminal's own inscription
-  `⟬ ᛭ 兴云吐雾 ⋄ 隐介藏形 ᛭ ⟭` (`surfaces.md` §3, the TUI's `MARK_SUBLINE`), so the two
-  surfaces introduce themselves alike; it sheds runes, then itself, as the window narrows.
+- **Banner** — favicon, wordmark, inscription, and right-side **统计** plus, when `--web-user`
+  is set, a user chip (username; title shows expiry from `GET /api/session`) and **登出**
+  (`POST /logout`). Hidden when `user` is `null`.
   Then the **model bar**: a flat row of slots, one per `model.list` entry, every model
   drawn at once — the TUI's own bar (ADR-0008, `surfaces.md` §3), not a dropdown, because
   reaching for another model is usually mid-sentence and a menu costs a click and a read.

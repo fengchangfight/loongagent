@@ -102,6 +102,8 @@ USAGE:
   loongagent repair [ID|PATH ...] [--all] [--check] [--cwd DIR]   renumber a log two writers broke
   loongagent repl           [--session PATH] [--cwd DIR] [--model NAME]   line mode (any pipe)
   loongagent web            [--session PATH] [--cwd DIR] [--model NAME] [--port N] [--bind IP]
+                            [--web-user NAME --web-password PASS] [--web-session-hours N]
+                            [--web-transport websocket|sse]
   loongagent kb             [--host ADDR] [--port N] [--user NAME --password PASS]
                             [--reindex] [--model NAME] [--expand-model NAME]
                             serve this directory's markdown as a knowledge base: index it,
@@ -214,6 +216,8 @@ struct Args {
     /// `--web-transport`: WebSocket (default) or SSE for a cloud host where proxies block
     /// upgrades (web-cloud-host.md D2).
     web_transport: String,
+    /// `--web-session-hours`: hours a login cookie stays valid (default 24, surfaces.md §4).
+    web_session_hours: Option<u64>,
     /// `setup`: the control plane's address, its pinned public key, and a token
     /// reference. All three can be answered interactively instead.
     control_url: Option<String>,
@@ -323,6 +327,7 @@ impl Args {
             web_user: None,
             web_password: None,
             web_transport: "websocket".to_string(),
+            web_session_hours: None,
             control_url: None,
             control_key: None,
             control_token: None,
@@ -476,6 +481,19 @@ impl Args {
                         .get(i)
                         .ok_or("--web-transport needs websocket|sse")?
                         .clone();
+                }
+                "--web-session-hours" => {
+                    i += 1;
+                    let raw = rest
+                        .get(i)
+                        .ok_or("--web-session-hours needs a positive hour count")?;
+                    let hours: u64 = raw.parse().map_err(|_| {
+                        "--web-session-hours must be a positive integer".to_string()
+                    })?;
+                    if hours == 0 || hours > 24 * 365 {
+                        return Err("--web-session-hours must be between 1 and 8760".to_string());
+                    }
+                    args.web_session_hours = Some(hours);
                 }
                 "--roster" => {
                     i += 1;

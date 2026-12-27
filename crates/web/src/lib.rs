@@ -311,6 +311,7 @@ pub fn serve_web_with_models(
         stop,
         None,
         WebTransport::Websocket,
+        DEFAULT_SESSION_TTL_SECONDS,
     );
 }
 
@@ -340,6 +341,7 @@ pub fn serve_web_with_auth(
         Arc::new(|_: u32| {}),
         auth,
         WebTransport::Websocket,
+        DEFAULT_SESSION_TTL_SECONDS,
     );
 }
 
@@ -370,6 +372,7 @@ pub fn serve_web_with_models_auth(
         stop,
         auth,
         WebTransport::Websocket,
+        DEFAULT_SESSION_TTL_SECONDS,
     );
 }
 
@@ -393,6 +396,40 @@ pub fn serve_web_with_transport(
     auth: Option<(String, String)>,
     web_transport: WebTransport,
 ) {
+    serve_web_with_session_ttl(
+        listener,
+        token,
+        home,
+        start_session,
+        models,
+        stop,
+        auth,
+        web_transport,
+        DEFAULT_SESSION_TTL_SECONDS,
+    );
+}
+
+/// Purpose: `serve_web_with_transport` with a configurable login lifetime (`--web-session-hours`).
+///
+/// Serves: `crates/cli/src/web.rs` when the operator sets session hours (surfaces.md §4).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `crates/cli/src/web.rs`.
+/// Down: `serve_web_with_full`.
+/// Verify: `cargo test -p loongagent --test web_surface`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_web_with_session_ttl(
+    listener: TcpListener,
+    token: String,
+    home: PathBuf,
+    start_session: Arc<
+        dyn Fn(&std::path::Path, Option<&str>) -> Result<Started, String> + Send + Sync,
+    >,
+    models: Arc<dyn ModelSetup>,
+    stop: StopSignal,
+    auth: Option<(String, String)>,
+    web_transport: WebTransport,
+    session_ttl_seconds: u64,
+) {
     serve_web_with_full(
         listener,
         token,
@@ -402,6 +439,7 @@ pub fn serve_web_with_transport(
         stop,
         auth,
         web_transport,
+        session_ttl_seconds,
     );
 }
 
@@ -425,6 +463,7 @@ fn serve_web_with_full(
     stop: StopSignal,
     auth: Option<(String, String)>,
     web_transport: WebTransport,
+    session_ttl_seconds: u64,
 ) {
     let state = Arc::new(Mutex::new(app::State::new()));
     let sse_hub = app::SseHub::new();
@@ -455,6 +494,7 @@ fn serve_web_with_full(
         let models = Arc::clone(&models);
         let stop = Arc::clone(&stop);
         let auth = auth.clone();
+        let session_ttl_seconds = session_ttl_seconds;
         let sse_hub = std::sync::Arc::clone(&sse_hub);
         let spawn_sse = std::sync::Arc::clone(&spawn_sse);
         std::thread::spawn(move || {
@@ -467,6 +507,7 @@ fn serve_web_with_full(
                 models,
                 stop,
                 auth,
+                session_ttl_seconds,
                 web_transport,
                 sse_hub,
                 spawn_sse,
@@ -512,44 +553,184 @@ pub fn serve_with(
 /// The auth is cookie-based: a successful login sets a signed cookie, and every
 /// request after carries it. The browser's own Basic Auth dialog is not used.
 ///
-/// Serves: the cloud-host deployment, where the listener is public and the page
-/// must not open to anyone who can reach the port (web-cloud-host.md D3).
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `handle_web`, `handle_routed`.
-/// Down: `base64` decode, HMAC-SHA256, and a constant-time byte compare.
+/// Serves: `handle_web` on a `--web-user` listener: the `loong_auth` cookie carries
+/// `<user>.<expires_unix>.<hmac>` signed with the password, valid for `session_ttl`
+/// seconds from login and renewed by `GET /api/session` (surfaces.md §4).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `handle_web`.
+/// Down: `session_cookie_value`, constant-time compare, and expiry check.
 /// Verify: `cargo test -p loong-web --lib auth_`.
-fn check_auth(headers: &[&str], expected: Option<(&str, &str)>) -> AuthCheck {
+fn check_auth(headers: &[&str], expected: Option<(&str, &str)>, now: u64) -> AuthCheck {
     let Some((user, password)) = expected else {
         return AuthCheck::Allowed;
     };
-    let cookie = headers.iter().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("cookie") {
-            Some(value.trim())
-        } else {
-            None
-        }
-    });
-    let Some(cookie) = cookie else {
+    let value = cookie_value(headers, "loong_auth");
+    let Some(value) = value else {
         return AuthCheck::RedirectToLogin;
     };
-    let Some(value) = cookie.split(';').find_map(|pair| {
-        let (k, v) = pair.trim().split_once('=')?;
-        if k == "loong_auth" {
-            Some(v)
-        } else {
-            None
-        }
-    }) else {
-        return AuthCheck::RedirectToLogin;
-    };
-    // Verify: HMAC-SHA256 of "user:password" with the password as key.
-    let expected_mac = auth_mac(user, password);
-    if constant_time_eq(value.as_bytes(), expected_mac.as_bytes()) {
-        AuthCheck::Allowed
-    } else {
-        AuthCheck::RedirectToLogin
+    match parse_session_cookie(&value, password, now) {
+        Some((name, expires)) if name == user => AuthCheck::Authenticated {
+            user: name,
+            expires,
+        },
+        _ => AuthCheck::RedirectToLogin,
     }
+}
+
+/// Purpose: Pull one named cookie's raw value out of the request's `Cookie` header(s).
+///
+/// Serves: `check_auth` and `handle_web`'s `/api/session` branch.
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `check_auth`, `handle_web`.
+/// Down: header splitting on `Cookie:` and `;`.
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn cookie_value(headers: &[&str], wanted: &str) -> Option<String> {
+    for line in headers {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for pair in value.split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=') {
+                if k.trim() == wanted {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Purpose: Current unix time in seconds for cookie expiry and renewal decisions.
+/// Contract: `now_unix` returns whole seconds since 1970-01-01 UTC; tests pass their own clock.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Purpose: Default login lifetime — 24 hours (`--web-session-hours` overrides it).
+const DEFAULT_SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
+
+/// Purpose: Build the signed cookie value `<user>.<expires>.<hmac>` for one login.
+///
+/// Serves: `handle_login` (on sign-in) and `session_api_response` (on renewal).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `handle_login`, `session_api_response`, tests.
+/// Down: `hmac_sha256_hex` with `password` as the key over `"{user}:{expires}"`.
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn session_cookie_value(user: &str, expires: u64, password: &str) -> String {
+    format!(
+        "{user}.{expires}.{}",
+        hmac_sha256_hex(password, &format!("{user}:{expires}"))
+    )
+}
+
+/// Purpose: Verify and decode `<user>.<expires>.<hmac>`, returning `(user, expires)` while unexpired.
+///
+/// Serves: `check_auth` and `session_api_response` to reject tampered or expired cookies.
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `check_auth`, `session_api_response`.
+/// Down: `hmac_sha256_hex` and `constant_time_eq`.
+/// Verify: `cargo test -p loong-web --lib auth_`.
+fn parse_session_cookie(value: &str, password: &str, now: u64) -> Option<(String, u64)> {
+    let (head, sig) = value.rsplit_once('.')?;
+    let (user, exp_str) = head.rsplit_once('.')?;
+    if user.is_empty() || user.contains(';') || user.contains('\r') || user.contains('\n') {
+        return None;
+    }
+    let expires: u64 = exp_str.parse().ok()?;
+    if expires <= now {
+        return None;
+    }
+    let expected = hmac_sha256_hex(password, &format!("{user}:{expires}"));
+    if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    Some((user.to_string(), expires))
+}
+
+/// Purpose: HMAC-SHA256 of `message` keyed by `password`, hex-encoded.
+/// Contract: pure deterministic MAC; shared by cookie signing and tests.
+fn hmac_sha256_hex(password: &str, message: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(password.as_bytes()).expect("hmac key");
+    mac.update(message.as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
+}
+
+/// Purpose: Build the `200 OK` JSON answer (plus a renewal `Set-Cookie` past half-life) for `/api/session`.
+///
+/// Serves: `handle_web`'s `/api/session` route.
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `handle_web`.
+/// Down: `session_cookie_value` when the remaining life is under `ttl_seconds / 2`.
+/// Verify: `cargo test -p loong-web --lib session_endpoint_reports_renews_and_logout_clears`.
+fn session_api_response(
+    auth: Option<(&str, &str)>,
+    cookie_raw: &str,
+    ttl_seconds: u64,
+    now: u64,
+) -> String {
+    let Some((_u, password)) = auth else {
+        return session_api_anonymous_response();
+    };
+    let Some((user, expires)) = parse_session_cookie(cookie_raw, password, now) else {
+        return "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_string();
+    };
+    let remaining = expires.saturating_sub(now);
+    let effective_expires = if remaining.saturating_mul(2) < ttl_seconds {
+        now + ttl_seconds
+    } else {
+        expires
+    };
+    let body = serde_json::json!({
+        "user": user,
+        "expires_at": effective_expires,
+        "ttl_seconds": ttl_seconds
+    })
+    .to_string();
+    let renew_cookie = if effective_expires != expires {
+        Some(format!(
+            "loong_auth={}; Path=/; Max-Age={ttl_seconds}; HttpOnly; SameSite=Strict",
+            session_cookie_value(&user, effective_expires, password)
+        ))
+    } else {
+        None
+    };
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n"
+    );
+    if let Some(c) = renew_cookie {
+        head.push_str(&format!("Set-Cookie: {c}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    head
+}
+
+/// Purpose: `/api/session` answer on a listener without credentials (`{"user":null}`).
+/// Contract: pure HTTP response builder returning 200 OK JSON `{"user":null}` with `no-store`.
+fn session_api_anonymous_response() -> String {
+    let body = r#"{"user":null}"#;
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Purpose: `POST /logout` — clear `loong_auth` in the browser and send it back to `/login`.
+/// Contract: pure HTTP response builder returning 303 to `/login` and a `Max-Age=0` cookie.
+fn logout_response() -> String {
+    "HTTP/1.1 303 See Other\r\nLocation: /login\r\nSet-Cookie: loong_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        .to_string()
 }
 
 /// Purpose: Decide whether a request comes from this server's own pages when no login is set.
@@ -599,11 +780,21 @@ fn origin_is_same(headers: &[&str]) -> bool {
     authority.eq_ignore_ascii_case(host)
 }
 
+/// Purpose: Write an already-formatted HTTP response to a stream after consuming its request.
+/// Contract: `handle_web` uses it for `/api/session` and `/logout` plain HTTP replies.
+fn write_static_response(mut stream: TcpStream, response: &str) -> Result<(), String> {
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+    stream
+        .write_all(response.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
 /// Purpose: Refuse a cross-site request on a loopback listener with a 403.
 ///
 /// Serves: `handle_web` when `origin_is_same` fails, on both plain HTTP routes and the
 /// WebSocket upgrade (where a non-101 status makes the browser's handshake fail).
-/// Contract: `docs/design/surfaces.md` §4 — loopback cross-site requests get 403.
 /// Design: `docs/design/surfaces.md` §4 (ADR-0009).
 /// Up: `handle_web`, `websocket_web`.
 /// Down: the 403 write.
@@ -625,25 +816,8 @@ fn refuse_cross_site(mut stream: TcpStream) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Purpose: Compute the MAC for a valid credential pair.
-///
-/// Serves: `check_auth` and the login handler, so both ends agree on the cookie value.
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `check_auth`, `handle_login`.
-/// Down: HMAC-SHA256 (from `hmac` + `sha2`).
-/// Verify: `cargo test -p loong-web --lib auth_`.
-fn auth_mac(user: &str, password: &str) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    let mut mac = Hmac::<Sha256>::new_from_slice(password.as_bytes()).unwrap();
-    mac.update(user.as_bytes());
-    mac.update(b":");
-    mac.update(password.as_bytes());
-    hex_encode(&mac.finalize().into_bytes())
-}
-
 /// Purpose: Hex-encode bytes without a dependency.
-/// Contract: `auth_mac` hex-encodes its HMAC digest; pure byte-to-lowercase-hex conversion.
+/// Contract: `hmac_sha256_hex` hex-encodes its HMAC digest; pure byte-to-lowercase-hex conversion.
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -676,8 +850,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Verify: `cargo test -p loong-web --lib login_cookie_alone_opens_every_web_route`.
 #[derive(Debug, PartialEq)]
 enum AuthCheck {
-    /// The request is allowed through.
+    /// The request is allowed through without credentials configured.
     Allowed,
+    /// The request carries a valid login cookie for `user` until `expires`.
+    Authenticated {
+        /// The signed-in account's name, shown in the banner.
+        user: String,
+        /// Unix seconds at which the login expires.
+        expires: u64,
+    },
     /// The request needs to log in first.
     RedirectToLogin,
 }
@@ -743,87 +924,18 @@ fn redirect_to_login(mut stream: TcpStream) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Purpose: Answer the login page: a form that posts to itself.
+/// Purpose: Handle `POST /login`: check the form and set the cookie, or re-show the form.
 ///
-/// Serves: the cloud-host deployment, where the listener is public and the page
-/// must not open to anyone who can reach the port (web-cloud-host.md D3).
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `handle_web` for `GET /login`.
-/// Down: the TCP writes.
+/// Serves: the cloud-host deployment's sign-in (surfaces.md §4).
+/// Design: `docs/design/surfaces.md` §4.
+/// Up: `handle_web`'s auth gate.
+/// Down: `session_cookie_value`, `login_page_after_read`.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
-fn login_page(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> {
-    // Read the request head (it was only peeked), then answer. A GET has no body.
-    let mut buffer = [0u8; 4096];
-    let mut raw: Vec<u8> = Vec::new();
-    loop {
-        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
-        }
-        raw.extend_from_slice(&buffer[..read]);
-        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if raw.len() > 64 * 1024 {
-            break;
-        }
-    }
-    let error_html = error.map_or(String::new(), |e| format!("<p class=\"error\">{e}</p>"));
-    let body = format!(
-        r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>loongagent — 登录</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; background: #0a0a0a; color: #e0e0e0;
-         display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
-  form {{ background: #1a1a1a; padding: 2rem; border-radius: 8px; min-width: 320px; }}
-  h1 {{ margin: 0 0 1.5rem; font-size: 1.25rem; font-weight: 500; }}
-  label {{ display: block; margin-bottom: 0.5rem; font-size: 0.875rem; color: #888; }}
-  input {{ width: 100%; padding: 0.5rem; margin-bottom: 1rem; background: #0a0a0a;
-          border: 1px solid #333; border-radius: 4px; color: #e0e0e0; box-sizing: border-box; }}
-  button {{ width: 100%; padding: 0.75rem; background: #3b82f6; color: white; border: none;
-           border-radius: 4px; cursor: pointer; font-size: 1rem; }}
-  button:hover {{ background: #2563eb; }}
-  .error {{ color: #ef4444; font-size: 0.875rem; margin-bottom: 1rem; }}
-</style>
-</head>
-<body>
-<form method="post" action="/login">
-  <h1>loongagent</h1>
-  {error_html}
-  <label for="user">用户名</label>
-  <input type="text" id="user" name="user" required autofocus>
-  <label for="password">密码</label>
-  <input type="password" id="password" name="password" required>
-  <button type="submit">登录</button>
-</form>
-</body>
-</html>"#
-    );
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body.as_bytes()))
-        .and_then(|_| stream.flush())
-        .map_err(|e| e.to_string())
-}
-
-/// Purpose: Handle a login POST: check the credentials, set the cookie, redirect home.
-///
-/// Serves: the login form's action, so a correct login opens the surface and a wrong one
-/// gets another try.
-/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
-/// Up: `handle_web` for `POST /login`.
-/// Down: `auth_mac`, `login_page`.
-/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
-fn handle_login(mut stream: TcpStream, expected: Option<(&str, &str)>) -> Result<(), String> {
+fn handle_login(
+    mut stream: TcpStream,
+    expected: Option<(&str, &str)>,
+    ttl_seconds: u64,
+) -> Result<(), String> {
     // The head was only peeked; consume it now, then read the body.
     let mut buffer = [0u8; 4096];
     let mut raw: Vec<u8> = Vec::new();
@@ -874,8 +986,10 @@ fn handle_login(mut stream: TcpStream, expected: Option<(&str, &str)>) -> Result
         if constant_time_eq(user.as_bytes(), expected_user.as_bytes())
             & constant_time_eq(password.as_bytes(), expected_pass.as_bytes())
         {
-            let mac = auth_mac(user, password);
-            let cookie = format!("loong_auth={mac}; Path=/; HttpOnly; SameSite=Strict");
+            let value = session_cookie_value(user, now_unix() + ttl_seconds, password);
+            let cookie = format!(
+                "loong_auth={value}; Path=/; Max-Age={ttl_seconds}; HttpOnly; SameSite=Strict"
+            );
             let body = "redirecting to /";
             let head = format!(
                 "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: {cookie}\r\n\
@@ -890,7 +1004,32 @@ fn handle_login(mut stream: TcpStream, expected: Option<(&str, &str)>) -> Result
     }
     // Wrong credentials: show the form again with the error. The request is already
     // consumed, so answer without reading.
-    login_page_after_read(stream, Some("用户名或密码错误"))
+    login_page_after_read(stream, Some("用户名或密码错误"), ttl_seconds)
+}
+
+/// Purpose: Answer the login page: a form that posts to itself.
+///
+/// Serves: the cloud-host deployment, where the listener is public and the page
+/// must not open to anyone who can reach the port (web-cloud-host.md D3).
+/// Design: `docs/superpowers/plans/2026-12-23-web-cloud-host.md` D3.
+/// Up: `handle_web` for `GET /login`.
+/// Down: the TCP writes.
+/// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
+fn login_page(mut stream: TcpStream, error: Option<&str>, ttl_seconds: u64) -> Result<(), String> {
+    // Read the request head (it was only peeked), then answer. A GET has no body.
+    let mut buffer = [0u8; 4096];
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() > 64 * 1024 {
+            break;
+        }
+    }
+    login_page_after_read(stream, error, ttl_seconds)
 }
 
 /// Purpose: Answer the login page when the request has already been read.
@@ -901,8 +1040,13 @@ fn handle_login(mut stream: TcpStream, expected: Option<(&str, &str)>) -> Result
 /// Up: `handle_login`.
 /// Down: the TCP writes.
 /// Verify: `cargo test -p loong-web --lib a_server_with_credentials`.
-fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(), String> {
+fn login_page_after_read(
+    mut stream: TcpStream,
+    error: Option<&str>,
+    ttl_seconds: u64,
+) -> Result<(), String> {
     let error_html = error.map_or(String::new(), |e| format!("<p class=\"error\">{e}</p>"));
+    let ttl_hours = ttl_seconds / 3600;
     let body = format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -922,6 +1066,7 @@ fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(
            border-radius: 4px; cursor: pointer; font-size: 1rem; }}
   button:hover {{ background: #2563eb; }}
   .error {{ color: #ef4444; font-size: 0.875rem; margin-bottom: 1rem; }}
+  .hint {{ color: #777; font-size: 0.78rem; margin: 0.9rem 0 0; }}
 </style>
 </head>
 <body>
@@ -933,6 +1078,7 @@ fn login_page_after_read(mut stream: TcpStream, error: Option<&str>) -> Result<(
   <label for="password">密码</label>
   <input type="password" id="password" name="password" required>
   <button type="submit">登录</button>
+  <p class="hint">登录有效期 {ttl_hours} 小时，正常使用会自动续期；超时需重新登录。</p>
 </form>
 </body>
 </html>"#
@@ -1022,6 +1168,7 @@ fn handle_web(
     models: Arc<dyn ModelSetup>,
     stop: StopSignal,
     auth: Option<(String, String)>,
+    session_ttl_seconds: u64,
     web_transport: WebTransport,
     sse_hub: std::sync::Arc<app::SseHub>,
     spawn_sse: std::sync::Arc<
@@ -1042,26 +1189,33 @@ fn handle_web(
     let path = request_line.split_whitespace().nth(1).unwrap_or("");
     let bare_path = path.split('?').next().unwrap_or(path);
     if bare_path == "/login" && method == "POST" {
-        return handle_login(stream, auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())));
+        return handle_login(
+            stream,
+            auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+            session_ttl_seconds,
+        );
     }
     if bare_path == "/login" && method == "GET" {
-        return login_page(stream, None);
+        return login_page(stream, None, session_ttl_seconds);
     }
-    match auth {
-        Some(_) => {
-            if check_auth(
-                &header_lines,
-                auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-            ) == AuthCheck::RedirectToLogin
-            {
-                return redirect_to_login(stream);
-            }
+    // Logout is a POST from this origin only (CSRF-safe), and clears the cookie.
+    if bare_path == "/logout" && method == "POST" {
+        if !origin_is_same(&header_lines) {
+            return refuse_cross_site(stream);
         }
-        None => {
-            if !origin_is_same(&header_lines) {
-                return refuse_cross_site(stream);
-            }
+        return write_static_response(stream, &logout_response());
+    }
+    if auth.is_some() {
+        match check_auth(
+            &header_lines,
+            auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+            now_unix(),
+        ) {
+            AuthCheck::RedirectToLogin => return redirect_to_login(stream),
+            _ => {}
         }
+    } else if !origin_is_same(&header_lines) {
+        return refuse_cross_site(stream);
     }
     let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
     if bare_path == "/ws" || is_upgrade {
@@ -1090,6 +1244,16 @@ fn handle_web(
         "/app.js" => return asset(stream, APP_JS, "application/javascript; charset=utf-8"),
         "/style.css" => return asset(stream, STYLE_CSS, "text/css; charset=utf-8"),
         FAVICON_PATH | "/favicon.ico" => return icon(stream),
+        "/api/session" => {
+            let raw_cookie = cookie_value(&header_lines, "loong_auth").unwrap_or_default();
+            let resp = session_api_response(
+                auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                &raw_cookie,
+                session_ttl_seconds,
+                now_unix(),
+            );
+            return write_static_response(stream, &resp);
+        }
         "/api/browse" => {
             // The picker lists directories (web-surface.md §5). Auth passed above.
             return browse(stream, asked, &home);
@@ -1728,36 +1892,133 @@ mod tests {
     /// Purpose: the auth gate is a no-op when no credentials are configured.
     #[test]
     fn auth_disabled_allows_everything() {
-        assert!(check_auth(&[], None) == AuthCheck::Allowed);
+        assert!(check_auth(&[], None, 1000) == AuthCheck::Allowed);
         let header = "Cookie: loong_auth=anything";
-        assert!(check_auth(&[header], None) == AuthCheck::Allowed);
+        assert!(check_auth(&[header], None, 1000) == AuthCheck::Allowed);
     }
 
-    /// Purpose: a well-formed cookie is accepted for the matching account.
+    /// Purpose: a signed cookie naming the user and an unexpired timestamp is accepted.
     #[test]
-    fn auth_accepts_matching_credentials() {
-        let mac = auth_mac("alice", "secret");
-        let header = format!("Cookie: loong_auth={mac}");
-        assert!(check_auth(&[header.as_str()], Some(("alice", "secret"))) == AuthCheck::Allowed);
+    fn auth_accepts_matching_credentials_until_expiry() {
+        let value = session_cookie_value("alice", 1000 + 3600, "secret");
+        let header = format!("Cookie: loong_auth={value}");
+        assert!(
+            check_auth(&[header.as_str()], Some(("alice", "secret")), 1000)
+                == AuthCheck::Authenticated {
+                    user: "alice".to_string(),
+                    expires: 1000 + 3600
+                }
+        );
+        // One second past `expires`: refused.
+        assert!(
+            check_auth(&[header.as_str()], Some(("alice", "secret")), 1000 + 3600)
+                == AuthCheck::RedirectToLogin
+        );
     }
 
-    /// Purpose: a wrong cookie, a missing cookie, or a malformed one is rejected.
+    /// Purpose: a wrong cookie, tampered expiry/user, or missing cookie is rejected.
     #[test]
-    fn auth_rejects_wrong_missing_and_malformed() {
+    fn auth_rejects_wrong_missing_expired_and_tampered() {
         let expected = Some(("alice", "secret"));
-        assert!(check_auth(&["Cookie: loong_auth=wrong"], expected) == AuthCheck::RedirectToLogin);
-        assert!(check_auth(&[], expected) == AuthCheck::RedirectToLogin);
-        assert!(check_auth(&["Cookie: other=1"], expected) == AuthCheck::RedirectToLogin);
+        assert!(
+            check_auth(&["Cookie: loong_auth=wrong"], expected, 1000) == AuthCheck::RedirectToLogin
+        );
+        assert!(check_auth(&[], expected, 1000) == AuthCheck::RedirectToLogin);
+        assert!(check_auth(&["Cookie: other=1"], expected, 1000) == AuthCheck::RedirectToLogin);
+
+        let value = session_cookie_value("alice", 5000, "secret");
+        // Tampering with the expiry or swapping the user breaks the signature.
+        let tampered_exp = value.replacen("5000", "99999", 1);
+        assert!(
+            check_auth(
+                &[&format!("Cookie: loong_auth={tampered_exp}")],
+                expected,
+                1000
+            ) == AuthCheck::RedirectToLogin
+        );
+        let tampered_user = value.replacen("alice", "bob", 1);
+        assert!(
+            check_auth(
+                &[&format!("Cookie: loong_auth={tampered_user}")],
+                expected,
+                1000
+            ) == AuthCheck::RedirectToLogin
+        );
+        // Old-format cookie (bare hex MAC without expiry) is refused.
+        let old_hex = format!("{:0>64}", "a");
+        assert!(
+            check_auth(&[&format!("Cookie: loong_auth={old_hex}")], expected, 1000)
+                == AuthCheck::RedirectToLogin
+        );
+        let _ = session_cookie_value("bob", 5000, "secret");
     }
 
-    /// Purpose: the MAC is stable and wrong credentials produce a different one.
+    /// Purpose: `GET /api/session` reports user and expiry, renews past half-life, and `/logout` clears it.
     #[test]
-    fn auth_mac_is_stable() {
-        let mac1 = auth_mac("alice", "secret");
-        let mac2 = auth_mac("alice", "secret");
-        assert_eq!(mac1, mac2);
-        assert_ne!(mac1, auth_mac("alice", "wrong"));
-        assert_ne!(mac1, auth_mac("bob", "secret"));
+    fn session_endpoint_reports_renews_and_logout_clears() {
+        let ttl = 24 * 3600u64;
+        let now = 1_700_000_000u64;
+        let auth = Some(("alice", "secret"));
+        // Early in life: no Set-Cookie renewal, user and expiry reported.
+        let early = session_cookie_value("alice", now + ttl - 60, "secret");
+        let resp = session_api_response(auth, &early, ttl, now);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("\"user\":\"alice\""), "{resp}");
+        assert!(
+            !resp.to_ascii_lowercase().contains("set-cookie:"),
+            "no early renewal: {resp}"
+        );
+
+        // Past half-life (less than 12h left): Set-Cookie extends expiry to now + ttl.
+        let late_exp = now + 3600;
+        let late = session_cookie_value("alice", late_exp, "secret");
+        let resp = session_api_response(auth, &late, ttl, now);
+        assert!(
+            resp.contains("set-cookie:") || resp.contains("Set-Cookie:"),
+            "renews: {resp}"
+        );
+        assert!(
+            resp.contains(&format!("Max-Age={ttl}")),
+            "cookie Max-Age: {resp}"
+        );
+        assert!(
+            resp.contains(&format!("\"expires_at\":{}", now + ttl)),
+            "new expiry: {resp}"
+        );
+
+        // Without credentials configured: {"user":null}, no login demanded.
+        let anon = session_api_anonymous_response();
+        assert!(anon.contains("\"user\":null"), "{anon}");
+    }
+
+    /// Purpose: The banner ships a session chip (username + logout button) driven by `/api/session`.
+    #[test]
+    fn page_has_username_and_logout_controls() {
+        assert!(
+            INDEX.contains("id=\"session-chip\""),
+            "index.html has session chip"
+        );
+        assert!(
+            INDEX.contains("id=\"session-user\""),
+            "index.html has username label"
+        );
+        assert!(
+            INDEX.contains("id=\"session-expiry\""),
+            "index.html has expiry label"
+        );
+        assert!(
+            INDEX.contains("id=\"logout-btn\""),
+            "index.html has logout button"
+        );
+        assert!(
+            APP_JS.contains("/api/session"),
+            "app.js queries /api/session"
+        );
+        assert!(APP_JS.contains("/logout"), "app.js posts to /logout");
+        assert!(
+            STYLE_CSS.contains("#session-chip"),
+            "style.css styles the chip"
+        );
     }
 
     /// Purpose: Pins that a server started with credentials redirects to the login page,
@@ -1821,8 +2082,8 @@ mod tests {
 
         // Correct cookie: the page.
         eprintln!("[test] step 3: correct cookie");
-        let mac = auth_mac("alice", "secret");
-        let page = get(addr, Some(&format!("loong_auth={mac}")));
+        let value = session_cookie_value("alice", now_unix() + 3600, "secret");
+        let page = get(addr, Some(&format!("loong_auth={value}")));
         eprintln!("[test] step 3 done");
         assert!(
             page.starts_with("HTTP/1.1 200 OK"),
@@ -3321,7 +3582,10 @@ mod tests {
         use tungstenite::client::IntoClientRequest;
 
         let addr = start_web_for_auth(Some(("alice", "secret")), WebTransport::Sse);
-        let cookie = format!("loong_auth={}", auth_mac("alice", "secret"));
+        let cookie = format!(
+            "loong_auth={}",
+            session_cookie_value("alice", now_unix() + 3600, "secret")
+        );
 
         // Without a cookie every web route still bounces to the login page.
         for path in ["/web-transport", "/api/browse", "/api/files", "/ws"] {
@@ -3460,5 +3724,56 @@ mod tests {
             APP_JS.contains("location.host}/ws${tokenQuery"),
             "the chat WebSocket URL carries no token when `urlToken` is empty"
         );
+    }
+
+    /// Purpose: On a live listener, GET `/api/session` returns the logged-in username and
+    /// POST `/logout` clears the cookie and redirects to `/login`.
+    #[test]
+    fn live_session_and_logout_routes() {
+        let addr = start_web_for_auth(Some(("alice", "secret")), WebTransport::Sse);
+        let cookie = format!(
+            "loong_auth={}",
+            session_cookie_value("alice", now_unix() + 3600, "secret")
+        );
+
+        let session_resp = raw_request(
+            addr,
+            &format!(
+                "GET /api/session HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            session_resp.starts_with("HTTP/1.1 200 OK"),
+            "{session_resp}"
+        );
+        assert!(
+            session_resp.contains("\"user\":\"alice\""),
+            "{session_resp}"
+        );
+
+        // Anonymous loopback server answers user:null.
+        let anon_addr = start_web_for_auth(None, WebTransport::Sse);
+        let anon_resp = raw_request(
+            anon_addr,
+            "GET /api/session HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(anon_resp.starts_with("HTTP/1.1 200 OK"), "{anon_resp}");
+        assert!(anon_resp.contains("\"user\":null"), "{anon_resp}");
+
+        // Logout without a cookie still works (idempotent sign-out), clears cookie, 303 -> /login.
+        let out = raw_request(
+            addr,
+            "POST /logout HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(out.starts_with("HTTP/1.1 303"), "{out}");
+        assert!(out.contains("Location: /login"), "{out}");
+        assert!(out.contains("Max-Age=0"), "{out}");
+
+        // Cross-site logout is refused (CSRF).
+        let csrf = raw_request(
+            addr,
+            "POST /logout HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(csrf.starts_with("HTTP/1.1 403"), "{csrf}");
     }
 }

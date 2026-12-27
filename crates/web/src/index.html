@@ -30,6 +30,16 @@
        (web-stats.md §1). -->
   <button id="stats-btn" type="button" aria-pressed="false"
           title="这台机器所有会话的 token 统计：按模型、按工作区、按会话">统计</button>
+  <!-- The signed-in user, on a login-gated host (`--web-user`). Hidden on a local
+       listener without a password; app.js reveals it from `GET /api/session`
+       (surfaces.md §4, web-surface.md §4). -->
+  <div id="session-chip" hidden>
+    <span class="session-id">
+      <span id="session-user" class="session-user"></span>
+      <span id="session-expiry" class="session-expiry"></span>
+    </span>
+    <button id="logout-btn" type="button" title="退出当前账号，回到登录页">登出</button>
+  </div>
 </header>
 
 <nav id="modelbar" aria-label="模型与审批模式">
